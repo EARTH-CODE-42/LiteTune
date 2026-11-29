@@ -7256,12 +7256,16 @@ static void PbHandlePlay(PbCmd *c)
             return;
         }
     }
-    /* 复用同一个播放器：SetMediaItem 异步切换，不 Release 旧网络流 */
-    hr = g_player->lpVtbl->CreateMediaItemFromURL(g_player, c->url, FALSE, 0, &item);
+    /* 第二个参数是 fSync：必须 TRUE，否则返回 S_OK 但 ppMediaItem 为 NULL，
+     * 后面 SetMediaItem/Play 全被跳过（表现为完全没声音）。同步打开在播放线程
+     * 执行，耗时也只影响播放线程，不卡 UI。 */
+    hr = g_player->lpVtbl->CreateMediaItemFromURL(g_player, c->url, TRUE, 0, &item);
     if (SUCCEEDED(hr) && item) {
         hr = g_player->lpVtbl->SetMediaItem(g_player, item);
         item->lpVtbl->Release(item);
         if (SUCCEEDED(hr)) hr = g_player->lpVtbl->Play(g_player);
+    } else if (SUCCEEDED(hr) && !item) {
+        hr = E_FAIL;
     }
     if (FAILED(hr)) {
         if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)hr);
