@@ -9498,9 +9498,16 @@ static void SwitchTab(int tab)
         g_viewCached = 0;
         g_curPod = -1;
         g_curEp = -1;
-        /* 电台没有章节/字幕，清掉上一集播客残留，避免串味 */
-        FreeSubCues();
-        SubRefreshUI();
+        /* 电台页本身没有字幕，但后台若仍在播某一集播客，右侧继续显示那一集的
+         * 字幕/章节（LoadSubForCurTab 跟播放剧集走；数据已加载时不会重复请求）。
+         * 只有确实没在播播客时才清空，避免把正在看的字幕误清成“本集没字幕”。 */
+        if (g_playPod >= 0 && g_playEp >= 0) {
+            LoadSubForCurTab();
+            SubRefreshUI();
+        } else {
+            FreeSubCues();
+            SubRefreshUI();
+        }
         FillRadioList();
     }
     /* ListBox 行高随 tab 变化：WM_MEASUREITEM 只在创建时触发一次，
