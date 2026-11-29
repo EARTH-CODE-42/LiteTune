@@ -258,6 +258,7 @@ typedef struct {
     int      autoName;               /* 1=台名是自动取的，收到 icy-name 后自动更新 */
 } RadioStation;
 static int      g_activeTab = 0;       /* 0 = Podcast, 1 = Radio */
+static int      g_radioHistSort = 0;   /* 曲目历史排序：0=按时间（默认） 1=按曲目名，写入 ini */
 static RadioStation g_radios[MAX_RADIOS];
 static int      g_radioCount = 0;
 static int      g_radioPlayIdx = -1;   /* 正在播放的电台下标，-1 = 无 */
@@ -435,6 +436,7 @@ static ULONG_PTR g_gdipToken = 0;
 static volatile int g_feedsLoading = 0;
 static volatile int g_downloading  = 0;
 static int      g_fullReload = 0;    /* 本次加载是否为全量刷新（区别于单条添加） */
+static int      g_feedsNetFirst = 0; /* 1=联网刷新（状态栏显示进度）；0=启动缓存装填（不打扰状态栏） */
 
 /* 播放 */
 static volatile LONG g_pbGen = 0;     /* 当前播放会话代号：换一次播放 +1，旧会话事件按代号丢弃 */
@@ -5389,6 +5391,9 @@ static void ParseConfigLine(char *line)
         else if (strcmp(s, "lasttab") == 0) {
             g_startTab = atoi(val);
         }
+        else if (strcmp(s, "radiosort") == 0) {
+            g_radioHistSort = atoi(val) ? 1 : 0;
+        }
     } else if (strstr(s, "://")) {
         AddFeedUrl(s);   /* [feeds] 段或旧 txt 的裸 URL */
     }
@@ -5775,6 +5780,7 @@ static char *BuildConfigText(DWORD *lenOut)
         }
         if (g_radioActiveCfg) SbAddf(&sb, "radioactive=1\n");
         SbAddf(&sb, "lasttab=%d\n", g_activeTab);
+        SbAddf(&sb, "radiosort=%d\n", g_radioHistSort);
     }
 
     SbAddf(&sb, "\n[feeds]\n");
@@ -6603,6 +6609,7 @@ static void AddSingleFeedEx(const char *url, int replace)
     a->replace = replace;
     if (!a->url) { free(a); return; }
     SetStatus(tr(TR_LOADING_FEEDS));
+    g_feedsNetFirst = 1;   /* 单条添加/单条刷新都是真联网，显示进度 */
     g_feedsLoading = 1;
     g_fullReload = 0;
     {
@@ -8953,18 +8960,41 @@ static void RadioHistAddRow(const wchar_t *line)
     }
 }
 
-/* 某台的曲目历史填进中间列表（最旧在上，新的追加在下方） */
+/* 某台的曲目历史填进中间列表（默认最旧在上，新的追加在下方） */
 static void FillRadioHistory(int i)
 {
-    int j;
+    int j, n;
     SendMessageW(g_listEp, LVM_DELETEALLITEMS, 0, 0);
     SetRadioColumns();
     if (i < 0 || i >= g_radioCount) return;
-    for (j = 0; j < g_radios[i].histCount; j++)
+    n = g_radios[i].histCount;
+    if (g_radioHistSort == 1 && n > 1) {
+        /* 只排显示顺序，持久历史仍按时间追加；n<=30，插入排序足够 */
+        int *ord = (int*)malloc(n * sizeof(int));
+        if (ord) {
+            for (j = 0; j < n; j++) ord[j] = j;
+            for (j = 1; j < n; j++) {
+                int v = ord[j], k = j - 1;
+                const wchar_t *tv = wcschr(g_radios[i].hist[v], L'\t');
+                tv = tv ? tv + 1 : g_radios[i].hist[v];
+                while (k >= 0) {
+                    const wchar_t *tk = wcschr(g_radios[i].hist[ord[k]], L'\t');
+                    tk = tk ? tk + 1 : g_radios[i].hist[ord[k]];
+                    if (_wcsicmp(tk, tv) <= 0) break;
+                    ord[k + 1] = ord[k];
+                    k--;
+                }
+                ord[k + 1] = v;
+            }
+            for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[ord[j]]);
+            free(ord);
+            return;
+        }
+    }
+    for (j = 0; j < n; j++)
         RadioHistAddRow(g_radios[i].hist[j]);
-    if (g_radios[i].histCount > 0)
-        SendMessageW(g_listEp, LVM_ENSUREVISIBLE,
-                     (WPARAM)(g_radios[i].histCount - 1), FALSE);
+    if (n > 0)
+        SendMessageW(g_listEp, LVM_ENSUREVISIBLE, (WPARAM)(n - 1), FALSE);
 }
 
 static void FillRadioList(void)
@@ -9001,41 +9031,19 @@ static void FillPodcastsFromMemory(void)
     RefreshCachedEntry();
 }
 
-/* 电台播放条右侧的格式串：编码 · 码率 · 采样率 · 声道，有什么显示什么 */
+/* 电台播放条右侧的格式串：直接复用播客那套 g_fmt* + FormatInfoText，
+ * 保证两边显示方式完全一致（MP3|320kbps|44100Hz|立体声）。 */
 static void RadioFormatText(wchar_t *out, int n)
 {
-    wchar_t tmp[64];
-    out[0] = 0;
-#define RF_ADD(s) do { \
-        if ((s)[0]) { \
-            int u = (int)wcslen(out); \
-            if (u + 4 < n) { \
-                if (u) { swprintf(out + u, n - u, L" · "); u = (int)wcslen(out); } \
-                swprintf(out + u, n - u, L"%s", (s)); \
-            } \
-        } } while (0)
-    if (g_radioAfValid) {
-        RF_ADD(g_radioAf.codec);
-        if (g_radioAf.br > 0) { swprintf(tmp, 64, L"%d kbps", g_radioAf.br); RF_ADD(tmp); }
-        if (g_radioAf.sr > 0) { swprintf(tmp, 64, L"%d Hz", g_radioAf.sr); RF_ADD(tmp); }
-        if (g_radioAf.ch > 0)
-            RF_ADD(g_radioAf.ch == 1 ? tr(TR_MONO)
-                   : (g_radioAf.ch == 2 ? tr(TR_STEREO) : tr(TR_MULTICH)));
-    }
-    if (g_radioHdrValid) {
-        if ((!g_radioAfValid || g_radioAf.br <= 0) && g_radioHdr.br[0]) {
-            swprintf(tmp, 64, L"%s kbps", g_radioHdr.br);
-            RF_ADD(tmp);
-        }
-        if ((!g_radioAfValid || g_radioAf.sr <= 0) && g_radioHdr.sr[0]) {
-            swprintf(tmp, 64, L"%s Hz", g_radioHdr.sr);
-            RF_ADD(tmp);
-        }
-        /* 没拿到编码名时退回 content-type，别让格式串空着 */
-        if ((!g_radioAfValid || !g_radioAf.codec[0]) && g_radioHdr.ctype[0])
-            RF_ADD(g_radioHdr.ctype);
-    }
-#undef RF_ADD
+    g_fmtName = (g_radioAfValid && g_radioAf.codec[0]) ? g_radioAf.codec : L"";
+    g_fmtKbps = g_radioAfValid && g_radioAf.br > 0 ? (UINT)g_radioAf.br
+              : (g_radioHdrValid ? (UINT)_wtoi(g_radioHdr.br) : 0);
+    g_fmtRate = g_radioAfValid && g_radioAf.sr > 0 ? (UINT)g_radioAf.sr
+              : (g_radioHdrValid ? (UINT)_wtoi(g_radioHdr.sr) : 0);
+    g_fmtCh   = g_radioAfValid ? (UINT)g_radioAf.ch
+              : (g_radioHdrValid ? (UINT)_wtoi(g_radioHdr.ch) : 0);
+    g_fmtValid = (g_radioHdrValid || g_radioAfValid) ? 1 : 0;
+    FormatInfoText(out, n);
 }
 
 /* 电台简介：和播客一样按【标题】【描述】【订阅地址】分区，而不是堆成一坨 */
@@ -9087,10 +9095,17 @@ static void ShowRadioDetail(int idx)
         SetWindowTextW(g_editDesc, buf);
 }
 
+/* 电台格式串变化时统一刷新播放条（ICY 头 / 实测音频格式 / 切语言都走这里） */
+static void RadioRefreshFormatUI(void)
+{
+    wchar_t fmt[128];
+    RadioFormatText(fmt, 128);
+    if (g_stFormat) SetWindowTextW(g_stFormat, fmt);
+}
+
 /* ICY 线程回传的响应头 → 右侧简介 + 上方播放条的码率/格式 */
 static int ShowRadioDetailHeaders(const struct IcyHeaders *hd)
 {
-    wchar_t fmt[96];
     if (!hd) return 0;
     g_radioHdr = *hd;
     g_radioHdrValid = 1;
@@ -9109,8 +9124,7 @@ static int ShowRadioDetailHeaders(const struct IcyHeaders *hd)
         }
     }
     ShowRadioDetail(g_radioPlayIdx);
-    RadioFormatText(fmt, 96);
-    if (g_stFormat) SetWindowTextW(g_stFormat, fmt);
+    RadioRefreshFormatUI();
     return 1;
 }
 
@@ -9138,7 +9152,10 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
     }
     swprintf(line, 700, L"%s\t%s", ts, full);
     RadioHistAppend(g_radioPlayIdx, line);
-    if (g_activeTab == 1) RadioHistAddRow(line);   /* 不在电台页就别动播客剧集列表 */
+    if (g_activeTab == 1) {
+        if (g_radioHistSort == 1) FillRadioHistory(g_radioPlayIdx);  /* 名称排序下重排 */
+        else RadioHistAddRow(line);   /* 不在电台页就别动播客剧集列表 */
+    }
 }
 
 /* 多选批量删除电台（Ctrl 选中后按 Delete / 右键删除） */
@@ -9175,6 +9192,7 @@ static void PlayRadioStation(int idx)
     g_radioSel = idx;
     g_radioHdrValid = 0;
     g_radioAfValid = 0;
+    g_fmtValid = 0;   /* 清掉上一集播客的格式串，等电台信息到了再拼 */
     ZeroMemory(&g_radioHdr, sizeof(g_radioHdr));
     ZeroMemory(&g_radioAf, sizeof(g_radioAf));
     wcsncpy(g_radioCurUrl, g_radios[idx].url, 511);
@@ -9858,14 +9876,11 @@ static void PauseResume(void)
 {
     if (g_activeTab == 1) {
         int sel = g_radioSel;
-        /* 选中的不是正在播的台：直接切过去 */
-        if (sel >= 0 && sel < g_radioCount && sel != g_radioPlayIdx) {
-            PlayRadioStation(sel);
-            return;
-        }
+        /* 正在播/暂停中：按钮永远只作用于当前那台，与列表选中了谁无关；
+         * 只有停止状态才播放选中的电台 */
         if (g_radioPlayIdx >= 0 && g_playState != 0) {
             if (g_playState == 1) PbPostCmd(PB_PAUSE);
-            else if (g_playState == 2) PbPostCmd(PB_RESUME);
+            else PbPostCmd(PB_RESUME);
             UpdateThumbbarPlayPause();
             return;
         }
@@ -10091,7 +10106,10 @@ static void ReloadFeeds(int netFirst)
     SendMessageW(g_listPod, LB_RESETCONTENT, 0, 0);
     SendMessageW(g_listEp, LVM_DELETEALLITEMS, 0, 0);
     SetWindowTextW(g_editDesc, L"");
-    SetStatus(tr(TR_LOADING_FEEDS));
+    /* 启动是缓存装填，不该把状态栏刷成“正在加载订阅”：直接显示就绪。
+     * 只有手动/自动联网刷新才提示加载进度 */
+    g_feedsNetFirst = netFirst;
+    SetStatus(tr(netFirst ? TR_LOADING_FEEDS : TR_READY));
     /* 刷新只用内存里的订阅链接；feeds.ini 仅启动读一次、退出写一次，
      * 因此运行中的删除/排序不会被刷新覆盖。
      * 给加载线程一份 URL 快照：加载期间增删订阅不会踩内存 */
@@ -11919,7 +11937,22 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int idx = (int)SendMessageW(hwnd, LVM_HITTEST, 0, (LPARAM)&ht);
             if (idx >= 0) {
                 wchar_t tip[1024];
-                BuildEpisodeTipText(tip, 1024, idx);
+                if (g_activeTab == 1) {
+                    /* 电台曲目历史：悬停显示该行的完整曲目名 + 时间 */
+                    LVITEMW li;
+                    wchar_t title[512] = L"", ts[32] = L"";
+                    ZeroMemory(&li, sizeof(li));
+                    li.mask = LVIF_TEXT;
+                    li.iItem = idx;
+                    li.pszText = title; li.cchTextMax = 512;
+                    SendMessageW(hwnd, LVM_GETITEMW, 0, (LPARAM)&li);
+                    li.iSubItem = 1;
+                    li.pszText = ts; li.cchTextMax = 32;
+                    SendMessageW(hwnd, LVM_GETITEMW, 0, (LPARAM)&li);
+                    swprintf(tip, 1024, L"%s\r\n%s", title, ts);
+                } else {
+                    BuildEpisodeTipText(tip, 1024, idx);
+                }
                 TrackTipShow(g_hwndEpTip, hwnd, pt, tip);
             }
             return 0;
@@ -14933,12 +14966,12 @@ static LRESULT CALLBACK PodTipProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             DeleteObject(bg); DeleteObject(bp);
         }
         if (g_tipIsRadio && g_tipPodIdx >= 0 && g_tipPodIdx < g_radioCount) {
-            /* 电台：无封面，只列台名 / 地址 / 当前曲目 */
+            /* 电台：无封面，只列台名 / 地址 / 当前曲目（窗口高度已按行数收紧） */
             RadioStation *r = &g_radios[g_tipPodIdx];
-            int pad = 12;
-            RECT r1 = { pad, pad, rc.right - pad, pad + 26 };
-            RECT r2 = { pad, pad + 26, rc.right - pad, pad + 48 };
-            RECT r3 = { pad, pad + 50, rc.right - pad, pad + 72 };
+            int pad = 8;
+            RECT r1 = { pad, pad, rc.right - pad, pad + 20 };
+            RECT r2 = { pad, pad + 20, rc.right - pad, pad + 40 };
+            RECT r3 = { pad, pad + 40, rc.right - pad, pad + 60 };
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, ThText());
             SelectObject(hdc, g_fontBold);
@@ -15027,8 +15060,35 @@ static void UpdatePodTipFromPoint(POINT pt)
     SendMessageW(g_listPod, LB_GETITEMRECT, idx, (LPARAM)&irc);
     screen.x = irc.right; screen.y = irc.top;
     ClientToScreen(g_listPod, &screen);
-    SetWindowPos(g_hwndPodTip, HWND_TOPMOST, screen.x + 6, screen.y, 0, 0,
-        SWP_NOSIZE | SWP_NOACTIVATE);
+    if (isRadio) {
+        /* 电台提示只有文本：按内容量尺寸，不再沿用播客封面大卡（360x120） */
+        RadioStation *r = &g_radios[idx];
+        HDC dc = GetDC(g_hwndPodTip);
+        int w = 120, lines = 2;
+        SIZE sz;
+        if (dc) {
+            SelectObject(dc, g_fontBold);
+            GetTextExtentPoint32W(dc, r->name, (int)wcslen(r->name), &sz);
+            if (sz.cx > w) w = sz.cx;
+            SelectObject(dc, g_fontSmall);
+            GetTextExtentPoint32W(dc, r->url, (int)wcslen(r->url), &sz);
+            if (sz.cx > w) w = sz.cx;
+            if (idx == g_radioPlayIdx && g_icyCurTitle[0]) {
+                SIZE s2;
+                GetTextExtentPoint32W(dc, g_icyCurTitle, (int)wcslen(g_icyCurTitle), &s2);
+                if (s2.cx + 60 > w) w = s2.cx + 60;
+                lines = 3;
+            }
+            ReleaseDC(g_hwndPodTip, dc);
+        }
+        w += 16;
+        if (w > 460) w = 460;
+        SetWindowPos(g_hwndPodTip, HWND_TOPMOST, screen.x + 6, screen.y,
+                     w, 16 + lines * 20, SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(g_hwndPodTip, HWND_TOPMOST, screen.x + 6, screen.y, 0, 0,
+            SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     ShowWindow(g_hwndPodTip, SW_SHOWNA);
 }
 
@@ -16996,9 +17056,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (nm->code == HDN_ITEMCLICKW) {   /* Unicode 窗口只会收到 W 版通知 */
             LPNMHEADERW hdr = (LPNMHEADERW)lParam;
             HWND hv = (HWND)SendMessageW(g_listEp, LVM_GETHEADER, 0, 0);
-            if (nm->hwndFrom == hv && hdr->iItem >= 0 && hdr->iItem <= 2 &&
-                g_activeTab == 0)
-                ChangeSort(hdr->iItem);
+            if (nm->hwndFrom == hv && hdr->iItem >= 0 && hdr->iItem <= 2) {
+                if (g_activeTab == 0) {
+                    ChangeSort(hdr->iItem);
+                } else if (hdr->iItem <= 1) {
+                    /* 电台曲目：点“曲目”按名称排，点“时间”恢复时间序（写入 ini） */
+                    g_radioHistSort = (hdr->iItem == 0) ? 1 : 0;
+                    FillRadioHistory(g_radioSel);
+                    SaveConfig();
+                }
+            }
         } else if (nm->idFrom == IDC_LIST_EP && g_activeTab == 0) {
             if (nm->code == LVN_ITEMCHANGED) {
                 LPNMLISTVIEW lv = (LPNMLISTVIEW)lParam;
@@ -17332,10 +17399,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     case WM_APP_FEED_PROGRESS: {
-        /* 订阅加载进度：状态栏显示 已加载/总数，让用户能区分网速慢和卡死 */
-        wchar_t st[128];
-        swprintf(st, 128, tr(TR_LOADING_PROG), (int)wParam, (int)lParam);
-        SetStatus(st);
+        /* 只有联网刷新才显示加载进度；启动缓存装填保持“就绪”，
+         * 否则每次打开都会闪过“正在加载订阅 N/N”，像是没缓存 */
+        if (g_feedsNetFirst) {
+            wchar_t st[128];
+            swprintf(st, 128, tr(TR_LOADING_PROG), (int)wParam, (int)lParam);
+            SetStatus(st);
+        }
         return 0;
     }
 
@@ -17580,12 +17650,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         struct RadioAf *af = (struct RadioAf*)lParam;
         if (!af) return 0;
         if ((LONG)wParam == g_pbGen && g_radioPlayIdx >= 0) {
-            wchar_t fmt[128];
             g_radioAf = *af;
             g_radioAfValid = 1;
             ShowRadioDetail(g_radioPlayIdx);
-            RadioFormatText(fmt, 128);
-            if (g_stFormat) SetWindowTextW(g_stFormat, fmt);
+            RadioRefreshFormatUI();
         }
         free(af);
         return 0;
