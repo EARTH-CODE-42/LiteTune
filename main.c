@@ -423,11 +423,7 @@ static volatile int g_downloading  = 0;
 static int      g_fullReload = 0;    /* 本次加载是否为全量刷新（区别于单条添加） */
 
 /* 播放 */
-static IMFPMediaPlayer *g_player = NULL;
-static IMFPMediaItem   *g_pbCurItem = NULL;   /* 播放线程：当前媒体项，用于过滤旧条目的迟到事件 */
-static volatile LONG g_pbReset = 0;           /* 上次播放报错：下次播放前重建播放器 */
-static volatile LONG g_pbQuiet = 0;           /* 重建播放器期间丢弃它发出的旧事件 */
-static HWND g_pbWnd = NULL;                   /* 播放线程的消息窗 */
+static volatile LONG g_pbGen = 0;     /* 当前播放会话代号：换一次播放 +1，旧会话事件按代号丢弃 */
 static int  g_playState = 0;          /* 0=停止 1=播放 2=暂停 */
 static int  g_seeking   = 0;
 static int  g_playPod = -1;         /* 正在播放的播客下标（哨兵 g_podCount=离线） */
@@ -549,7 +545,6 @@ static unsigned short g_httpPort = 0;                 /* 实际绑定成功的�
 #define WM_APP_ICY_META     (WM_APP + 21) /* lParam=IcyMeta*（解析好的帧，UI 线程消费后 free） */
 #define WM_APP_ICY_HEADERS  (WM_APP + 22) /* lParam=IcyHeaders*（电台响应头信息） */
 #define WM_APP_RADIO_NAMED  (WM_APP + 23) /* lParam=RadioNamed*（添加后后台解析到的台名） */
-#define WM_PB_ITEM          (WM_APP + 41) /* wParam=播放请求代号, lParam=IMFPMediaItem*（仅播放线程） */
 
 /* 拖放（OLE IDropTarget）：悬停行与拖放状态，实现见 WndProc 之前 */
 static IDropTarget *g_pDrop;             /* 全局拖放目标（进程内单例） */
@@ -7224,14 +7219,18 @@ static void ProbeAudioMeta(const wchar_t *path, Episode *e)
 static void LoadCachePodcast(void);   /* 前置声明：/eps?p=缓存行 懒加载时用 */
 
 /* ================= MFPlay 回调 ================= */
+/* 每个播放会话一个回调对象：id 与 g_pbGen 不同就说明会话已被切走，事件直接丢弃 */
 typedef struct {
     IMFPMediaPlayerCallbackVtbl *lpVtbl;
     LONG ref;
+    LONG id;
 } PlayerCallback;
 
 static HRESULT STDMETHODCALLTYPE PC_QueryInterface(IMFPMediaPlayerCallback *This, REFIID riid, void **ppv)
 {
     (void)riid;
+    if (!ppv) return E_POINTER;
+    InterlockedIncrement(&((PlayerCallback*)This)->ref);   /* COM 规则：成功必须 AddRef */
     *ppv = This;
     return S_OK;
 }
@@ -7241,231 +7240,232 @@ static ULONG STDMETHODCALLTYPE PC_AddRef(IMFPMediaPlayerCallback *This)
 }
 static ULONG STDMETHODCALLTYPE PC_Release(IMFPMediaPlayerCallback *This)
 {
-    return (ULONG)InterlockedDecrement(&((PlayerCallback*)This)->ref);
+    LONG r = InterlockedDecrement(&((PlayerCallback*)This)->ref);
+    if (r == 0) free(This);
+    return (ULONG)(r > 0 ? r : 0);
 }
 static void STDMETHODCALLTYPE PC_OnMediaPlayerEvent(IMFPMediaPlayerCallback *This, MFP_EVENT_HEADER *hdr)
 {
-    (void)This;
-    if (InterlockedCompareExchange(&g_pbQuiet, 0, 0)) return;   /* 正在重建播放器 */
-    /* 异步创建媒体项完成：把条目连同请求代号转给播放线程处理 */
-    if (hdr->eEventType == MFP_EVENT_TYPE_MEDIAITEM_CREATED) {
-        MFP_MEDIAITEM_CREATED_EVENT *ev = (MFP_MEDIAITEM_CREATED_EVENT*)hdr;
-        if (SUCCEEDED(hdr->hrEvent) && ev->pMediaItem) {
-            ev->pMediaItem->lpVtbl->AddRef(ev->pMediaItem);
-            if (!g_pbWnd || !PostMessageW(g_pbWnd, WM_PB_ITEM,
-                    (WPARAM)ev->dwUserData, (LPARAM)ev->pMediaItem))
-                ev->pMediaItem->lpVtbl->Release(ev->pMediaItem);
-        } else {
-            InterlockedExchange(&g_pbReset, 1);
-            if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT,
-                                     MFP_EVENT_TYPE_ERROR, (LPARAM)hdr->hrEvent);
-        }
-        return;   /* 这个事件不需要给 UI 线程 */
-    }
-    /* PLAY/PAUSE/STOP/ENDED 都带 pMediaItem（结构布局相同）。切台时旧条目的
-     * 迟到事件不能作用到新台上，否则会出现“刚切过去就被停掉”。 */
-    if (hdr->eEventType == MFP_EVENT_TYPE_PLAY ||
-        hdr->eEventType == MFP_EVENT_TYPE_PAUSE ||
-        hdr->eEventType == MFP_EVENT_TYPE_STOP ||
-        hdr->eEventType == MFP_EVENT_TYPE_PLAYBACK_ENDED) {
-        IMFPMediaItem *ev = ((MFP_PLAYBACK_ENDED_EVENT*)hdr)->pMediaItem;
-        if (ev && g_pbCurItem && ev != g_pbCurItem) return;
-    }
-    if (hdr->eEventType == MFP_EVENT_TYPE_ERROR)
-        InterlockedExchange(&g_pbReset, 1);   /* 播放线程立即标记：下次播放重建播放器 */
-    PostMessageW(g_hwnd, WM_APP_MF_EVENT, (WPARAM)hdr->eEventType, (LPARAM)hdr->hrEvent);
+    PlayerCallback *cb = (PlayerCallback*)This;
+    /* 旧会话（已被新的播放请求顶掉）的事件一律不生效，
+     * 这样即使旧线程还在回收，也不会改到当前播放的 UI 状态 */
+    if (cb->id != g_pbGen) return;
+    if (hdr->eEventType == MFP_EVENT_TYPE_MEDIAITEM_CREATED) return;
+    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT,
+                             (WPARAM)hdr->eEventType, (LPARAM)hdr->hrEvent);
 }
 
 static IMFPMediaPlayerCallbackVtbl g_pcVtbl = {
     PC_QueryInterface, PC_AddRef, PC_Release, PC_OnMediaPlayerEvent
 };
-static PlayerCallback g_pc = { &g_pcVtbl, 1 };
 
-/* ================= 播放控制（全部投递到播放线程） ================= */
-/* MFPlay 的播放器只属于播放线程：UI 线程只投递命令，打开/关闭网络流
- * 可能阻塞数秒，也不会再冻结界面。进度由播放线程每 200ms 写入原子变量。 */
+/* ================= 播放会话（每次播放一个线程 + 一个播放器） ================= */
+/* MFPlay 的播放器只属于创建它的线程。这里为“每次播放”开一个独立线程和独立
+ * 播放器：切歌/切台时直接作废旧会话，坏流卡住也只会卡死它自己那条线程，
+ * 绝不会拖累 UI 或后续播放。进度由各会话线程每 200ms 写入原子变量。 */
 #define WM_PB_CMD (WM_APP + 40)
-enum { PB_PLAY = 1, PB_PAUSE, PB_RESUME, PB_STOP, PB_SEEK, PB_VOL, PB_MUTE, PB_RATE, PB_QUIT };
+enum { PB_START = 1, PB_PAUSE, PB_RESUME, PB_STOP, PB_SEEK, PB_VOL, PB_MUTE, PB_RATE };
 typedef struct {
     int cmd;
-    wchar_t *url;
     long long i64;
     int i32, i32b, i32c;
 } PbCmd;
 
-static HANDLE g_pbReady = NULL;
-static volatile LONG g_pbGen = 0;      /* 播放请求代号：异步打开完成时用来丢弃过期结果 */
-static int    g_pbVol = 100, g_pbMute = 0, g_pbRate = 100;  /* 等待媒体项期间记住最新设置 */
+typedef struct PbSession {
+    HANDLE th;
+    DWORD  tid;
+    HWND   wnd;              /* 会话线程的消息窗（UI 投递暂停/跳转等命令） */
+    volatile LONG cancel;    /* UI：该会话已作废 */
+    LONG   id;               /* 与 g_pbGen 比对，旧会话事件不生效 */
+    wchar_t *url;
+    int vol, mute, rate;
+} PbSession;
+
+static PbSession *g_pbSess = NULL;   /* UI 线程：当前会话 */
+static LONG g_pbClassReg = 0;
 
 static void IcyStop(void);
 static void IcyStart(const wchar_t *url);
 
-/* 播放线程里创建/复用播放器；耗时操作全在这里 */
-static void PbHandlePlay(PbCmd *c)
+static LRESULT CALLBACK PbSessionProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    HRESULT hr;
-    LONG gen;
-    /* 上次播放报过错：播放器可能停在不可恢复的状态，整个重建后再用。
-     * （实测电台网络错误后，继续复用旧播放器会出现“有事件但永远没声音”） */
-    if (g_player && InterlockedCompareExchange(&g_pbReset, 0, 0)) {
-        InterlockedExchange(&g_pbQuiet, 1);
-        if (g_pbCurItem) { g_pbCurItem->lpVtbl->Release(g_pbCurItem); g_pbCurItem = NULL; }
-        g_player->lpVtbl->Release(g_player);
-        g_player = NULL;
-        InterlockedExchange(&g_pbReset, 0);
-    }
-    if (!g_player) {
-        hr = MFPCreateMediaPlayer(NULL, FALSE, MFP_OPTION_NONE,
-                (IMFPMediaPlayerCallback*)&g_pc, g_pbWnd, &g_player);
-        InterlockedExchange(&g_pbQuiet, 0);   /* 无论成败都恢复事件处理 */
-        if (FAILED(hr) || !g_player) {
-            g_player = NULL;
-            if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)hr);
-            return;
-        }
-    }
-    InterlockedExchange(&g_pbReset, 0);   /* 播放器此时是新建/健康的 */
-    g_pbVol = c->i32; g_pbMute = c->i32b; g_pbRate = c->i32c;
-    gen = InterlockedIncrement(&g_pbGen);
-    InterlockedExchange(&g_pbPosMs, -1);
-    InterlockedExchange(&g_pbDurMs, -1);
-    /* 关键：异步创建媒体项。同步（fSync=TRUE）打开一个卡住/失效的直播流会
-     * 长时间不返回，把唯一的播放线程连同后面所有播放命令一起堵死。
-     * 异步时 ppMediaItem 必须传 NULL，条目随后从 MFP_EVENT_TYPE_MEDIAITEM_CREATED
-     * 回调里取，再 PostMessage(WM_PB_ITEM) 回到本线程 SetMediaItem + Play。 */
-    hr = g_player->lpVtbl->CreateMediaItemFromURL(g_player, c->url, FALSE,
-                                                  (DWORD_PTR)gen, NULL);
-    if (FAILED(hr)) {
-        InterlockedExchange(&g_pbReset, 1);   /* 下次播放重建播放器 */
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)hr);
-    }
+    return DefWindowProcW(h, m, w, l);
 }
 
-/* 异步创建的媒体项到手：SetMediaItem + Play（在播放线程消息循环里执行） */
-static void PbHandleItem(IMFPMediaItem *item, LONG gen)
+/* 注册播放消息窗类（主窗创建后调用一次） */
+static void PbInit(void)
 {
-    HRESULT hr;
-    if (!item) return;
-    if (gen != InterlockedCompareExchange(&g_pbGen, 0, 0) || !g_player) {
-        item->lpVtbl->Release(item);       /* 过期请求：用户已经切走了 */
-        return;
-    }
-    if (g_pbCurItem) g_pbCurItem->lpVtbl->Release(g_pbCurItem);
-    item->lpVtbl->AddRef(item);
-    g_pbCurItem = item;
-    hr = g_player->lpVtbl->SetMediaItem(g_player, item);
-    if (SUCCEEDED(hr)) hr = g_player->lpVtbl->Play(g_player);
-    if (SUCCEEDED(hr)) {
-        g_player->lpVtbl->SetVolume(g_player, (float)g_pbVol / 100.0f);
-        g_player->lpVtbl->SetMute(g_player, g_pbMute ? TRUE : FALSE);
-        g_player->lpVtbl->SetRate(g_player, (float)g_pbRate / 100.0f);
-        InterlockedExchange(&g_pbPosMs, -1);
-        InterlockedExchange(&g_pbDurMs, -1);
-        SetTimer(g_pbWnd, 1, 200, NULL);
-    } else {
-        InterlockedExchange(&g_pbReset, 1);
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)hr);
-    }
-    item->lpVtbl->Release(item);           /* 回调里 AddRef 的那一份 */
-}
-
-static LRESULT CALLBACK PbProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
-{
-    (void)wp;
-    if (msg == WM_PB_ITEM) {
-        PbHandleItem((IMFPMediaItem*)lp, (LONG)wp);
-        return 0;
-    }
-    if (msg == WM_PB_CMD) {
-        PbCmd *c = (PbCmd*)lp;
-        if (c) {
-            switch (c->cmd) {
-            case PB_PLAY:   PbHandlePlay(c); break;
-            case PB_PAUSE:  if (g_player) g_player->lpVtbl->Pause(g_player); break;
-            case PB_RESUME: if (g_player) g_player->lpVtbl->Play(g_player); break;
-            case PB_STOP:
-                /* 播放器上次报过错：不再调用 Stop（错误状态下可能长时间不返回），
-                 * 直接留给下一次 PB_PLAY 重建播放器 */
-                if (g_player && !InterlockedCompareExchange(&g_pbReset, 0, 0))
-                    g_player->lpVtbl->Stop(g_player);
-                InterlockedIncrement(&g_pbGen);   /* 作废还在异步打开的条目 */
-                KillTimer(h, 1);
-                InterlockedExchange(&g_pbPosMs, -1);
-                InterlockedExchange(&g_pbDurMs, -1);
-                break;
-            case PB_SEEK:
-                if (g_player) {
-                    PROPVARIANT pv;
-                    memset(&pv, 0, sizeof(pv));
-                    pv.vt = VT_I8;
-                    pv.hVal.QuadPart = c->i64;
-                    g_player->lpVtbl->SetPosition(g_player, &MFP_POSITIONTYPE_100NS, &pv);
-                }
-                break;
-            case PB_VOL:  g_pbVol = c->i32;  if (g_player) g_player->lpVtbl->SetVolume(g_player, (float)c->i32 / 100.0f); break;
-            case PB_MUTE: g_pbMute = c->i32; if (g_player) g_player->lpVtbl->SetMute(g_player, c->i32 ? TRUE : FALSE); break;
-            case PB_RATE: g_pbRate = c->i32; if (g_player) g_player->lpVtbl->SetRate(g_player, (float)c->i32 / 100.0f); break;
-            case PB_QUIT:
-                KillTimer(h, 1);
-                if (g_pbCurItem) { g_pbCurItem->lpVtbl->Release(g_pbCurItem); g_pbCurItem = NULL; }
-                if (g_player) { g_player->lpVtbl->Release(g_player); g_player = NULL; }
-                free(c->url); free(c);
-                DestroyWindow(h);
-                return 0;
-            }
-            free(c->url); free(c);
-        }
-        return 0;
-    }
-    if (msg == WM_TIMER && wp == 1) {
-        if (g_player) {
-            PROPVARIANT pv;
-            memset(&pv, 0, sizeof(pv));
-            if (SUCCEEDED(g_player->lpVtbl->GetPosition(g_player, &MFP_POSITIONTYPE_100NS, &pv)) && pv.vt == VT_I8)
-                InterlockedExchange(&g_pbPosMs, (LONG)(pv.hVal.QuadPart / 10000LL));
-            memset(&pv, 0, sizeof(pv));
-            if (SUCCEEDED(g_player->lpVtbl->GetDuration(g_player, &MFP_POSITIONTYPE_100NS, &pv)) && pv.vt == VT_I8)
-                InterlockedExchange(&g_pbDurMs, (LONG)(pv.hVal.QuadPart / 10000LL));
-        }
-        return 0;
-    }
-    return DefWindowProcW(h, msg, wp, lp);
-}
-
-static DWORD WINAPI PbThread(LPVOID param)
-{
-    MSG msg;
     WNDCLASSEXW wc;
-    (void)param;
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (InterlockedCompareExchange(&g_pbClassReg, 1, 0)) return;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = PbProc;
+    wc.lpfnWndProc = PbSessionProc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"LiteTunePlayback";
     RegisterClassExW(&wc);
-    /* MFPlay 要求窗口属于创建播放器的线程，消息窗即可 */
-    g_pbWnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
-                              HWND_MESSAGE, NULL, wc.hInstance, NULL);
-    if (!g_pbWnd) { CoUninitialize(); return 1; }
-    if (g_pbReady) SetEvent(g_pbReady);
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+}
+
+/* 会话线程内执行：命令都只作用于本会话自己的播放器 */
+static void PbSessionCmd(IMFPMediaPlayer *pl, PbCmd *c)
+{
+    if (!pl || !c) return;
+    switch (c->cmd) {
+    case PB_PAUSE:  pl->lpVtbl->Pause(pl); break;
+    case PB_RESUME: pl->lpVtbl->Play(pl); break;
+    case PB_STOP:   pl->lpVtbl->Stop(pl); break;
+    case PB_SEEK: {
+        PROPVARIANT pv;
+        memset(&pv, 0, sizeof(pv));
+        pv.vt = VT_I8;
+        pv.hVal.QuadPart = c->i64;
+        pl->lpVtbl->SetPosition(pl, &MFP_POSITIONTYPE_100NS, &pv);
+        break;
+    }
+    case PB_VOL:  pl->lpVtbl->SetVolume(pl, (float)c->i32 / 100.0f); break;
+    case PB_MUTE: pl->lpVtbl->SetMute(pl, c->i32 ? TRUE : FALSE); break;
+    case PB_RATE: pl->lpVtbl->SetRate(pl, (float)c->i32 / 100.0f); break;
+    default: break;
+    }
+}
+
+/* 创建播放器、打开媒体、开始播放（在会话线程的消息循环里执行） */
+static int PbSessionOpen(PbSession *s, IMFPMediaPlayer **ppl)
+{
+    IMFPMediaPlayer *pl = NULL;
+    IMFPMediaItem *item = NULL;
+    PlayerCallback *cb;
+    HRESULT hr;
+
+    cb = (PlayerCallback*)calloc(1, sizeof(PlayerCallback));
+    if (!cb) return 0;
+    cb->lpVtbl = &g_pcVtbl;
+    cb->ref = 1;
+    cb->id = s->id;
+    hr = MFPCreateMediaPlayer(NULL, FALSE, MFP_OPTION_NONE,
+                              (IMFPMediaPlayerCallback*)cb, s->wnd, &pl);
+    if (FAILED(hr) || !pl) {
+        PC_Release((IMFPMediaPlayerCallback*)cb);
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)hr);
+        return 0;
+    }
+    PC_Release((IMFPMediaPlayerCallback*)cb);   /* 播放器已持有引用 */
+
+    /* 同步打开：慢也只卡本会话线程；被切走时返回后立刻发现并退出 */
+    hr = pl->lpVtbl->CreateMediaItemFromURL(pl, s->url, TRUE, 0, &item);
+    if (s->id != g_pbGen || s->cancel) goto fail;
+    if (FAILED(hr) || !item) {
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR,
+                                 (LPARAM)(FAILED(hr) ? hr : E_FAIL));
+        goto fail;
+    }
+    hr = pl->lpVtbl->SetMediaItem(pl, item);
+    item->lpVtbl->Release(item);
+    item = NULL;
+    if (FAILED(hr) || s->id != g_pbGen || s->cancel) goto fail;
+    hr = pl->lpVtbl->Play(pl);
+    if (FAILED(hr)) {
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)hr);
+        goto fail;
+    }
+    pl->lpVtbl->SetVolume(pl, (float)s->vol / 100.0f);
+    pl->lpVtbl->SetMute(pl, s->mute ? TRUE : FALSE);
+    pl->lpVtbl->SetRate(pl, (float)s->rate / 100.0f);
+    *ppl = pl;
+    return 1;
+fail:
+    if (item) item->lpVtbl->Release(item);
+    pl->lpVtbl->SetMute(pl, TRUE);
+    pl->lpVtbl->Release(pl);
+    return 0;
+}
+
+/* 一个播放会话：自己连流/打开文件/播放/上报进度。网络慢也只慢自己。 */
+static DWORD WINAPI PbSessionThread(LPVOID param)
+{
+    PbSession *s = (PbSession*)param;
+    IMFPMediaPlayer *pl = NULL;
+    MSG msg;
+
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    s->wnd = CreateWindowExW(0, L"LiteTunePlayback", L"", 0, 0, 0, 0, 0,
+                             HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    if (!s->wnd) {
+        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)E_FAIL);
+        goto done;
+    }
+    /* 打开/播放放到消息循环里做（和原来可用的时序一致） */
+    {
+        PbCmd *c = (PbCmd*)calloc(1, sizeof(PbCmd));
+        if (c) c->cmd = PB_START;
+        if (!c || !PostMessageW(s->wnd, WM_PB_CMD, 0, (LPARAM)c)) { free(c); goto done; }
+    }
+
+    while (!s->cancel && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_PB_CMD) {
+            PbCmd *c = (PbCmd*)msg.lParam;
+            if (c) {
+                if (c->cmd == PB_START) {
+                    if (!PbSessionOpen(s, &pl)) { free(c); break; }
+                    SetTimer(s->wnd, 1, 200, NULL);
+                } else {
+                    PbSessionCmd(pl, c);
+                }
+                free(c);
+            }
+            continue;
+        }
+        if (msg.message == WM_TIMER && msg.wParam == 1) {
+            PROPVARIANT pv;
+            if (s->id != g_pbGen || !pl) continue;   /* 已切走：别再写当前进度 */
+            memset(&pv, 0, sizeof(pv));
+            if (SUCCEEDED(pl->lpVtbl->GetPosition(pl, &MFP_POSITIONTYPE_100NS, &pv)) && pv.vt == VT_I8)
+                InterlockedExchange(&g_pbPosMs, (LONG)(pv.hVal.QuadPart / 10000LL));
+            memset(&pv, 0, sizeof(pv));
+            if (SUCCEEDED(pl->lpVtbl->GetDuration(pl, &MFP_POSITIONTYPE_100NS, &pv)) && pv.vt == VT_I8)
+                InterlockedExchange(&g_pbDurMs, (LONG)(pv.hVal.QuadPart / 10000LL));
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+done:
+    if (s->wnd) { KillTimer(s->wnd, 1); DestroyWindow(s->wnd); s->wnd = NULL; }
+    /* 先静音再释放：Release 在卡住的直播流上可能耗时，避免旧声音和新声音重叠 */
+    if (pl) pl->lpVtbl->SetMute(pl, TRUE);
+    if (pl) pl->lpVtbl->Release(pl);
     CoUninitialize();
     return 0;
 }
 
-/* 启动播放线程（主窗创建后调用；幂等） */
-static void PbEnsureThread(void)
+/* 回收已作废的会话：等它自己退出（网络超时后），最多 30 秒再强杀 */
+static DWORD WINAPI PbReaper(LPVOID param)
 {
-    HANDLE th;
-    if (g_pbWnd || !g_pbReady) return;
-    th = CreateThread(NULL, 0, PbThread, NULL, 0, NULL);
-    if (!th) return;
-    CloseHandle(th);
-    WaitForSingleObject(g_pbReady, 2000);   /* 只等窗口创建，不等播放 */
+    PbSession *s = (PbSession*)param;
+    if (WaitForSingleObject(s->th, 30000) != WAIT_OBJECT_0)
+        TerminateThread(s->th, 0);
+    CloseHandle(s->th);
+    free(s->url);
+    free(s);
+    return 0;
+}
+
+/* 作废当前会话：不阻塞 UI、不等待；卡住的旧线程交给回收线程 */
+static void PbStopSession(void)
+{
+    PbSession *s = g_pbSess;
+    HANDLE r;
+    if (!s) return;
+    g_pbSess = NULL;
+    InterlockedExchange(&s->cancel, 1);
+    if (s->wnd) PostMessageW(s->wnd, WM_PB_CMD, 0, 0);   /* 唤醒消息循环 */
+    r = CreateThread(NULL, 0, PbReaper, s, 0, NULL);
+    if (r) { CloseHandle(r); return; }
+    if (WaitForSingleObject(s->th, 3000) != WAIT_OBJECT_0)
+        TerminateThread(s->th, 0);
+    CloseHandle(s->th);
+    free(s->url);
+    free(s);
 }
 
 static PbCmd* PbNewCmd(int cmd)
@@ -7475,11 +7475,17 @@ static PbCmd* PbNewCmd(int cmd)
     return c;
 }
 
+/* 命令只投递给“当前会话”；旧会话已被摘掉，不会收到任何命令 */
+static void PbSend(PbCmd *c)
+{
+    PbSession *s = g_pbSess;
+    if (!c) return;
+    if (!s || !s->wnd || !PostMessageW(s->wnd, WM_PB_CMD, 0, (LPARAM)c)) free(c);
+}
+
 static void PbPostCmd(int cmd)
 {
-    PbCmd *c = PbNewCmd(cmd);
-    if (!c) return;
-    if (!g_pbWnd || !PostMessageW(g_pbWnd, WM_PB_CMD, 0, (LPARAM)c)) free(c);
+    PbSend(PbNewCmd(cmd));
 }
 
 static void PbPostI32(int cmd, int v)
@@ -7487,7 +7493,7 @@ static void PbPostI32(int cmd, int v)
     PbCmd *c = PbNewCmd(cmd);
     if (!c) return;
     c->i32 = v;
-    if (!g_pbWnd || !PostMessageW(g_pbWnd, WM_PB_CMD, 0, (LPARAM)c)) free(c);
+    PbSend(c);
 }
 
 static void PbPostSeek(long long pos100ns)
@@ -7495,28 +7501,20 @@ static void PbPostSeek(long long pos100ns)
     PbCmd *c = PbNewCmd(PB_SEEK);
     if (!c) return;
     c->i64 = pos100ns;
-    if (!g_pbWnd || !PostMessageW(g_pbWnd, WM_PB_CMD, 0, (LPARAM)c)) free(c);
+    PbSend(c);
 }
 
-/* 播放线程收尾：释放播放器、销毁消息窗；最多等 3 秒 */
+/* 退出程序：作废当前会话即可，进程结束会回收线程 */
 static void PbShutdown(void)
 {
-    if (g_pbWnd) {
-        PbCmd *c = PbNewCmd(PB_QUIT);
-        if (c && PostMessageW(g_pbWnd, WM_PB_CMD, 0, (LPARAM)c)) {
-            int i;
-            for (i = 0; i < 300 && IsWindow(g_pbWnd); i++) Sleep(10);
-        } else if (c) {
-            free(c);
-        }
-        g_pbWnd = NULL;
-    }
-    if (g_pbReady) { CloseHandle(g_pbReady); g_pbReady = NULL; }
+    InterlockedIncrement(&g_pbGen);
+    PbStopSession();
 }
 
 static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
 {
-    PbCmd *c;
+    PbSession *s;
+    LONG id;
     g_pbHasPlayer = 1;
     /* 记录当前播放的本地文件，供手机 HTTP 服务流式输出 */
     EnterCriticalSection(&g_nowCs);
@@ -7526,25 +7524,31 @@ static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
     g_nowTitle[255] = 0;
     LeaveCriticalSection(&g_nowCs);
 
-    PbEnsureThread();
-    c = PbNewCmd(PB_PLAY);
-    if (!c) return;
-    c->url  = _wcsdup(path ? path : L"");
-    c->i32  = (int)SendMessageW(g_sldVol, TBM_GETPOS, 0, 0);
-    c->i32b = g_muted ? 1 : 0;
-    c->i32c = g_speed;
-    if (!c->url || !g_pbWnd || !PostMessageW(g_pbWnd, WM_PB_CMD, 0, (LPARAM)c)) {
-        free(c->url); free(c);
-        SetStatus(tr(TR_CANT_OPEN));
-        return;
-    }
+    /* 新会话代号先生效：旧会话说得再晚，事件也不会再影响 UI */
+    id = InterlockedIncrement(&g_pbGen);
+    PbStopSession();
+    InterlockedExchange(&g_pbPosMs, -1);
+    InterlockedExchange(&g_pbDurMs, -1);
+
+    s = (PbSession*)calloc(1, sizeof(PbSession));
+    if (!s) { SetStatus(tr(TR_CANT_OPEN)); return; }
+    s->url = _wcsdup(path ? path : L"");
+    if (!s->url) { free(s); SetStatus(tr(TR_CANT_OPEN)); return; }
+    s->id   = id;
+    s->vol  = (int)SendMessageW(g_sldVol, TBM_GETPOS, 0, 0);
+    s->mute = g_muted ? 1 : 0;
+    s->rate = g_speed;
+    s->th = CreateThread(NULL, 0, PbSessionThread, s, 0, &s->tid);
+    if (!s->th) { free(s->url); free(s); SetStatus(tr(TR_CANT_OPEN)); return; }
+    g_pbSess = s;
     UpdateWindowTitle();
 }
 
 static void PlayerStop(void)
 {
+    InterlockedIncrement(&g_pbGen);   /* 旧会话事件立即失效 */
     IcyStop();
-    PbPostCmd(PB_STOP);
+    PbStopSession();
     g_pbHasPlayer = 0;
     g_playState = 0;
     g_dur100ns = 0;
@@ -9661,19 +9665,10 @@ static void RequestPlayEpisode(int pod, int ep)
     e = &g_pods[pod].eps[ep];
 
     /* 改主意了：立即中止旧下载，转入新任务。
-     * 电台直播流转播客时只复位 UI/停元数据线程，不向播放线程发 Stop：
-     * 在直播流上 Stop 可能长时间不返回，把播放线程连同后续所有播放一起堵死。
-     * 新条目由 SetMediaItem 接管；若切换失败，错误事件会让下次播放重建播放器。 */
+     * 电台还在放就先停掉它（新架构下 PlayerStop 只是作废旧会话，不会阻塞）；
+     * 播客之间切换则让旧音频继续响到新条目就绪，再由新会话接管。 */
     if (g_downloading) AbortDownloadConnection();
-    if (g_radioPlayIdx >= 0) {
-        IcyStop();
-        g_radioPlayIdx = -1;
-        g_radioHdrValid = 0;
-        g_radioActiveCfg = 0;
-        g_playState = 0;
-        if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
-        if (g_btnPlay) InvalidateRect(g_btnPlay, NULL, TRUE);
-    }
+    if (g_radioPlayIdx >= 0) PlayerStop();
     g_playPod = pod;
     g_playEp  = ep;
     free(g_playUrl);
@@ -15703,9 +15698,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_hwndPodTip = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 L"LpPodTip", NULL, WS_POPUP, 0,0, 360, 120, hwnd, NULL, GetModuleHandleW(NULL), NULL);
         }
-        /* MFPlay 播放器必须在专用播放线程创建；UI 线程只投递命令 */
-        g_pbReady = CreateEventW(NULL, TRUE, FALSE, NULL);
-        PbEnsureThread();
+        /* 注册播放消息窗类；真正的播放器在每次播放的独立线程里创建 */
+        PbInit();
         return 0;
     }
 
@@ -17527,10 +17521,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         case MFP_EVENT_TYPE_ERROR:
             SetStatus(tr(TR_PLAY_ERROR));
-            /* 播/停状态一律复位：否则播放失败后按钮还停在“暂停”，像在播却无声。
-             * 同时标记下次播放前重建播放器，避免错误后一直“没声音”。 */
+            /* 播/停状态一律复位：否则播放失败后按钮还停在“暂停”，像在播却无声 */
             g_playState = 0;
-            InterlockedExchange(&g_pbReset, 1);
+            g_pbHasPlayer = 0;   /* 再点一次播放会重新发起（新会话） */
             InvalidateRect(g_btnPlay, NULL, TRUE);
             UpdateThumbbarPlayPause();
             if (g_radioPlayIdx >= 0) {
