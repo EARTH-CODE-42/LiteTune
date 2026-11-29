@@ -290,6 +290,11 @@ struct IcyMeta {                         /* UI 线程消费后 free */
     wchar_t artist[256];   /* 从 StreamTitle 解析：Artist - Title，缺 Artist 时留空 */
     wchar_t title[256];
 };
+/* 添加电台后的一次性台名解析结果（不通电台播放线程，拿完 icy-name 即断） */
+struct RadioNamed {
+    wchar_t url[512];
+    wchar_t name[128];
+};
 static struct IcyHeaders g_radioHdr;     /* 当前播放台的完整 ICY 头（简介/播放条复用） */
 
 static HWND     g_hwnd;   /* 主窗口句柄 */
@@ -540,6 +545,7 @@ static unsigned short g_httpPort = 0;                 /* 实际绑定成功的�
 #define WM_APP_CACHE_NOT_WRITABLE (WM_APP + 18)  /* 缓存目录不可写（UI 线程提示） */
 #define WM_APP_ICY_META     (WM_APP + 21) /* lParam=IcyMeta*（解析好的帧，UI 线程消费后 free） */
 #define WM_APP_ICY_HEADERS  (WM_APP + 22) /* lParam=IcyHeaders*（电台响应头信息） */
+#define WM_APP_RADIO_NAMED  (WM_APP + 23) /* lParam=RadioNamed*（添加后后台解析到的台名） */
 
 /* 拖放（OLE IDropTarget）：悬停行与拖放状态，实现见 WndProc 之前 */
 static IDropTarget *g_pDrop;             /* 全局拖放目标（进程内单例） */
@@ -7278,6 +7284,14 @@ static void PbHandlePlay(PbCmd *c)
             return;
         }
     }
+    /* 从直播流/上一集切到新条目：先 Stop 让播放器回到 STOPPED，
+     * 否则 MFPlay 在“直播源 → 本地文件”之间直接 SetMediaItem 偶发不生效 */
+    {
+        MFP_MEDIAPLAYER_STATE st = MFP_MEDIAPLAYER_STATE_EMPTY;
+        if (SUCCEEDED(g_player->lpVtbl->GetState(g_player, &st)) &&
+            (st == MFP_MEDIAPLAYER_STATE_PLAYING || st == MFP_MEDIAPLAYER_STATE_PAUSED))
+            g_player->lpVtbl->Stop(g_player);
+    }
     /* 第二个参数是 fSync：必须 TRUE，否则返回 S_OK 但 ppMediaItem 为 NULL，
      * 后面 SetMediaItem/Play 全被跳过（表现为完全没声音）。同步打开在播放线程
      * 执行，耗时也只影响播放线程，不卡 UI。 */
@@ -8916,10 +8930,12 @@ static int ShowRadioDetailHeaders(const struct IcyHeaders *hd)
         wcsncpy(r->name, hd->name, 127);
         r->name[127] = 0;
         r->autoName = 0;
-        SendMessageW(g_listPod, LB_DELETESTRING, (WPARAM)g_radioPlayIdx, 0);
-        SendMessageW(g_listPod, LB_INSERTSTRING, (WPARAM)g_radioPlayIdx, (LPARAM)r->name);
-        LbSelectOne(g_listPod, g_radioPlayIdx);
-        InvalidateRect(g_listPod, NULL, TRUE);
+        if (g_activeTab == 1) {   /* 播客页列表装的是订阅，别动它的行 */
+            SendMessageW(g_listPod, LB_DELETESTRING, (WPARAM)g_radioPlayIdx, 0);
+            SendMessageW(g_listPod, LB_INSERTSTRING, (WPARAM)g_radioPlayIdx, (LPARAM)r->name);
+            LbSelectOne(g_listPod, g_radioPlayIdx);
+            InvalidateRect(g_listPod, NULL, TRUE);
+        }
     }
     ShowRadioDetail(g_radioPlayIdx);
     RadioFormatText(fmt, 96);
@@ -9011,67 +9027,93 @@ static void PlayRadioStation(int idx)
 
 /* ================= ICY 元数据线程 ================= */
 
+/* ICY 文本 → 宽字符并清洗：优先严格 UTF-8（非法序列不会被替换成 U+FFFD），
+ * 失败时按单字节 Latin-1 展开（很多老电台用 ISO-8859-1/cp1251），
+ * 最后去掉控制符/替换符并压缩连续空格。 */
+static int IcyDecodeText(const char *s, int n, wchar_t *dst, int cap)
+{
+    int wn, i, out = 0;
+    if (!s || n <= 0 || !dst || cap <= 1) return 0;
+    wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, dst, cap - 1);
+    if (wn <= 0) {
+        for (i = 0; i < n && out < cap - 1; i++)
+            dst[out++] = (wchar_t)(unsigned char)s[i];
+    } else {
+        out = wn;
+    }
+    /* 清洗：U+FFFD（解码失败残留）、控制字符、连续空白 */
+    {
+        int w = 0;
+        for (i = 0; i < out; i++) {
+            wchar_t c = dst[i];
+            if (c == 0xFFFD || c < 0x20) continue;
+            if (c == L'\t') c = L' ';
+            if (c == L' ' && (w == 0 || dst[w - 1] == L' ')) continue;
+            dst[w++] = c;
+        }
+        while (w > 0 && dst[w - 1] == L' ') w--;
+        dst[w] = 0;
+        out = w;
+    }
+    return out;
+}
+
 /* 解析 StreamTitle='Artist - Title'; 或 StreamTitle='Title';
  * 输入是 UTF-8 帧内容（去掉帧长前缀后的原始字节，可能带多帧），
  * 只取第一对 StreamTitle=...，返回 0=无有效标题，1=成功。
  * Artist/Title 以 UTF-16 形式写入 IcyMeta 结构。 */
 static int IcyParseStreamTitle(const char *frame, int frameLen, struct IcyMeta *out)
 {
-    const char *p, *eq, *q;
-    int n;
+    static const char needle[] = "streamtitle=";   /* 小写：输入字符逐个转小写后比较 */
+    const char *p = NULL, *eq, *q;
+    int n, i, nl = (int)sizeof(needle) - 1;
+    wchar_t *wbuf;
     ZeroMemory(out, sizeof(*out));
     if (!frame || frameLen <= 0) return 0;
-    /* 不依赖 strcasestr（GNU 扩展），自己做不区分大小写搜索 */
-    {
-        const char *needle = "StreamTitle=";
-        int needleLen = (int)strlen(needle);
-        int remain = frameLen;
-        char f, nf;
-        p = NULL;
-        while (remain >= needleLen) {
-            int match = 1;
-            for (int i = 0; i < needleLen; i++) {
-                f = frame[i]; nf = needle[i];
-                if (f >= 'A' && f <= 'Z') f += 32;
-                if (nf >= 'A' && nf <= 'Z') nf += 32;
-                if (f != nf) { match = 0; break; }
-            }
-            if (match) { p = frame; break; }
-            frame++; remain--;
+    /* 帧长度内不区分大小写查找；用偏移而不是移动 frame 指针，
+     * 后面算剩余长度才不会多算 12 字节（越界读到堆内容 → 曲名重复/乱码） */
+    for (i = 0; i + nl <= frameLen; i++) {
+        int k, ok = 1;
+        for (k = 0; k < nl; k++) {
+            char c = frame[i + k];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != needle[k]) { ok = 0; break; }
         }
+        if (ok) { p = frame + i; break; }
     }
     if (!p) return 0;
-    eq = p + 12;   /* strlen("StreamTitle=") */
-    if (*eq != '\'') return 0;
-    eq++;
-    q = memchr(eq, '\'', (size_t)(frameLen - (int)(eq - frame)));
-    if (!q) return 0;
+    eq = p + nl;
+    n = frameLen - (int)(eq - frame);
+    if (n < 2 || *eq != '\'') return 0;
+    eq++; n--;
+    q = memchr(eq, '\'', (size_t)n);
+    if (!q) {
+        /* 超长标题把 4080 字节的帧撑满时没有结尾引号：退到帧内第一个 \0
+         * （Icecast 用 0 填充），绝不再往缓冲区外找引号 */
+        const char *z = (const char*)memchr(eq, 0, (size_t)n);
+        q = z ? z : eq + n;
+    }
     n = (int)(q - eq);
     if (n <= 0) return 0;
-    /* UTF-8 → UTF-16，然后按" - "拆 Artist/Title */
+    wbuf = (wchar_t*)malloc(((size_t)n + 1) * sizeof(wchar_t));
+    if (!wbuf) return 0;
+    if (!IcyDecodeText(eq, n, wbuf, n + 1)) { free(wbuf); return 0; }
     {
-        int wn = MultiByteToWideChar(CP_UTF8, 0, eq, n, NULL, 0);
-        wchar_t *wbuf;
-        if (wn <= 0) return 0;
-        wbuf = (wchar_t*)malloc(wn * sizeof(wchar_t));
-        if (!wbuf) return 0;
-        MultiByteToWideChar(CP_UTF8, 0, eq, n, wbuf, wn);
-        /* 找 " - "（前后空格，中间短横）；找不到就整个当 Title */
-        {
-            wchar_t *sep = wcsstr(wbuf, L" - ");
-            if (sep) {
-                int an = (int)(sep - wbuf);
-                wcsncpy_s(out->artist, 256, wbuf, an);
-                wcscpy_s(out->title, 256, sep + 3);
-            } else {
-                out->artist[0] = 0;
-                wcsncpy_s(out->title, 256, wbuf, wn);
-            }
+        wchar_t *sep = wcsstr(wbuf, L" - ");
+        if (sep && sep > wbuf) {
+            int an = (int)(sep - wbuf);
+            if (an > 255) an = 255;
+            wcsncpy(out->artist, wbuf, an);
+            out->artist[an] = 0;
+            wcsncpy(out->title, sep + 3, 255);
+            out->title[255] = 0;
+        } else {
+            wcsncpy(out->title, wbuf, 255);
+            out->title[255] = 0;
         }
-        free(wbuf);
     }
-    if (out->title[0] == 0 && out->artist[0] == 0) return 0;
-    return 1;
+    free(wbuf);
+    return (out->artist[0] || out->title[0]) ? 1 : 0;
 }
 
 /* 从 WinHTTP 读一个响应头字段（值返回 UTF-16，调用方保证 dst 够大） */
@@ -9300,6 +9342,75 @@ static void IcyStart(const wchar_t *url)
     }
 }
 
+/* 添加电台后立即在后台取 icy-name（不用等双击播放）。
+ * 只发请求拿响应头、不读音频，失败就静默放弃（列表保留按主机名起的名字）。 */
+static DWORD WINAPI RadioNameThread(LPVOID param)
+{
+    struct RadioNamed *rn = (struct RadioNamed*)param;
+    HINTERNET hSes = NULL, hCon = NULL, hReq = NULL;
+    URL_COMPONENTS uc;
+    wchar_t host[256], path[1024];
+    if (!rn) return 0;
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(rn->url, 0, 0, &uc)) goto done;
+    if (uc.dwHostNameLength >= 256 || uc.dwUrlPathLength >= 1024) goto done;
+    wcsncpy(host, uc.lpszHostName, uc.dwHostNameLength); host[uc.dwHostNameLength] = 0;
+    wcsncpy(path, uc.lpszUrlPath, uc.dwUrlPathLength);   path[uc.dwUrlPathLength] = 0;
+
+    hSes = WinHttpOpen(L"LiteTune/1.0 +Icy-MetaData",
+                       WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSes) goto done;
+    hCon = WinHttpConnect(hSes, host, (INTERNET_PORT)uc.nPort, 0);
+    if (!hCon) goto done;
+    hReq = WinHttpOpenRequest(hCon, L"GET", path, NULL, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+    if (!hReq) goto done;
+    {
+        DWORD t = 8000, z = 0;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_CONNECT_TIMEOUT, &t, sizeof(t));
+        WinHttpSetOption(hReq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &t, sizeof(t));
+        WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &z, sizeof(z));
+    }
+    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) goto done;
+    if (!WinHttpReceiveResponse(hReq, NULL)) goto done;
+    {
+        wchar_t hname[] = L"icy-name\0";
+        wchar_t val[128];
+        DWORD sz = sizeof(val);
+        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, hname, val, &sz, NULL) && val[0]) {
+            wcsncpy(rn->name, val, 127);
+            rn->name[127] = 0;
+            if (g_hwnd && PostMessageW(g_hwnd, WM_APP_RADIO_NAMED, 0, (LPARAM)rn))
+                rn = NULL;             /* 所有权交给 UI 线程 */
+        }
+    }
+done:
+    if (hReq) WinHttpCloseHandle(hReq);
+    if (hCon) WinHttpCloseHandle(hCon);
+    if (hSes) WinHttpCloseHandle(hSes);
+    free(rn);
+    return 0;
+}
+
+static void RadioAutoNameStart(const wchar_t *url)
+{
+    struct RadioNamed *rn;
+    HANDLE th;
+    if (!url || !url[0]) return;
+    rn = (struct RadioNamed*)calloc(1, sizeof(*rn));
+    if (!rn) return;
+    wcsncpy(rn->url, url, 511);
+    rn->url[511] = 0;
+    th = CreateThread(NULL, 0, RadioNameThread, rn, 0, NULL);
+    if (!th) { free(rn); return; }
+    CloseHandle(th);
+}
+
 static void SelectPodcast(int idx);   /* 前置声明：SwitchTab 切换回播客 tab 时选中首条 */
 
 static void SwitchTab(int tab)
@@ -9334,9 +9445,6 @@ static void SwitchTab(int tab)
      * 切 tab 时靠 LB_SETITEMHEIGHT 覆盖；这是改内部数据，不动 LayoutControls */
     SendMessageW(g_listPod, LB_SETITEMHEIGHT, 0,
                  (LPARAM)(g_activeTab == 1 ? 26 : 54));
-    /* 过滤框/收藏开关只对播客剧集有意义，电台页隐藏 */
-    if (g_editFilter) ShowWindow(g_editFilter, g_activeTab == 0 ? SW_SHOW : SW_HIDE);
-    if (g_btnFavOnly) ShowWindow(g_btnFavOnly, g_activeTab == 0 ? SW_SHOW : SW_HIDE);
     InvalidateRect(g_listPod, NULL, TRUE);
     InvalidateRect(g_btnTabPod, NULL, TRUE);
     InvalidateRect(g_btnTabRadio, NULL, TRUE);
@@ -9495,16 +9603,12 @@ static void RequestPlayEpisode(int pod, int ep)
     e = &g_pods[pod].eps[ep];
 
     /* 改主意了：立即中止旧下载，转入新任务。
-     * 目标已缓存 → 立即停旧播新；
-     * 未缓存 → 不打断当前播放，下载完成后 EP_READY 里
-     * PlayerPlayFile 创建新播放器时会自动接替旧音频 */
+     * 播放器只有一个实例，电台直播流/上一集还在出声时必须先彻底停掉：
+     * 直接在直播流上 SetMediaItem 换成本地文件，MFPlay 有时会切换失败
+     * （表现为“正在播放”+暂停图标但完全没声音）。 */
     if (g_downloading) AbortDownloadConnection();
-    {
-        wchar_t cache[MAX_PATH];
-        CachePathFor(e->url, cache, MAX_PATH);
-        if (GetFileAttributesW(cache) != INVALID_FILE_ATTRIBUTES)
-            PlayerStop();
-    }
+    if (g_playState != 0 || g_radioPlayIdx >= 0 || g_pbHasPlayer)
+        PlayerStop();
     g_playPod = pod;
     g_playEp  = ep;
     free(g_playUrl);
@@ -10661,16 +10765,16 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         HWND e, lab;
         UINT btnStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
         if (g_ibMode == 3) {
-            /* 添加电台：名称（可空）+ 流地址两行输入 */
-            HWND en = CreateWindowExW(0, L"EDIT", L"",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
-                12, 36, 408, 24, h, (HMENU)(INT_PTR)ID_IB_EDIT2, NULL, NULL);
+            /* 添加电台：流地址在上（默认焦点，最常见的粘贴目标）+ 名称（可空）在下 */
             e = CreateWindowExW(0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
-                12, 92, 408, 24, h, (HMENU)(INT_PTR)ID_IB_EDIT, NULL, NULL);
-            CreateWindowExW(0, L"STATIC", tr(TR_RADIO_NAME_LABEL),
-                WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 12, 408, 18, h, NULL, NULL, NULL);
+                12, 36, 408, 24, h, (HMENU)(INT_PTR)ID_IB_EDIT, NULL, NULL);
+            CreateWindowExW(0, L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                12, 92, 408, 24, h, (HMENU)(INT_PTR)ID_IB_EDIT2, NULL, NULL);
             CreateWindowExW(0, L"STATIC", tr(TR_RADIO_URL_LABEL),
+                WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 12, 408, 18, h, NULL, NULL, NULL);
+            CreateWindowExW(0, L"STATIC", tr(TR_RADIO_NAME_LABEL),
                 WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 68, 408, 18, h, NULL, NULL, NULL);
             if (g_darkMode) btnStyle |= BS_OWNERDRAW;
             IbOkCancelAt(h, btnStyle, 126);
@@ -10679,7 +10783,7 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
             }
             ApplyDarkTitlebar(h, g_darkMode);
-            SetFocus(en);
+            SetFocus(e);
             return 0;
         }
         /* 只用 WS_BORDER，不加 WS_EX_CLIENTEDGE：Win11 会给带 client edge
@@ -11114,6 +11218,8 @@ static void AskAddRadio(void)
     if (idx < 0) return;
     g_radioSel = idx;
     FillRadioList();
+    /* 名字是自动取的：立刻后台问电台要 icy-name，拿到后更新列表 */
+    if (g_radios[idx].autoName) RadioAutoNameStart(g_radios[idx].url);
 }
 
 /* 修改电台名称（不影响地址、历史与播放状态） */
@@ -16070,8 +16176,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
         /* 过滤输入框外圈 1px：让输入框与右侧两个开关在视觉上成组 */
-        if (g_editFilter && IsWindowVisible(g_editFilter) &&
-            g_rcFilterFrame.right > g_rcFilterFrame.left) {
+        if (g_editFilter && g_rcFilterFrame.right > g_rcFilterFrame.left) {
             HBRUSH fb = CreateSolidBrush(ThBtnBorder());
             RECT fr = g_rcFilterFrame;
             FrameRect(hdc, &fr, fb);
@@ -16214,14 +16319,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 swprintf(t, 64, tr(TR_CTX_DEL_RADIO_N_FMT), selCount);
                 MenuAdd(m, 0, 202, t);
             } else {
-                MenuAdd(m, 0, 201, tr(TR_CTX_RADIO_PLAY));
+                /* 正在播的台：菜单显示“暂停”（暂停中则显示“播放/继续”） */
+                int isCur = (item == g_radioPlayIdx && g_playState != 0);
+                MenuAdd(m, 0, 201, (isCur && g_playState == 1)
+                                    ? tr(TR_TB_PAUSE) : tr(TR_CTX_RADIO_PLAY));
                 MenuAdd(m, 0, 203, tr(TR_CTX_RADIO_RENAME));
                 MenuAddSep(m);
                 MenuAdd(m, 0, 202, tr(TR_CTX_DEL_RADIO));
             }
             cmd = PopupMenu(m, hwnd, pt);
             DestroyMenu(m);
-            if (cmd == 201) PlayRadioStation(item);
+            if (cmd == 201) {
+                if (item == g_radioPlayIdx && g_playState == 1) PbPostCmd(PB_PAUSE);
+                else if (item == g_radioPlayIdx && g_playState == 2) PbPostCmd(PB_RESUME);
+                else PlayRadioStation(item);
+            }
             else if (cmd == 202) {
                 if (selCount > 1 && isSel) DeleteSelectedRadios();
                 else { RemoveRadio(item); FillRadioList(); }
@@ -17036,11 +17148,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 UpdateNewCount(&g_pods[newIdx]);
                 PodInitRefresh(&g_pods[newIdx]);
                 /* 插入到"已缓存"虚拟行之前（无虚拟行时等同末尾追加）。
-                 * owner-draw 列表真正显示在 WM_DRAWITEM 里画，这里 lParam 仅作占位 */
-                SendMessageW(g_listPod, LB_INSERTSTRING, newIdx,
-                    (LPARAM)(pod->loadFailed ? tr(TR_FEED_FAIL_TITLE) : (pod->title ? pod->title : L"")));
+                 * owner-draw 列表真正显示在 WM_DRAWITEM 里画，这里 lParam 仅作占位。
+                 * 电台页的列表框装的是电台，绝不能把订阅行插进去（否则画出一排 "?"），
+                 * 切回播客页时 FillPodcastsFromMemory 会按 g_pods 重建。 */
+                if (g_activeTab == 0)
+                    SendMessageW(g_listPod, LB_INSERTSTRING, newIdx,
+                        (LPARAM)(pod->loadFailed ? tr(TR_FEED_FAIL_TITLE) : (pod->title ? pod->title : L"")));
                 g_podCount++;
-                if (incremental) {
+                if (g_activeTab == 0 && incremental) {
                     if (g_viewCached) {
                         /* 正在看离线列表：保持虚拟行选中，只让新播客排在前面 */
                         LbSelectOne(g_listPod, g_podCount);
@@ -17049,7 +17164,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         LbSelectOne(g_listPod, newIdx);
                         SelectPodcast(newIdx);
                     }
-                } else if (g_viewCached) {
+                } else if (g_activeTab == 0 && g_viewCached) {
                     /* 启动时预置了“已缓存”选中：插入真实播客后选中跟随虚拟行 */
                     LbSelectOne(g_listPod, g_podCount);
                 }
@@ -17067,22 +17182,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_feedsLoading = 0;
         RefreshCachedEntry();   /* 末尾补“已缓存”行（有本地音频时） */
         MetaCacheRenameAll();   /* 旧 feed_/hdr 哈希名换成可读名 */
-        if (g_podCount > 0) {
-            int cursel = (int)SendMessageW(g_listPod, LB_GETCURSEL, 0, 0);
-            SetStatus(tr(TR_READY));
-            /* 单条添加时新条目已在 FEED_ADDED 中选中；全量刷新默认第一条。
-             * 启动时为离线预置了“已缓存”选中，订阅加载成功后切到第一条 */
-            if (cursel == LB_ERR || (g_fullReload && g_viewCached)) {
-                LbSelectOne(g_listPod, 0);
-                SelectPodcast(0);
+        /* 电台页正在放台：不要用订阅加载的状态覆盖“正在收听” */
+        if (g_activeTab == 0) {
+            if (g_podCount > 0) {
+                int cursel = (int)SendMessageW(g_listPod, LB_GETCURSEL, 0, 0);
+                SetStatus(tr(TR_READY));
+                /* 单条添加时新条目已在 FEED_ADDED 中选中；全量刷新默认第一条。
+                 * 启动时为离线预置了“已缓存”选中，订阅加载成功后切到第一条 */
+                if (cursel == LB_ERR || (g_fullReload && g_viewCached)) {
+                    LbSelectOne(g_listPod, 0);
+                    SelectPodcast(0);
+                }
+            } else if (g_cacheRowHere) {
+                SetStatus(tr(TR_OFFLINE_HINT));
+                /* 直接选中“已缓存”行，离线音频一目了然 */
+                LbSelectOne(g_listPod, g_podCount);
+                SelectPodcast(g_podCount);
+            } else {
+                SetStatus(tr(TR_NO_FEEDS_HINT));
             }
-        } else if (g_cacheRowHere) {
-            SetStatus(tr(TR_OFFLINE_HINT));
-            /* 直接选中“已缓存”行，离线音频一目了然 */
-            LbSelectOne(g_listPod, g_podCount);
-            SelectPodcast(g_podCount);
-        } else {
-            SetStatus(tr(TR_NO_FEEDS_HINT));
         }
         TryResumePlayback();   /* 启动续播：有记忆位置时自动恢复上次播放 */
         LastEpPurgeOrphans();  /* 清掉对不上现有订阅的“上次听到”记录 */
@@ -17206,6 +17324,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
+    case WM_APP_RADIO_NAMED: {
+        /* 添加电台后的后台解析结果：按地址找回条目（下标可能因拖动/删除变化） */
+        struct RadioNamed *rn = (struct RadioNamed *)lParam;
+        if (!rn) return 0;
+        if (rn->name[0]) {
+            int i = RadioFindByUrl(rn->url);
+            if (i >= 0 && g_radios[i].autoName) {
+                wcsncpy(g_radios[i].name, rn->name, 127);
+                g_radios[i].name[127] = 0;
+                g_radios[i].autoName = 0;
+                if (g_activeTab == 1 && i < (int)SendMessageW(g_listPod, LB_GETCOUNT, 0, 0)) {
+                    SendMessageW(g_listPod, LB_DELETESTRING, (WPARAM)i, 0);
+                    SendMessageW(g_listPod, LB_INSERTSTRING, (WPARAM)i, (LPARAM)g_radios[i].name);
+                    LbSelectOne(g_listPod, g_radioSel);
+                    InvalidateRect(g_listPod, NULL, TRUE);
+                    if (g_radioSel == i) ShowRadioDetail(i);
+                }
+            }
+        }
+        free(rn);
+        return 0;
+    }
+
     case WM_APP_ICY_META: {
         /* ICY 线程回传 StreamTitle，UI 线程追加到中间曲目历史 + 刷新状态栏 */
         struct IcyMeta *m = (struct IcyMeta *)lParam;
@@ -17240,7 +17381,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 InvalidateRect(g_btnPlay, NULL, TRUE);   /* 图标变成“暂停” */
                 UpdateThumbbarPlayPause();
                 /* 电台：切台期间若旧错误事件先到，这里把蓝条/状态修回来 */
-                if (g_activeTab == 1 && g_radioPlayIdx < 0 &&
+                if (g_activeTab == 1 && g_radioPlayIdx < 0 && g_playPod < 0 &&
                     g_radioSel >= 0 && g_radioSel < g_radioCount)
                     g_radioPlayIdx = g_radioSel;
                 d = PlayerGet100ns(1);
@@ -17321,10 +17462,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         case MFP_EVENT_TYPE_ERROR:
             SetStatus(tr(TR_PLAY_ERROR));
+            /* 播/停状态一律复位：否则播放失败后按钮还停在“暂停”，像在播却无声 */
+            g_playState = 0;
+            InvalidateRect(g_btnPlay, NULL, TRUE);
+            UpdateThumbbarPlayPause();
             if (g_radioPlayIdx >= 0) {
                 g_radioPlayIdx = -1;
                 g_radioHdrValid = 0;
-                g_playState = 0;
                 if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
             }
             break;
