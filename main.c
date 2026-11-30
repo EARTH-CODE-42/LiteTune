@@ -258,7 +258,8 @@ typedef struct {
     int      autoName;               /* 1=台名是自动取的，收到 icy-name 后自动更新 */
 } RadioStation;
 static int      g_activeTab = 0;       /* 0 = Podcast, 1 = Radio */
-static int      g_radioHistSort = 0;   /* 曲目历史排序：0=按时间（默认） 1=按曲目名，写入 ini */
+static int      g_radioHistSort = 0;   /* 曲目历史排序键：0=按时间（默认） 1=按曲目名，写入 ini */
+static int      g_radioHistDir  = 1;   /* 曲目历史排序方向：1=升序 -1=降序，写入 ini */
 static RadioStation g_radios[MAX_RADIOS];
 static int      g_radioCount = 0;
 static int      g_radioPlayIdx = -1;   /* 正在播放的电台下标，-1 = 无 */
@@ -2246,14 +2247,14 @@ static int DrawHeaderItem(DRAWITEMSTRUCT *di)
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     /* 当前排序列右侧画升降序小三角。
      * di->itemID 是列索引，排序状态是枚举/选项值，需按视图映射回来：
-     *   电台：0=曲目 1=时间，两者都按升序
+     *   电台：0=曲目 1=时间，方向由 g_radioHistDir 决定
      *   普通视图：0=标题 1=日期 2=时长
      *   缓存视图：0=播客 1=标题 2=时长 */
     {
         int sortColIdx = -1, asc = (g_sortDir > 0);
         if (GetParent(di->hwndItem) == g_listEp && g_activeTab == 1) {
             sortColIdx = g_radioHistSort ? 0 : 1;
-            asc = 1;
+            asc = (g_radioHistDir > 0);
         } else if (g_viewCached) {
             if (g_sortCol == SORT_PODCAST) sortColIdx = 0;
             else if (g_sortCol == SORT_TITLE) sortColIdx = 1;
@@ -5418,6 +5419,9 @@ static void ParseConfigLine(char *line)
         else if (strcmp(s, "radiosort") == 0) {
             g_radioHistSort = atoi(val) ? 1 : 0;
         }
+        else if (strcmp(s, "radiosortdir") == 0) {
+            g_radioHistDir = atoi(val) < 0 ? -1 : 1;
+        }
     } else if (strstr(s, "://")) {
         AddFeedUrl(s);   /* [feeds] 段或旧 txt 的裸 URL */
     }
@@ -5572,6 +5576,7 @@ static void LoadConfig(void)
     free(g_feedUrls);
     g_feedUrls = NULL; g_feedUrlCount = 0;
     g_sortCol = SORT_DATE; g_sortDir = -1;
+    g_radioHistSort = 0; g_radioHistDir = 1;
     g_w1perm = 323; g_w2perm = 383;
     g_volume = 80; g_winW = 480; g_winH = 360;
     g_colW[0] = 110; g_colW[1] = 88; g_colW[2] = 44;
@@ -5805,6 +5810,7 @@ static char *BuildConfigText(DWORD *lenOut)
         if (g_radioActiveCfg) SbAddf(&sb, "radioactive=1\n");
         SbAddf(&sb, "lasttab=%d\n", g_activeTab);
         SbAddf(&sb, "radiosort=%d\n", g_radioHistSort);
+        SbAddf(&sb, "radiosortdir=%d\n", g_radioHistDir);
     }
 
     SbAddf(&sb, "\n[feeds]\n");
@@ -5903,6 +5909,23 @@ static void SortPodcast(Podcast *p)
     qsort(p->eps, p->epCount, sizeof(Episode), EpCmp);
 }
 
+/* 排序重排 eps 数组后，按 URL 找回“正在播放”的剧集下标。
+ * 不重定位的话绿色播放标记会停在旧下标对应的行上（看起来标到了别的剧集） */
+static void RebindPlayingEp(Podcast *p)
+{
+    int i;
+    Podcast *playing;
+    if (g_playPod < 0 || g_playPod > g_podCount || !g_playUrl) return;
+    playing = (g_playPod == g_podCount) ? &g_cachePod : &g_pods[g_playPod];
+    if (playing != p) return;
+    g_playEp = -1;
+    for (i = 0; i < p->epCount; i++)
+        if (p->eps[i].url && wcscmp(p->eps[i].url, g_playUrl) == 0) {
+            g_playEp = i;
+            break;
+        }
+}
+
 /* 封面只用于 48px 列表项和 96px 提示卡；解码时就把最长边缩到 192，
  * 否则一张 3000x3000 的 32 位 HBITMAP 会白占 36MB 常驻内存 */
 #define COVER_DECODE_MAX 192
@@ -5927,7 +5950,7 @@ static HBITMAP DecodeImageMem(const char *data, DWORD len)
         GdipGetImageHeight((GpImage*)bmp, &h);
         if (w > COVER_DECODE_MAX || h > COVER_DECODE_MAX) {
             /* 按最长边等比缩小；GdipGetImageThumbnail 可能直接用内嵌缩略图 */
-            UINT tw = w, th = h;
+            UINT tw = COVER_DECODE_MAX, th = COVER_DECODE_MAX;
             GpImage *small = NULL;
             if (w >= h) th = (UINT)((unsigned long long)h * COVER_DECODE_MAX / w);
             else        tw = (UINT)((unsigned long long)w * COVER_DECODE_MAX / h);
@@ -7198,6 +7221,8 @@ static void FormatInfoText(wchar_t *out, int max)
     }
 }
 
+static void EnsureMF(void);   /* 定义在播放引擎段：探测音频前也要先初始化 */
+
 static void ProbeAudio(const wchar_t *path, wchar_t *out, int outMax, long long *outDur100ns)
 {
     IMFSourceReader *reader = NULL;
@@ -7207,6 +7232,7 @@ static void ProbeAudio(const wchar_t *path, wchar_t *out, int outMax, long long 
     const wchar_t *fmtName = L"";
     HRESULT hr;
 
+    EnsureMF();   /* MF 延迟到首次使用：探测也可能早于播放，必须先初始化 */
     *outDur100ns = 0;
     wcscpy_s(out, outMax, L"");
     g_fmtValid = 0;
@@ -8959,6 +8985,7 @@ static void SelectCachedView(void)
     g_curEp = -1;               /* 进入缓存视图时重置剧集选中 */
     FreeCachePodcast();
     LoadCachePodcast();
+    RebindPlayingEp(&g_cachePod);   /* 重新扫描会重排，绿色播放标记需按 URL 找回 */
     SetEpisodeColumns(1);
     FillEpisodeList();
     swprintf(buf, 256, tr(TR_CACHE_VIEW_DESC), g_cachePod.epCount);
@@ -9023,27 +9050,38 @@ static void RadioHistAddRow(const wchar_t *line)
     }
 }
 
-/* 某台的曲目历史填进中间列表（默认最旧在上，新的追加在下方） */
+/* 曲目行里 tab 之后的部分（没有 tab 时整行就是曲目名） */
+static const wchar_t* RadioHistTitle(const wchar_t *line)
+{
+    const wchar_t *t = line ? wcschr(line, L'\t') : NULL;
+    return t ? t + 1 : (line ? line : L"");
+}
+
+/* 某台的曲目历史填进中间列表。时间升序时历史数组天然最旧在前；
+ * 其它组合只排显示顺序，持久历史仍按时间追加 */
 static void FillRadioHistory(int i)
 {
-    int j, n;
+    int j, n, *ord = NULL;
     SendMessageW(g_listEp, LVM_DELETEALLITEMS, 0, 0);
     SetRadioColumns();
     if (i < 0 || i >= g_radioCount) return;
     n = g_radios[i].histCount;
-    if (g_radioHistSort == 1 && n > 1) {
-        /* 只排显示顺序，持久历史仍按时间追加；n<=30，插入排序足够 */
-        int *ord = (int*)malloc(n * sizeof(int));
+    if (n <= 0) return;
+    if (g_radioHistSort == 0 && g_radioHistDir > 0) {
+        for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[j]);
+    } else {
+        /* 只排显示顺序：n<=30，插入排序足够 */
+        ord = (int*)malloc(n * sizeof(int));
         if (ord) {
             for (j = 0; j < n; j++) ord[j] = j;
             for (j = 1; j < n; j++) {
                 int v = ord[j], k = j - 1;
-                const wchar_t *tv = wcschr(g_radios[i].hist[v], L'\t');
-                tv = tv ? tv + 1 : g_radios[i].hist[v];
                 while (k >= 0) {
-                    const wchar_t *tk = wcschr(g_radios[i].hist[ord[k]], L'\t');
-                    tk = tk ? tk + 1 : g_radios[i].hist[ord[k]];
-                    if (_wcsicmp(tk, tv) <= 0) break;
+                    const wchar_t *a = g_radios[i].hist[ord[k]];
+                    const wchar_t *b = g_radios[i].hist[v];
+                    int c = (g_radioHistSort ? _wcsicmp(RadioHistTitle(a), RadioHistTitle(b))
+                                             : _wcsicmp(a, b)) * g_radioHistDir;
+                    if (c <= 0) break;
                     ord[k + 1] = ord[k];
                     k--;
                 }
@@ -9051,13 +9089,13 @@ static void FillRadioHistory(int i)
             }
             for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[ord[j]]);
             free(ord);
-            return;
+        } else {
+            for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[j]);
         }
     }
-    for (j = 0; j < n; j++)
-        RadioHistAddRow(g_radios[i].hist[j]);
-    if (n > 0)
-        SendMessageW(g_listEp, LVM_ENSUREVISIBLE, (WPARAM)(n - 1), FALSE);
+    /* 新曲目在下方（升序）时滚到末尾，降序时滚到顶部 */
+    SendMessageW(g_listEp, LVM_ENSUREVISIBLE,
+                 g_radioHistDir > 0 ? (WPARAM)(n - 1) : 0, FALSE);
 }
 
 static void FillRadioList(void)
@@ -9216,7 +9254,9 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
     swprintf(line, 700, L"%s\t%s", ts, full);
     RadioHistAppend(g_radioPlayIdx, line);
     if (g_activeTab == 1) {
-        if (g_radioHistSort == 1) FillRadioHistory(g_radioPlayIdx);  /* 名称排序下重排 */
+        /* 只有“时间升序”新曲目正好接在末尾；名称序/降序都要重排 */
+        if (g_radioHistSort == 1 || g_radioHistDir < 0)
+            FillRadioHistory(g_radioPlayIdx);
         else RadioHistAddRow(line);   /* 不在电台页就别动播客剧集列表 */
     }
 }
@@ -9773,6 +9813,7 @@ static void SelectPodcast(int idx)
         return;
     }
     SortPodcast(&g_pods[idx]);
+    RebindPlayingEp(&g_pods[idx]);
     FillEpisodeList();
     ShowPodcastDetail(idx);
     SyncScrollBar(g_vsEp);
@@ -9819,6 +9860,7 @@ static void ChangeSort(int col)
     if (sel >= 0 && sel < p->epCount) oldOrig = p->eps[sel].origIdx;
 
     SortPodcast(p);
+    RebindPlayingEp(p);
     FillEpisodeList();
 
     for (i = 0; i < p->epCount; i++) {
@@ -9826,6 +9868,7 @@ static void ChangeSort(int col)
         if (p->eps[i].origIdx == oldOrig) {
             row = RowOfEpIdx(i);
             if (row < 0) break;   /* 被过滤掉：不再恢复选中 */
+            g_curEp = i;          /* 选中项跟着剧集走，而不是旧下标 */
             SendMessageW(g_listEp, LVM_ENSUREVISIBLE, row, FALSE);
             SendMessageW(g_listEp, LVM_SETITEMSTATE, row,
                 (LPARAM)&(LVITEMW){ .state = LVIS_SELECTED|LVIS_FOCUSED,
@@ -17122,8 +17165,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (g_activeTab == 0) {
                     ChangeSort(hdr->iItem);
                 } else if (hdr->iItem <= 1) {
-                    /* 电台曲目：点“曲目”按名称排，点“时间”恢复时间序（写入 ini） */
-                    g_radioHistSort = (hdr->iItem == 0) ? 1 : 0;
+                    /* 电台曲目：0=曲目（按名称）、1=时间；同列再点切换升降序（写入 ini） */
+                    int key = (hdr->iItem == 0) ? 1 : 0;
+                    if (g_radioHistSort == key) g_radioHistDir = -g_radioHistDir;
+                    else { g_radioHistSort = key; g_radioHistDir = 1; }
                     FillRadioHistory(g_radioSel);
                     SaveConfig();
                 }
@@ -17787,7 +17832,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     long long t = g_resumeSeek100ns;
                     g_resumeSeek100ns = 0;
                     if (g_dur100ns > 0 && t >= g_dur100ns) t = 0;   /* 已到片尾就从头 */
-                    if (t > 0) PbPostSeek(t);
+                    if (t > 0) {
+                        PbPostSeek(t);
+                        /* 立刻把进度条/时间刷到续播位置：若启动时是暂停态，
+                         * 播放计时器不会再跑，等下也不会有人来修这两处 */
+                        g_posSec = (int)(t / 10000000);
+                        g_durSec = g_dur100ns > 0 ? (int)(g_dur100ns / 10000000) : 0;
+                        ShowTimeLabel(g_posSec, g_durSec);
+                        if (g_dur100ns > 0)
+                            SendMessageW(g_sldSeek, TBM_SETPOS, TRUE,
+                                         (LPARAM)(t * 1000 / g_dur100ns));
+                    }
                 }
                 /* 退出时是暂停：定位完成即暂停，恢复到暂停状态（不自动出声） */
                 if (g_resumePaused) {
