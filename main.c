@@ -436,9 +436,9 @@ static ULONG_PTR g_gdipToken = 0;
 static volatile int g_feedsLoading = 0;
 static volatile int g_downloading  = 0;
 static int      g_fullReload = 0;    /* 本次加载是否为全量刷新（区别于单条添加） */
-static int      g_feedsNetFirst = 0; /* 1=联网刷新（状态栏显示进度）；0=启动缓存装填（不打扰状态栏） */
 
 /* 播放 */
+static volatile LONG g_mfInited = 0;  /* Media Foundation 是否已初始化（首次播放才初始化） */
 static volatile LONG g_pbGen = 0;     /* 当前播放会话代号：换一次播放 +1，旧会话事件按代号丢弃 */
 static int  g_playState = 0;          /* 0=停止 1=播放 2=暂停 */
 static int  g_seeking   = 0;
@@ -2194,6 +2194,19 @@ static void SyncDescScrollBar(void)
     if (!g_descHidden && !g_subInDesc) SyncScrollBar(g_vsDesc);
 }
 
+/* 播放失败的状态栏文案：音频设备缺失/失效单独提示，其余统一“播放出错”。
+ * 播客与电台共用，避免同一个错误两边给出不同说法 */
+static const wchar_t* PlayFailText(HRESULT hr)
+{
+    unsigned long c = (unsigned long)hr;
+    if (c == 0xC00D4A43UL ||   /* MF_E_NO_AUDIO_PLAYBACK_DEVICE */
+        c == 0xC00D4A44UL ||   /* MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED */
+        c == 0xC00D4A45UL ||   /* MF_E_AUDIO_SERVICE_NOT_RUNNING */
+        (c & 0xFFFF0000UL) == 0x88890000UL)   /* AUDCLNT_E_* */
+        return tr(TR_NO_AUDIO_DEV);
+    return tr(TR_PLAY_ERROR);
+}
+
 /* 暗色表头自绘（WM_DRAWITEM/ODT_HEADER 由表头的父窗口 ListView 接收） */
 static int DrawHeaderItem(DRAWITEMSTRUCT *di)
 {
@@ -2231,13 +2244,17 @@ static int DrawHeaderItem(DRAWITEMSTRUCT *di)
     if (htext[0])
         DrawTextW(di->hDC, htext, -1, &tr,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    /* 当前排序列右侧画升降序小三角（仅剧集列表有排序状态）。
-     * di->itemID 是列索引，g_sortCol 是排序枚举值，需按视图映射回来：
+    /* 当前排序列右侧画升降序小三角。
+     * di->itemID 是列索引，排序状态是枚举/选项值，需按视图映射回来：
+     *   电台：0=曲目 1=时间，两者都按升序
      *   普通视图：0=标题 1=日期 2=时长
      *   缓存视图：0=播客 1=标题 2=时长 */
     {
-        int sortColIdx = -1;
-        if (g_viewCached) {
+        int sortColIdx = -1, asc = (g_sortDir > 0);
+        if (GetParent(di->hwndItem) == g_listEp && g_activeTab == 1) {
+            sortColIdx = g_radioHistSort ? 0 : 1;
+            asc = 1;
+        } else if (g_viewCached) {
             if (g_sortCol == SORT_PODCAST) sortColIdx = 0;
             else if (g_sortCol == SORT_TITLE) sortColIdx = 1;
             else if (g_sortCol == SORT_DUR) sortColIdx = 2;
@@ -2251,7 +2268,7 @@ static int DrawHeaderItem(DRAWITEMSTRUCT *di)
             HBRUSH ab = CreateSolidBrush(ThHeaderText());
             HGDIOBJ ob = SelectObject(di->hDC, ab);
             POINT tri[3];
-            if (g_sortDir < 0) {  /* 降序 ▼ */
+            if (!asc) {  /* 降序 ▼ */
                 tri[0].x=cx-3; tri[0].y=cy-1;
                 tri[1].x=cx+3; tri[1].y=cy-1;
                 tri[2].x=cx;   tri[2].y=cy+4;
@@ -4854,6 +4871,13 @@ static int UrlCacheFind(unsigned int h, const wchar_t *prefix,
     return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
 }
 
+/* 启动加载前判断该订阅是否有 XML 缓存：没有就一定会联网 */
+static int FeedCacheExists(const char *url)
+{
+    wchar_t p[MAX_PATH];
+    return UrlCacheFind(LastEpHash(url), L"feed_", L"xml", p, MAX_PATH);
+}
+
 /* 写路径：已有缓存（新名或旧名）就原地更新，否则用旧前缀名 */
 static void UrlCachePath(const char *url, const wchar_t *prefix,
                          const wchar_t *ext, wchar_t *out, int outMax)
@@ -5879,7 +5903,11 @@ static void SortPodcast(Podcast *p)
     qsort(p->eps, p->epCount, sizeof(Episode), EpCmp);
 }
 
-/* 内存图像数据解码为 HBITMAP（保留原始分辨率，列表/提示窗按需缩放） */
+/* 封面只用于 48px 列表项和 96px 提示卡；解码时就把最长边缩到 192，
+ * 否则一张 3000x3000 的 32 位 HBITMAP 会白占 36MB 常驻内存 */
+#define COVER_DECODE_MAX 192
+
+/* 内存图像数据解码为 HBITMAP（缩放到显示需要的尺寸） */
 static HBITMAP DecodeImageMem(const char *data, DWORD len)
 {
     HGLOBAL hMem;
@@ -5894,8 +5922,23 @@ static HBITMAP DecodeImageMem(const char *data, DWORD len)
 
     if (CreateStreamOnHGlobal(hMem, TRUE, &stm) != S_OK) { GlobalFree(hMem); return NULL; }
     if (GdipCreateBitmapFromStream(stm, &bmp) == 0 && bmp) {
-        /* 直接转出原始尺寸的 HBITMAP，调用方按需缩放 */
-        GdipCreateHBITMAPFromBitmap(bmp, &hbmp, 0);
+        UINT w = 0, h = 0;
+        GdipGetImageWidth((GpImage*)bmp, &w);
+        GdipGetImageHeight((GpImage*)bmp, &h);
+        if (w > COVER_DECODE_MAX || h > COVER_DECODE_MAX) {
+            /* 按最长边等比缩小；GdipGetImageThumbnail 可能直接用内嵌缩略图 */
+            UINT tw = w, th = h;
+            GpImage *small = NULL;
+            if (w >= h) th = (UINT)((unsigned long long)h * COVER_DECODE_MAX / w);
+            else        tw = (UINT)((unsigned long long)w * COVER_DECODE_MAX / h);
+            if (tw < 1) tw = 1;
+            if (th < 1) th = 1;
+            if (GdipGetImageThumbnail((GpImage*)bmp, tw, th, &small, NULL, NULL) == 0 && small) {
+                GdipCreateHBITMAPFromBitmap((GpBitmap*)small, &hbmp, 0);
+                GdipDisposeImage(small);
+            }
+        }
+        if (!hbmp) GdipCreateHBITMAPFromBitmap(bmp, &hbmp, 0);
         GdipDisposeImage((GpImage*)bmp);
     }
     stm->lpVtbl->Release(stm);
@@ -6566,13 +6609,19 @@ static DWORD WINAPI FeedLoaderThread(LPVOID param)
     int i, loaded = 0, nf = a->netFirst;
 
     for (i = 0; i < a->count; i++) {
-        Podcast *pod = LoadOneFeed(a->urls[i], a->netFirst);
+        int needNet = a->netFirst || !FeedCacheExists(a->urls[i]);
+        Podcast *pod;
+        /* 只有真需要联网（刷新或缓存缺失）才上报进度：
+         * 启动时缓存全部命中的秒开不该闪“正在加载订阅” */
+        if (needNet)
+            PostMessageW(g_hwnd, WM_APP_FEED_PROGRESS, i, a->count);
+        pod = LoadOneFeed(a->urls[i], a->netFirst);
         if (pod) {
             PostMessageW(g_hwnd, WM_APP_FEED_ADDED, 0, (LPARAM)pod);
             if (!pod->loadFailed) loaded++;
         }
-        /* 每条完成（成败都算）上报进度，状态栏显示 已加载/总数 */
-        PostMessageW(g_hwnd, WM_APP_FEED_PROGRESS, i + 1, a->count);
+        if (needNet)
+            PostMessageW(g_hwnd, WM_APP_FEED_PROGRESS, i + 1, a->count);
     }
     FreeFeedLoadArg(a);
     /* lParam 带 netFirst：启动加载（0）不弹新剧集气泡，联网刷新（1）才弹 */
@@ -6609,7 +6658,6 @@ static void AddSingleFeedEx(const char *url, int replace)
     a->replace = replace;
     if (!a->url) { free(a); return; }
     SetStatus(tr(TR_LOADING_FEEDS));
-    g_feedsNetFirst = 1;   /* 单条添加/单条刷新都是真联网，显示进度 */
     g_feedsLoading = 1;
     g_fullReload = 0;
     {
@@ -7356,6 +7404,20 @@ static void PbSessionCmd(IMFPMediaPlayer *pl, PbCmd *c)
     }
 }
 
+/* Media Foundation 只在首次播放时初始化：不播放就不加载解码器/音频栈，
+ * 空闲时常驻内存低一个数量级。g_mfInited：0=未初始化 1=初始化中 2=已就绪 */
+static void EnsureMF(void)
+{
+    LONG st = InterlockedCompareExchange(&g_mfInited, 1, 0);
+    if (st == 2) return;
+    if (st == 1) {   /* 别的会话线程正在初始化：等它就绪 */
+        while (g_mfInited != 2) Sleep(10);
+        return;
+    }
+    MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    InterlockedExchange(&g_mfInited, 2);
+}
+
 /* 创建播放器、打开媒体、开始播放（在会话线程的消息循环里执行） */
 static int PbSessionOpen(PbSession *s, IMFPMediaPlayer **ppl)
 {
@@ -7364,6 +7426,7 @@ static int PbSessionOpen(PbSession *s, IMFPMediaPlayer **ppl)
     PlayerCallback *cb;
     HRESULT hr;
 
+    EnsureMF();
     cb = (PlayerCallback*)calloc(1, sizeof(PlayerCallback));
     if (!cb) return 0;
     cb->lpVtbl = &g_pcVtbl;
@@ -10106,9 +10169,8 @@ static void ReloadFeeds(int netFirst)
     SendMessageW(g_listPod, LB_RESETCONTENT, 0, 0);
     SendMessageW(g_listEp, LVM_DELETEALLITEMS, 0, 0);
     SetWindowTextW(g_editDesc, L"");
-    /* 启动是缓存装填，不该把状态栏刷成“正在加载订阅”：直接显示就绪。
-     * 只有手动/自动联网刷新才提示加载进度 */
-    g_feedsNetFirst = netFirst;
+    /* 启动时缓存全部命中会立即显示就绪；缺缓存的那条由加载线程发进度，
+     * 状态栏随即变成“正在加载订阅” */
     SetStatus(tr(netFirst ? TR_LOADING_FEEDS : TR_READY));
     /* 刷新只用内存里的订阅链接；feeds.ini 仅启动读一次、退出写一次，
      * 因此运行中的删除/排序不会被刷新覆盖。
@@ -17399,13 +17461,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     case WM_APP_FEED_PROGRESS: {
-        /* 只有联网刷新才显示加载进度；启动缓存装填保持“就绪”，
-         * 否则每次打开都会闪过“正在加载订阅 N/N”，像是没缓存 */
-        if (g_feedsNetFirst) {
-            wchar_t st[128];
-            swprintf(st, 128, tr(TR_LOADING_PROG), (int)wParam, (int)lParam);
-            SetStatus(st);
-        }
+        /* 加载线程只在该条订阅真需要联网时才发进度，这里直接显示；
+         * 全缓存命中的启动不会收到进度，状态栏保持“就绪” */
+        wchar_t st[128];
+        if (wParam == 0) { SetStatus(tr(TR_LOADING_FEEDS)); return 0; }
+        swprintf(st, 128, tr(TR_LOADING_PROG), (int)wParam, (int)lParam);
+        SetStatus(st);
         return 0;
     }
 
@@ -17737,16 +17798,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (g_listEp) InvalidateRect(g_listEp, NULL, TRUE);    /* 剧集变绿 */
                 UpdateWindowTitle();
             } else {
-                /* 播放失败：电台多半是地址失效，播客多半是无音频输出设备 */
+                /* 播放失败：按 HRESULT 区分设备问题，播客/电台同一套文案 */
                 g_playState = 0;
                 g_playPod = -1;
                 g_playEp = -1;
                 if (g_radioPlayIdx >= 0) {
                     g_radioPlayIdx = -1;
-                    SetStatus(tr(TR_PLAY_ERROR));
-                } else {
-                    SetStatus(tr(TR_NO_AUDIO_DEV));
+                    g_radioHdrValid = 0;
                 }
+                SetStatus(PlayFailText((HRESULT)lParam));
                 InvalidateRect(g_btnPlay, NULL, TRUE);
                 UpdateWindowTitle();
                 if (g_listEp) InvalidateRect(g_listEp, NULL, TRUE);
@@ -17796,7 +17856,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(g_listEp, NULL, TRUE);
             break;
         case MFP_EVENT_TYPE_ERROR:
-            SetStatus(tr(TR_PLAY_ERROR));
+            SetStatus(PlayFailText((HRESULT)lParam));
             /* 播/停状态一律复位：否则播放失败后按钮还停在“暂停”，像在播却无声 */
             g_playState = 0;
             g_pbHasPlayer = 0;   /* 再点一次播放会重新发起（新会话） */
@@ -17939,7 +17999,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_font) DeleteObject(g_font);
         if (g_fontBold) DeleteObject(g_fontBold);
         if (g_fontSmall) DeleteObject(g_fontSmall);
-        MFShutdown();
+        if (g_mfInited == 2) MFShutdown();
         OleUninitialize();
         PostQuitMessage(0);
         return 0;
@@ -18007,9 +18067,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
     }
 
     /* OleInitialize 内含 CoInitializeEx(STA)：MFPlay 需要 COM，
-     * 拖放注册（RegisterDragDrop）也需要 OLE 初始化 */
+     * 拖放注册（RegisterDragDrop）也需要 OLE 初始化。
+     * Media Foundation 延迟到首次播放（EnsureMF），空闲启动不加载播放栈 */
     OleInitialize(NULL);
-    MFStartup(MF_VERSION, MFSTARTUP_FULL);
     InitializeCriticalSection(&g_nowCs);
     InitializeCriticalSection(&g_dlCs);
     {
