@@ -649,7 +649,7 @@ enum {
     TR_PH_CHAPTERS, TR_PH_SUBS,
     TR_CLN_TITLE, TR_CLN_SCOPE_ORPHAN, TR_CLN_SCOPE_CUR, TR_CLN_SCOPE_ALL,
     TR_CLN_T_AUDIO, TR_CLN_T_SUB, TR_CLN_T_CHAP, TR_CLN_T_COVER, TR_CLN_T_META,
-    TR_CLN_STAT_FMT, TR_CLN_NONE,
+    TR_CLN_T_RADIO, TR_CLN_STAT_FMT, TR_CLN_NONE,
     TR_RADIO, TR_RADIO_TAB, TR_PLAYING_LIVE_FMT, TR_PODCAST_TAB,
     TR_NOW_PLAYING,
     TR_CTX_ADD_RADIO, TR_CTX_RADIO_PLAY, TR_CTX_RADIO_RENAME, TR_CTX_DEL_RADIO,
@@ -784,7 +784,7 @@ static const wchar_t *tr(int id)
         L"立即清理无用缓存", L"已删除 %d 个无用缓存文件",
         L"（本集没有章节信息）", L"（本集没有字幕）",
         L"清理缓存", L"失效的播客（已删除订阅）", L"现有播客的缓存", L"全部缓存文件",
-        L"音频", L"字幕", L"章节", L"封面", L"订阅信息",
+        L"音频", L"字幕", L"章节", L"封面", L"订阅信息", L"电台历史",
         L"将删除 %d 个文件，共 %d.%d MB", L"没有可清理的文件",
         L"网络电台", L"电台", L"正在收听：%s", L"播客", L"正在播放：",
         L"添加电台", L"播放", L"修改台名", L"删除电台",
@@ -937,7 +937,7 @@ static const wchar_t *tr(int id)
         L"Clean unused cache now", L"Removed %d unused cache file(s)",
         L"(No chapters for this episode)", L"(No subtitles for this episode)",
         L"Clean cache", L"Invalid podcasts (unsubscribed)", L"Cache of current podcasts", L"All cache files",
-        L"Audio", L"Subtitles", L"Chapters", L"Covers", L"Feed info",
+        L"Audio", L"Subtitles", L"Chapters", L"Covers", L"Feed info", L"Radio history",
         L"Will remove %d file(s), %d.%d MB", L"Nothing to clean",
         L"Radio", L"Radio", L"Listening: %s", L"Podcasts", L"Now playing: ",
         L"Add station", L"Play", L"Rename station", L"Delete station",
@@ -3622,6 +3622,154 @@ static unsigned int CacheUrlHash(const wchar_t *url)
     return h;
 }
 
+/* ================= Radio Hist 持久化 ================= */
+/* radio hist 放 cache\radio_hist.txt（不是 ini）。
+ * 存每条"秒\t曲目" 到内存 hist[]；txt 是备份：每行 "秒\t<url_hash>\t<曲目>"。
+ * 时间秒用 ASCII 数字字典序 = 时间序，排序零额外逻辑。 */
+
+static void RadioHistAppend(int i, const wchar_t *line);   /* 前置声明：后面定义，这里 Load 需要 */
+
+/* radio_hist.txt 完整路径 */
+static void RadioHistFile(wchar_t *out, int outMax)
+{
+    CacheDir(out, outMax);
+    wcscat_s(out, outMax, L"radio_hist.txt");
+}
+
+/* Unix 秒 → "周X/HH:MM"（1=周一..7=周日）。仅用于显示。
+ * 1970-01-01 是周四：dow = (days + 4) % 7，0 映射成 7（周日） */
+static void FormatRadioHistTime(long long sec, wchar_t *out, int outMax)
+{
+    long long t = sec < 0 ? 0 : sec;
+    long long days = t / 86400LL;
+    long long rem = t - days * 86400LL;
+    int dow = (int)((days + 4LL) % 7LL);
+    if (dow == 0) dow = 7;
+    unsigned int hh = (unsigned int)(rem / 3600);
+    unsigned int mm = (unsigned int)((rem % 3600) / 60);
+    swprintf(out, outMax, L"%d/%02u:%02u", dow, hh, mm);
+}
+
+/* 电台 URL → txt 里的哈希键（8位小写 hex），复用 CacheUrlHash */
+static unsigned int RadioUrlHash(const wchar_t *url)
+{
+    return CacheUrlHash(url ? url : L"");
+}
+
+/* 全量写 radio_hist.txt。每行 "秒\t<hex>\t<utf8曲目>" */
+static void SaveRadioHistAll(void)
+{
+    wchar_t path[MAX_PATH];
+    FILE *fp;
+    int ri, hi;
+    CacheDir(path, MAX_PATH);
+    CreateDirectoryW(path, NULL);   /* cache 目录要存在 */
+    RadioHistFile(path, MAX_PATH);
+    fp = _wfopen(path, L"wb");
+    if (!fp) return;
+    for (ri = 0; ri < g_radioCount; ri++) {
+        unsigned int h = RadioUrlHash(g_radios[ri].url);
+        char hbuf[16];
+        snprintf(hbuf, sizeof(hbuf), "%08x", h);
+        for (hi = 0; hi < g_radios[ri].histCount; hi++) {
+            const wchar_t *line = g_radios[ri].hist[hi];
+            char *u8;
+            if (!line) continue;
+            u8 = WToU8(line);
+            if (!u8) continue;
+            fprintf(fp, "%s\t%s\n", hbuf, u8);   /* line 本身是 "秒\t曲目" */
+            free(u8);
+        }
+    }
+    fclose(fp);
+}
+
+/* 从 radio_hist.txt 恢复各电台的 hist[]。
+ * 电台 URL hash 匹配不到（电台已删）就跳过。启动时（LoadConfig 之后）调用 */
+static void LoadRadioHistFile(void)
+{
+    wchar_t path[MAX_PATH];
+    FILE *fp;
+    char buf[1024];
+    RadioHistFile(path, MAX_PATH);
+    fp = _wfopen(path, L"rb");
+    if (!fp) return;
+    while (fgets(buf, sizeof(buf), fp)) {
+        char *nl = strchr(buf, '\n');   if (nl) *nl = 0;
+        nl = strchr(buf, '\r');   if (nl) *nl = 0;
+        if (!buf[0]) continue;
+        {
+            char *tab2 = strchr(buf, '\t');
+            char *tab3;
+            long long sec;
+            unsigned int want;
+            int j, ri = -1;
+            wchar_t wline[700];
+            char *title_u8;
+            wchar_t *title_w;
+            char secbuf[16];
+            if (!tab2) continue;
+            tab3 = strchr(tab2 + 1, '\t');
+            if (!tab3) continue;
+            *tab2 = 0; *tab3 = 0;
+            sec = atoll(buf);
+            want = (unsigned int)strtoul(tab2 + 1, NULL, 16);
+            title_u8 = tab3 + 1;
+            /* 找电台 */
+            for (j = 0; j < g_radioCount; j++)
+                if (RadioUrlHash(g_radios[j].url) == want) { ri = j; break; }
+            if (ri < 0 || !title_u8[0]) continue;
+            title_w = U8ToW(title_u8);
+            snprintf(secbuf, sizeof(secbuf), "%lld", sec);
+            if (title_w && title_w[0]) {
+                swprintf(wline, 700, L"%S\t%s", secbuf, title_w);
+                RadioHistAppend(ri, wline);
+            }
+            free(title_w);
+        }
+    }
+    fclose(fp);
+}
+
+/* 追加一条 radio hist 到内存 + 文件（时间秒用 _wfopen "ab" 追加） */
+static void AppendRadioHistFile(int ri)
+{
+    wchar_t path[MAX_PATH];
+    FILE *fp;
+    const wchar_t *line;
+    char *u8;
+    if (ri < 0 || ri >= g_radioCount || g_radios[ri].histCount <= 0) return;
+    line = g_radios[ri].hist[g_radios[ri].histCount - 1];
+    if (!line) return;
+    CacheDir(path, MAX_PATH);
+    CreateDirectoryW(path, NULL);
+    RadioHistFile(path, MAX_PATH);
+    fp = _wfopen(path, L"ab");
+    if (!fp) return;
+    {
+        char hbuf[16];
+        snprintf(hbuf, sizeof(hbuf), "%08x", RadioUrlHash(g_radios[ri].url));
+        u8 = WToU8(line);
+        if (u8) { fprintf(fp, "%s\t%s\n", hbuf, u8); free(u8); }
+    }
+    fclose(fp);
+}
+
+/* 从缓存目录删除 radio_hist.txt（清理缓存时调用） */
+static void DeleteRadioHistFile(void)
+{
+    wchar_t path[MAX_PATH];
+    RadioHistFile(path, MAX_PATH);
+    DeleteFileW(path);
+}
+
+/* 从 radio hist 字符串（"秒\t曲目"）拿秒数 */
+static long long RadioHistSec(const wchar_t *line)
+{
+    if (!line) return 0;
+    return _wtoi64(line);   /* _wtoi64 只读第一段 tab 前的数字 */
+}
+
 /* 从缓存文件名解析哈希：<8hex>.<ext> 或 可读名_<8hex>.<ext>。
  * 返回 1=符合规则；*legacy 置 1 表示旧格式（无前缀） */
 static int CacheNameHash(const wchar_t *name, const wchar_t *ext,
@@ -4241,12 +4389,13 @@ static int HashBelongsToPod(unsigned int h)
 }
 
 /* ---- 缓存清理：按范围 + 内容类型枚举/删除 ---- */
-#define CL_AUDIO 1
-#define CL_SUB   2
-#define CL_CHAP  4
-#define CL_COVER 8
-#define CL_META  16
-#define CL_ALL   31
+#define CL_AUDIO      1
+#define CL_SUB        2
+#define CL_CHAP       4
+#define CL_COVER      8
+#define CL_META      16
+#define CL_RADIO_HIST 32
+#define CL_ALL       63   /* 所有已知类型：1|2|4|8|16|32 */
 
 typedef struct { const wchar_t *ext; int type; } ClExt;
 static const ClExt kClExts[] = {
@@ -4331,6 +4480,21 @@ static void CacheCleanRun(int scope, int types, int doDelete,
         FindClose(h);
     }
     free(keep);
+    /* radio hist 是单个固定文件名，不走 kClExts 循环；scope 对它没意义 */
+    if (types & CL_RADIO_HIST) {
+        wchar_t rp[MAX_PATH];
+        RadioHistFile(rp, MAX_PATH);
+        if (GetFileAttributesW(rp) != INVALID_FILE_ATTRIBUTES) {
+            if (doDelete) DeleteRadioHistFile();
+            else {
+                LARGE_INTEGER sz;
+                if (GetFileSizeEx(CreateFileW(rp, 0, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                              0, NULL), &sz)) {
+                    files++; bytes += (unsigned long long)sz.QuadPart;
+                }
+            }
+        }
+    }
     *pFiles = files;
     *pBytes = bytes;
 }
@@ -5395,16 +5559,7 @@ static void ParseConfigLine(char *line)
             }
         }
         else if (strcmp(s, "hist") == 0) {
-            /* 格式 hist=<电台序号>,<HH:MM\t曲目>（radio 行在前，序号即解析顺序） */
-            char *c = strchr(val, ',');
-            if (c) {
-                int ri = atoi(val);
-                *c = 0;
-                if (ri >= 0 && ri < g_radioCount && c[1]) {
-                    wchar_t *w = U8ToW(c + 1);
-                    if (w) { RadioHistAppend(ri, w); free(w); }
-                }
-            }
+            /* radio hist 已迁移到 cache\radio_hist.txt，ini 里的 hist= 行忽略 */
         }
         else if (strcmp(s, "radiocur") == 0) {
             wchar_t *w = U8ToW(val);
@@ -5786,19 +5941,15 @@ static char *BuildConfigText(DWORD *lenOut)
                        g_podRefs[li].hash, g_podRefs[li].min);
     }
 
-    /* 电台：radio=<名>\t<地址>，hist=<地址哈希>,<HH:MM\t曲目> */
+    /* 电台：radio=<名>\t<地址>；曲目历史另存 cache\radio_hist.txt */
     SbAddf(&sb, "\n[radios]\n");
     {
-        int ri, hi;
+        int ri;
         for (ri = 0; ri < g_radioCount; ri++) {
             char *n8 = WToU8(g_radios[ri].name);
             char *u8 = WToU8(g_radios[ri].url);
             if (n8 && u8) {
-                SbAddf(&sb, "radio=%s\t%s\n", n8, u8);
-                for (hi = 0; hi < g_radios[ri].histCount; hi++) {
-                    char *h8 = WToU8(g_radios[ri].hist[hi]);
-                    if (h8) { SbAddf(&sb, "hist=%d,%s\n", ri, h8); free(h8); }
-                }
+                SbAddf(&sb, "radio=%s\t%s\n", n8, u8);   /* hist 已迁到 cache\radio_hist.txt */
             }
             free(n8);
             free(u8);
@@ -9019,7 +9170,8 @@ static void SetRadioColumns(void)
     ApplyHeaderTheme();
 }
 
-/* 一条曲目历史（"M-D HH:MM\t曲目"）→ 中间列表一行 */
+/* 一条曲目历史（"秒\t曲目"）→ 中间列表一行。
+ * tab 前是 Unix 秒，用 FormatRadioHistTime 转成 "周X/HH:MM" 显示 */
 static void RadioHistAddRow(const wchar_t *line)
 {
     wchar_t ts[32], title[512];
@@ -9028,9 +9180,8 @@ static void RadioHistAddRow(const wchar_t *line)
     int idx;
     tab = line ? wcschr(line, L'\t') : NULL;
     if (tab) {
-        int n = (int)(tab - line);
-        if (n > 31) n = 31;
-        wcsncpy(ts, line, n); ts[n] = 0;
+        long long sec = _wtoi64(line);
+        FormatRadioHistTime(sec, ts, 32);
         wcsncpy(title, tab + 1, 511); title[511] = 0;
     } else {
         ts[0] = 0;
@@ -9080,7 +9231,7 @@ static void FillRadioHistory(int i)
                     const wchar_t *a = g_radios[i].hist[ord[k]];
                     const wchar_t *b = g_radios[i].hist[v];
                     int c = (g_radioHistSort ? _wcsicmp(RadioHistTitle(a), RadioHistTitle(b))
-                                             : _wcsicmp(a, b)) * g_radioHistDir;
+                                             : (int)(RadioHistSec(a) - RadioHistSec(b))) * g_radioHistDir;
                     if (c <= 0) break;
                     ord[k + 1] = ord[k];
                     k--;
@@ -9229,17 +9380,20 @@ static int ShowRadioDetailHeaders(const struct IcyHeaders *hd)
     return 1;
 }
 
-/* 播放曲目变化：写入该台持久历史，并追加到中间列表 */
+/* 播放曲目变化：写入该台持久历史（秒\t曲目 到内存 + radio_hist.txt） */
 static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
 {
-    SYSTEMTIME st;
-    wchar_t ts[32], full[600], line[700];
+    FILETIME ft;
+    ULARGE_INTEGER ul;
+    long long sec;
+    wchar_t secw[24], full[600], line[700];
     RadioStation *r;
     if (g_radioPlayIdx < 0 || g_radioPlayIdx >= g_radioCount) return;
     r = &g_radios[g_radioPlayIdx];
-    GetLocalTime(&st);
-    swprintf(ts, 32, L"%u-%02d %02d:%02d",
-             st.wMonth, st.wDay, st.wHour, st.wMinute);
+    GetSystemTimeAsFileTime(&ft);
+    ul.LowPart = ft.dwLowDateTime; ul.HighPart = ft.dwHighDateTime;
+    sec = (long long)((ul.QuadPart - 116444736000000000ULL) / 10000000LL);
+    swprintf(secw, 24, L"%lld", sec);
     if (artist && artist[0]) {
         swprintf(full, 600, L"%s - %s", artist, title ? title : L"?");
     } else {
@@ -9252,8 +9406,9 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
         const wchar_t *tab = wcschr(last, L'\t');
         if (tab && wcscmp(tab + 1, full) == 0) return;
     }
-    swprintf(line, 700, L"%s\t%s", ts, full);
+    swprintf(line, 700, L"%s\t%s", secw, full);
     RadioHistAppend(g_radioPlayIdx, line);
+    AppendRadioHistFile(g_radioPlayIdx);
     if (g_activeTab == 1) {
         /* 只有“时间升序”新曲目正好接在末尾；名称序/降序都要重排 */
         if (g_radioHistSort == 1 || g_radioHistDir < 0)
@@ -10597,10 +10752,10 @@ static void ClDrawItem(const DRAWITEMSTRUCT *di)
         return;
     }
     if ((di->CtlID >= CL_RADIO_BASE && di->CtlID < CL_RADIO_BASE + 3) ||
-        (di->CtlID >= CL_CHK_BASE && di->CtlID < CL_CHK_BASE + 5)) {
+        (di->CtlID >= CL_CHK_BASE && di->CtlID < CL_CHK_BASE + 6)) {
         int radio = (di->CtlID < CL_CHK_BASE);
         int idx = radio ? (int)di->CtlID - CL_RADIO_BASE : (int)di->CtlID - CL_CHK_BASE;
-        static const int bt[5] = { CL_AUDIO, CL_SUB, CL_CHAP, CL_COVER, CL_META };
+        static const int bt[6] = { CL_AUDIO, CL_SUB, CL_CHAP, CL_COVER, CL_META, CL_RADIO_HIST };
         int on = radio ? (g_clScope == idx) : ((g_clTypes & bt[idx]) != 0);
         HPEN pen, op;
         HBRUSH br, ob;
@@ -10647,25 +10802,31 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE: {
         static const int radios[3] = { TR_CLN_SCOPE_ORPHAN, TR_CLN_SCOPE_CUR, TR_CLN_SCOPE_ALL };
-        static const int chks[5] = { TR_CLN_T_AUDIO, TR_CLN_T_SUB, TR_CLN_T_CHAP, TR_CLN_T_COVER, TR_CLN_T_META };
+        static const int chks[6] = { TR_CLN_T_AUDIO, TR_CLN_T_SUB, TR_CLN_T_CHAP, TR_CLN_T_COVER, TR_CLN_T_META, TR_CLN_T_RADIO };
         int i;
         for (i = 0; i < 3; i++)
             CreateWindowExW(0, L"BUTTON", tr(radios[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 18, 12 + i * 28, 344, 24, hwnd, (HMENU)(CL_RADIO_BASE + i), NULL, NULL);
-        for (i = 0; i < 5; i++) {
-            int x = (i % 2) ? 196 : 24;
-            int y = 104 + (i / 2) * 26;
+        for (i = 0; i < 6; i++) {
+            int x, y, w;
+            if (i < 4) {
+                x = (i % 2) ? 196 : 24;
+                y = 104 + (i / 2) * 26;
+                w = 150;
+            } else {
+                x = 24; y = 156 + (i - 4) * 26; w = 300;   /* 后两个独占一行 */
+            }
             CreateWindowExW(0, L"BUTTON", tr(chks[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                x, y, (i == 4 ? 300 : 150), 22, hwnd, (HMENU)(CL_CHK_BASE + i), NULL, NULL);
+                x, y, w, 22, hwnd, (HMENU)(CL_CHK_BASE + i), NULL, NULL);
         }
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-            190, 222, 80, 28, hwnd, (HMENU)IDOK, NULL, NULL);
+            190, 248, 80, 28, hwnd, (HMENU)IDOK, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            280, 222, 80, 28, hwnd, (HMENU)IDCANCEL, NULL, NULL);
+            280, 248, 80, 28, hwnd, (HMENU)IDCANCEL, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -10679,8 +10840,8 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_clScope = id - CL_RADIO_BASE;
             InvalidateRect(hwnd, NULL, TRUE);
             ClRefreshStats(hwnd);
-        } else if (id >= CL_CHK_BASE && id < CL_CHK_BASE + 5) {
-            static const int bt[5] = { CL_AUDIO, CL_SUB, CL_CHAP, CL_COVER, CL_META };
+        } else if (id >= CL_CHK_BASE && id < CL_CHK_BASE + 6) {
+            static const int bt[6] = { CL_AUDIO, CL_SUB, CL_CHAP, CL_COVER, CL_META, CL_RADIO_HIST };
             g_clTypes ^= bt[id - CL_CHK_BASE];
             InvalidateRect(hwnd, NULL, TRUE);
             ClRefreshStats(hwnd);
@@ -10709,7 +10870,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, ThText());
         of = (HFONT)SelectObject(dc, g_font);
-        TextOutW(dc, 20, 192, g_clStatText, (int)wcslen(g_clStatText));
+        TextOutW(dc, 20, 218, g_clStatText, (int)wcslen(g_clStatText));
         SelectObject(dc, of);
         EndPaint(hwnd, &ps);
         return 0;
@@ -10727,7 +10888,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 /* scope: 0=失效播客 1=现有播客 2=全部；types 为 CL_* 组合 */
 static void ShowCleanCacheDialog(int scope, int types)
 {
-    int w = 380, h = 296;
+    int w = 380, h = 312;
 
     if (g_clDlg && IsWindow(g_clDlg)) { SetForegroundWindow(g_clDlg); return; }
     RegDlgClass(L"LTCleanCache", CleanDlgProc);
@@ -18016,7 +18177,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_QUERYENDSESSION:
         return TRUE;
     case WM_ENDSESSION:
-        if (wParam) SaveConfig();
+        if (wParam) { SaveConfig(); SaveRadioHistAll(); }
         return 0;
 
     case WM_DESTROY:
@@ -18055,6 +18216,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         /* g_dlCs 不显式删除：播放下载线程可能仍在其等待循环中，
          * 进程终止即回收，删除反而有进入已释放 CS 的崩溃风险 */
         SaveConfig();   /* 退出时统一写盘：排序/列宽/音量/字号/窗口尺寸/订阅顺序 */
+        SaveRadioHistAll();   /* radio hist 全量写回（电台删除等场景要同步） */
         PbShutdown();   /* 播放线程释放 MFPlay（播放器只能在它自己的线程释放） */
         if (g_taskbar) { g_taskbar->lpVtbl->Release(g_taskbar); g_taskbar = NULL; }
         {
@@ -18160,6 +18322,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
 
     /* 建窗前读取配置：排序/列宽/音量/窗口尺寸 */
     LoadConfig();
+    LoadRadioHistFile();   /* radio hist 从 cache\radio_hist.txt 恢复（非 ini） */
     if (g_skipStartup) return 0;   /* 首启弹窗被关闭：不建窗直接退出 */
     /* 自检：配置的缓存目录不存在或不可写 → 直接改为默认目录并提示一次
      * （此时主窗未建，用系统 MessageBoxW） */
