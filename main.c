@@ -1,4 +1,4 @@
-/*
+﻿/*
  * LiteTune - 纯 C / Win32 播客播放器
  *
  * 功能：
@@ -9003,7 +9003,7 @@ static void SetRadioColumns(void)
     int widths[2], i;
     RECT rc;
     GetClientRect(g_listEp, &rc);
-    widths[1] = 64;
+    widths[1] = 88;
     widths[0] = (rc.right - rc.left) - widths[1] - 24;
     if (widths[0] < 80) widths[0] = 80;
     while (SendMessageW(g_listEp, LVM_DELETECOLUMN, 0, 0)) {}
@@ -9019,7 +9019,7 @@ static void SetRadioColumns(void)
     ApplyHeaderTheme();
 }
 
-/* 一条曲目历史（"HH:MM\t曲目"）→ 中间列表一行 */
+/* 一条曲目历史（"M-D HH:MM\t曲目"）→ 中间列表一行 */
 static void RadioHistAddRow(const wchar_t *line)
 {
     wchar_t ts[32], title[512];
@@ -9238,7 +9238,8 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
     if (g_radioPlayIdx < 0 || g_radioPlayIdx >= g_radioCount) return;
     r = &g_radios[g_radioPlayIdx];
     GetLocalTime(&st);
-    swprintf(ts, 32, L"%02d:%02d", st.wHour, st.wMinute);
+    swprintf(ts, 32, L"%u-%02d %02d:%02d",
+             st.wMonth, st.wDay, st.wHour, st.wMinute);
     if (artist && artist[0]) {
         swprintf(full, 600, L"%s - %s", artist, title ? title : L"?");
     } else {
@@ -15191,8 +15192,10 @@ static void UpdatePodTipFromPoint(POINT pt)
         SetWindowPos(g_hwndPodTip, HWND_TOPMOST, screen.x + 6, screen.y,
                      w, 16 + lines * 20, SWP_NOACTIVATE);
     } else {
-        SetWindowPos(g_hwndPodTip, HWND_TOPMOST, screen.x + 6, screen.y, 0, 0,
-            SWP_NOSIZE | SWP_NOACTIVATE);
+        /* 播客提示卡固定尺寸（96 封面 + 右侧文字，360×120 留足空间）；
+         * 必须每次都 SetSize，否则上一次电台提示会把窗口缩成文本小尺寸 */
+        SetWindowPos(g_hwndPodTip, HWND_TOPMOST, screen.x + 6, screen.y,
+                     360, 120, SWP_NOACTIVATE);
     }
     ShowWindow(g_hwndPodTip, SW_SHOWNA);
 }
@@ -16336,13 +16339,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 DeleteObject(wp);
                 textLeft = rc.left + 56;
             } else if (p->hImage) {
+                /* 保持比例绘制，避免非正方形封面被压扁（tooltip 卡已用同逻辑） */
                 BITMAP bm;
                 HDC mem = CreateCompatibleDC(di->hDC);
                 HBITMAP old = (HBITMAP)SelectObject(mem, p->hImage);
                 GetObject(p->hImage, sizeof(bm), &bm);
-                SetStretchBltMode(di->hDC, HALFTONE);
-                StretchBlt(di->hDC, rc.left + 2, rc.top + 3, 48, 48,
-                           mem, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+                if (bm.bmWidth > 0 && bm.bmHeight > 0) {
+                    double r1 = (double)48 / bm.bmWidth;
+                    double r2 = (double)48 / bm.bmHeight;
+                    double r = r1 < r2 ? r1 : r2;
+                    int dw = (int)(bm.bmWidth * r + 0.5);
+                    int dh = (int)(bm.bmHeight * r + 0.5);
+                    int dx = rc.left + 2 + (48 - dw) / 2;
+                    int dy = rc.top + 3 + (48 - dh) / 2;
+                    FillRectColor(di->hDC,
+                                  &(RECT){rc.left + 2, rc.top + 3,
+                                          rc.left + 2 + 48, rc.top + 3 + 48},
+                                  ThPodCoverBg());
+                    SetStretchBltMode(di->hDC, HALFTONE);
+                    StretchBlt(di->hDC, dx, dy, dw, dh,
+                               mem, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+                }
                 SelectObject(mem, old);
                 DeleteDC(mem);
                 textLeft = rc.left + 56;
