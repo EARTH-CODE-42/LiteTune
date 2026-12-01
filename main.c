@@ -3636,18 +3636,30 @@ static void RadioHistFile(wchar_t *out, int outMax)
     wcscat_s(out, outMax, L"radio_hist.txt");
 }
 
-/* Unix 秒 → "周X/HH:MM"（1=周一..7=周日）。仅用于显示。
- * 1970-01-01 是周四：dow = (days + 4) % 7，0 映射成 7（周日） */
+/* Unix UTC 秒 → "周X/HH:MM"（1=周一..7=周日）。用本地时间转，保证 weekday 和时分正确 */
 static void FormatRadioHistTime(long long sec, wchar_t *out, int outMax)
 {
-    long long t = sec < 0 ? 0 : sec;
-    long long days = t / 86400LL;
-    long long rem = t - days * 86400LL;
-    int dow = (int)((days + 4LL) % 7LL);
+    ULARGE_INTEGER ul;
+    FILETIME ft, ftLocal;
+    SYSTEMTIME st;
+    int dow;
+    if (sec < 0) sec = 0;
+    ul.QuadPart = (ULONGLONG)sec * 10000000ULL + 116444736000000000ULL;
+    ft.dwLowDateTime  = ul.LowPart;
+    ft.dwHighDateTime = ul.HighPart;
+    if (!FileTimeToLocalFileTime(&ft, &ftLocal) || !FileTimeToSystemTime(&ftLocal, &st)) {
+        /* 兜底：直接按 UTC 算 */
+        long long days = sec / 86400LL;
+        long long rem = sec - days * 86400LL;
+        dow = (int)((days + 4LL) % 7LL);
+        if (dow == 0) dow = 7;
+        swprintf(out, outMax, L"%d/%02u:%02u", dow,
+            (unsigned int)(rem / 3600), (unsigned int)((rem % 3600) / 60));
+        return;
+    }
+    dow = st.wDayOfWeek;
     if (dow == 0) dow = 7;
-    unsigned int hh = (unsigned int)(rem / 3600);
-    unsigned int mm = (unsigned int)((rem % 3600) / 60);
-    swprintf(out, outMax, L"%d/%02u:%02u", dow, hh, mm);
+    swprintf(out, outMax, L"%d/%02u:%02u", dow, st.wHour, st.wMinute);
 }
 
 /* 电台 URL → txt 里的哈希键（8位小写 hex），复用 CacheUrlHash */
@@ -3663,7 +3675,7 @@ static void SaveRadioHistAll(void)
     FILE *fp;
     int ri, hi;
     CacheDir(path, MAX_PATH);
-    CreateDirectoryW(path, NULL);   /* cache 目录要存在 */
+    CreateDirectoryW(path, NULL);
     RadioHistFile(path, MAX_PATH);
     fp = _wfopen(path, L"wb");
     if (!fp) return;
@@ -3673,11 +3685,18 @@ static void SaveRadioHistAll(void)
         snprintf(hbuf, sizeof(hbuf), "%08x", h);
         for (hi = 0; hi < g_radios[ri].histCount; hi++) {
             const wchar_t *line = g_radios[ri].hist[hi];
+            const wchar_t *tab;
+            char secbuf[16];
             char *u8;
+            long long secval;
             if (!line) continue;
-            u8 = WToU8(line);
+            secval = _wtoi64(line);      /* 读到第一个非数字即停，就是秒 */
+            tab = wcschr(line, L'\t');
+            if (!tab) continue;
+            snprintf(secbuf, sizeof(secbuf), "%lld", secval);
+            u8 = WToU8(tab + 1);          /* tab 后是曲目 */
             if (!u8) continue;
-            fprintf(fp, "%s\t%s\n", hbuf, u8);   /* line 本身是 "秒\t曲目" */
+            fprintf(fp, "%s\t%s\t%s\n", secbuf, hbuf, u8);
             free(u8);
         }
     }
@@ -3737,22 +3756,29 @@ static void AppendRadioHistFile(int ri)
     wchar_t path[MAX_PATH];
     FILE *fp;
     const wchar_t *line;
+    const wchar_t *tab;
     char *u8;
+    char hbuf[16];
+    char secbuf[16];
+    long long secval;
     if (ri < 0 || ri >= g_radioCount || g_radios[ri].histCount <= 0) return;
     line = g_radios[ri].hist[g_radios[ri].histCount - 1];
     if (!line) return;
+    tab = wcschr(line, L'\t');
+    if (!tab) return;
+    secval = _wtoi64(line);
+    snprintf(secbuf, sizeof(secbuf), "%lld", secval);
+    snprintf(hbuf, sizeof(hbuf), "%08x", RadioUrlHash(g_radios[ri].url));
+    u8 = WToU8(tab + 1);
+    if (!u8) return;
     CacheDir(path, MAX_PATH);
     CreateDirectoryW(path, NULL);
     RadioHistFile(path, MAX_PATH);
     fp = _wfopen(path, L"ab");
-    if (!fp) return;
-    {
-        char hbuf[16];
-        snprintf(hbuf, sizeof(hbuf), "%08x", RadioUrlHash(g_radios[ri].url));
-        u8 = WToU8(line);
-        if (u8) { fprintf(fp, "%s\t%s\n", hbuf, u8); free(u8); }
-    }
+    if (!fp) { free(u8); return; }
+    fprintf(fp, "%s\t%s\t%s\n", secbuf, hbuf, u8);
     fclose(fp);
+    free(u8);
 }
 
 /* 从缓存目录删除 radio_hist.txt（清理缓存时调用） */
