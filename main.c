@@ -6077,9 +6077,9 @@ static void RebindPlayingEp(Podcast *p)
         }
 }
 
-/* 封面只用于 48px 列表项和 96px 提示卡；解码时就把最长边缩到 192，
- * 否则一张 3000x3000 的 32 位 HBITMAP 会白占 36MB 常驻内存 */
-#define COVER_DECODE_MAX 192
+/* 封面只用于 48px 列表项和 96px 提示卡；解码时就把最长边缩到 128
+ * （96×96×4≈37KB 是峰值，128×128×4≈64KB，足够两个场景复用） */
+#define COVER_DECODE_MAX 128
 
 /* 内存图像数据解码为 HBITMAP（缩放到显示需要的尺寸） */
 static HBITMAP DecodeImageMem(const char *data, DWORD len)
@@ -10808,25 +10808,20 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             CreateWindowExW(0, L"BUTTON", tr(radios[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 18, 12 + i * 28, 344, 24, hwnd, (HMENU)(CL_RADIO_BASE + i), NULL, NULL);
+        /* 6 个 checkbox：2 列 × 3 行，全部并排，不独占 */
         for (i = 0; i < 6; i++) {
-            int x, y, w;
-            if (i < 4) {
-                x = (i % 2) ? 196 : 24;
-                y = 104 + (i / 2) * 26;
-                w = 150;
-            } else {
-                x = 24; y = 156 + (i - 4) * 26; w = 300;   /* 后两个独占一行 */
-            }
+            int x = (i % 2) ? 196 : 24;
+            int y = 96 + (i / 2) * 26;
             CreateWindowExW(0, L"BUTTON", tr(chks[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                x, y, w, 22, hwnd, (HMENU)(CL_CHK_BASE + i), NULL, NULL);
+                x, y, 150, 22, hwnd, (HMENU)(CL_CHK_BASE + i), NULL, NULL);
         }
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-            190, 248, 80, 28, hwnd, (HMENU)IDOK, NULL, NULL);
+            190, 222, 80, 28, hwnd, (HMENU)IDOK, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            280, 248, 80, 28, hwnd, (HMENU)IDCANCEL, NULL, NULL);
+            280, 222, 80, 28, hwnd, (HMENU)IDCANCEL, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -10870,7 +10865,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, ThText());
         of = (HFONT)SelectObject(dc, g_font);
-        TextOutW(dc, 20, 218, g_clStatText, (int)wcslen(g_clStatText));
+        TextOutW(dc, 20, 192, g_clStatText, (int)wcslen(g_clStatText));
         SelectObject(dc, of);
         EndPaint(hwnd, &ps);
         return 0;
@@ -10888,7 +10883,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 /* scope: 0=失效播客 1=现有播客 2=全部；types 为 CL_* 组合 */
 static void ShowCleanCacheDialog(int scope, int types)
 {
-    int w = 380, h = 312;
+    int w = 380, h = 296;
 
     if (g_clDlg && IsWindow(g_clDlg)) { SetForegroundWindow(g_clDlg); return; }
     RegDlgClass(L"LTCleanCache", CleanDlgProc);
