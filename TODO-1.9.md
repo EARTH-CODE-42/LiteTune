@@ -62,7 +62,41 @@
 
 ### 4. 标记已播 / 未播（可与收藏共用图标位）
 
+## 1.10 计划（2026-12-02 讨论拍板）
+
+主轴：**打磨 + 稳定性**，不铺新功能面。
+
+### P0 打磨
+
+- [ ] 过滤框文本偏上：EDIT 字体度量 / `EM_SETMARGINS` 调垂直居中
+- [ ] 简介区上方按钮行右对齐审计，与下方列表左右边距一致
+- [ ] 音量滑块底部加 2px 音量值指示条（owner-draw；是"设定值"不是电平表，MFPlay 拿不到 PCM）
+- [ ] 电台曲目列表接入 `g_epFilter` 过滤（现在只有播客剧集用了）
+- [ ] 点击电台曲目 → 右侧简介显示曲目名 + 完整本地时间（年月日 时:分），右键可复制
+
+### P1 电台稳定性
+
+- [ ] 自动重连：监听 `MFP_EVENT_TYPE_PLAYBACK_ENDED`/`ERROR`，非用户主动停则 1s/2s/4s 退避重连
+- [ ] 设置项：自动重连开关 / 重连延迟 / 最多重试次数
+- [ ] 重连去重：`RadioAppendCurrentTrack` 与上一条同曲目则跳过
+- [ ] `radio_hist.txt` 7 天自动淘汰（加载丢弃 + 写入裁剪）
+- [ ] 电台当前曲目异步查 iTunes，命中则简介显示封面/艺人（复用 `ItunesSearchThread`）
+
+### 1.11 候选（粒度已定）
+
+- 电台录制到 `cache\radio_rec\`，**整段一个文件**（开始/停止）
+- Radio-Browser 按名称搜索电台（社区目录，死链要标灰）
+- 手机遥控加电台：`/radios` + `/radio?i=N`，`/audio` 改 chunked 转发
+- 桌面字幕 → 迷你播放器（`g_subBarKind=3` 显示电台曲目），±15 换成音量-/收藏
+
+### 1.12 候选
+
+- Last.fm scrobble：`auth.getMobileSession`，只存 `session_key` 不存密码；按曲目驻留时长估算，听满 50% 才提交
+- 电台 m3u 导入/导出
+
 ## 明确不做
 
 - **DSP（均衡器/音效）**：MFPlay 是黑盒，要做必须重写播放引擎，不划算
+- **电台倍速**：MF live source 不支持 >1x，`SetRate` 会 drain 到 EOS；2026-12-02 用户拍板保持现状
+- **照抄 xmplay 的 Buffer / Prebuffer / Timeout 设置**：MFPlay 无公开 API，只做应用层自动重连
 - **边下边播**、**跳过片头片尾 / 按播客自动缓存 / 睡眠淡出**：用户暂缓
