@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 **Minimalist, portable RSS podcast player** — pure C + native Win32 API, a single 32-bit executable (~300 KB), works on Windows 7–11 (32/64-bit). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
 
-![version](https://img.shields.io/badge/Version-1.8.0-blue)
+![version](https://img.shields.io/badge/Version-1.9.0-blue)
 ![size](https://img.shields.io/badge/Size-300%20KB-brightgreen)
 ![deps](https://img.shields.io/badge/Deps-none-success)
 ![registry](https://img.shields.io/badge/Registry-untouched-lightgrey)

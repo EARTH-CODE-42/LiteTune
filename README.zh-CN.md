@@ -4,7 +4,7 @@
 
 **极简、绿色便携的 RSS 播客播放器** —— 纯 C 语言 + 原生 Win32 API，单个 32 位可执行文件（约 300 KB），Win7–Win11 32/64 位通用。无需安装、不依赖任何第三方 DLL，不写注册表，删除 exe 即完全卸载。
 
-![version](https://img.shields.io/badge/Version-1.8.0-blue)
+![version](https://img.shields.io/badge/Version-1.9.0-blue)
 ![size](https://img.shields.io/badge/Size-300%20KB-brightgreen)
 ![deps](https://img.shields.io/badge/Deps-none-success)
 ![registry](https://img.shields.io/badge/Registry-untouched-lightgrey)

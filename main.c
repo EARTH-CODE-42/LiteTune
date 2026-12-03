@@ -1,4 +1,4 @@
-﻿﻿﻿/*
+﻿/*
  * LiteTune - 纯 C / Win32 播客播放器
  *
  * 功能：
@@ -477,6 +477,7 @@ static wchar_t  *g_resumeUrl = NULL;      /* 待续播的剧集 URL/本地路径
 static long long g_resumeSec = 0;         /* 待续播的位置（秒） */
 static long long g_resumeSeek100ns = 0;   /* 播放开始事件里一次性消费的待定位 */
 static int       g_resumePaused = 0;      /* 退出时是暂停：重开后定位到位但保持暂停 */
+static int       g_resumeKind = 0;        /* 退出时最后在播：0=无 1=播客 2=电台 */
 
 /* 每播客续播标记：记住每个订阅“上次听到哪”（剧集 URL + 秒数）。
  * 键用 feed URL 的 FNV-1a 哈希（列表下标会因增删/排序漂移，URL 不会）；
@@ -699,7 +700,7 @@ static const wchar_t *tr(int id)
         L"正在关机…（15 秒内可运行 shutdown /a 取消）",
         L"切换字号（当前：%s）", L"小", L"中", L"大",
         L"关于 LiteTune",
-        L"LiteTune  版本 1.8.0\r\n\r\n"
+        L"LiteTune  版本 1.9.0\r\n\r\n"
             L"轻量级播客播放器：订阅 RSS、自动缓存、离线收听。\r\n\r\n"
             L"纯 C + Win32 API 编写，单文件绿色便携，\r\n不依赖任何第三方 DLL。",
         L"夜间模式已开启", L"夜间模式已关闭", L"字号已切换",
@@ -835,7 +836,7 @@ static const wchar_t *tr(int id)
         L"Shutting down... (run \"shutdown /a\" within 15s to cancel)",
         L"Font Size (Current: %s)", L"Small", L"Medium", L"Large",
         L"About LiteTune",
-        L"LiteTune  version 1.8.0\r\n\r\n"
+        L"LiteTune  version 1.9.0\r\n\r\n"
             L"A lightweight podcast player: subscribe to RSS feeds,\r\n"
             L"auto-cache episodes and listen offline.\r\n\r\n"
             L"Written in pure C with Win32 API. One portable executable,\r\n"
@@ -2199,13 +2200,20 @@ static void SyncDescScrollBar(void)
  * 播客与电台共用，避免同一个错误两边给出不同说法 */
 static const wchar_t* PlayFailText(HRESULT hr)
 {
+    static wchar_t buf[160];
     unsigned long c = (unsigned long)hr;
     if (c == 0xC00D4A43UL ||   /* MF_E_NO_AUDIO_PLAYBACK_DEVICE */
         c == 0xC00D4A44UL ||   /* MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED */
         c == 0xC00D4A45UL ||   /* MF_E_AUDIO_SERVICE_NOT_RUNNING */
         (c & 0xFFFF0000UL) == 0x88890000UL)   /* AUDCLNT_E_* */
         return tr(TR_NO_AUDIO_DEV);
-    return tr(TR_PLAY_ERROR);
+    /* 兜底：系统当前没有任何音频输出端点。禁用/拔掉声卡时 MF 返回的码不一定是
+     * 上面几个，waveOut 的端点数是最可靠的判断。 */
+    if (waveOutGetNumDevs() == 0)
+        return tr(TR_NO_AUDIO_DEV);
+    /* 其余错误附上 HRESULT，方便对照具体原因 */
+    swprintf(buf, 160, L"%s (0x%08lX)", tr(TR_PLAY_ERROR), c);
+    return buf;
 }
 
 /* 暗色表头自绘（WM_DRAWITEM/ODT_HEADER 由表头的父窗口 ListView 接收） */
@@ -2479,7 +2487,7 @@ static HINTERNET WinHttpOpenUser(void)
     ZeroMemory(&ie, sizeof(ie));
     if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
         if (ie.lpszProxy && ie.lpszProxy[0]) {
-            s = WinHttpOpen(L"LiteTune/1.8", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            s = WinHttpOpen(L"LiteTune/1.9", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                 ie.lpszProxy, ie.lpszProxyBypass, 0);
         }
         if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
@@ -2487,7 +2495,7 @@ static HINTERNET WinHttpOpenUser(void)
         if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
     }
     if (s) return s;
-    return WinHttpOpen(L"LiteTune/1.8",
+    return WinHttpOpen(L"LiteTune/1.9",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 }
@@ -5484,6 +5492,7 @@ static void ParseConfigLine(char *line)
         else if (strcmp(s, "speed") == 0) { g_speed = atoi(val); if (g_speed < 50) g_speed = 100; if (g_speed > 300) g_speed = 100; }
         else if (strcmp(s, "resume") == 0) { g_resumeSec = atoll(val); if (g_resumeSec < 0) g_resumeSec = 0; }
         else if (strcmp(s, "resumeurl") == 0) { free(g_resumeUrl); g_resumeUrl = U8ToW(val); }
+        else if (strcmp(s, "resumekind") == 0) { g_resumeKind = atoi(val); }
         else if (strcmp(s, "resumeplay") == 0) { g_resumePaused = (atoi(val) == 0); }
         else if (strcmp(s, "lastep") == 0) {
             /* 格式 lastep=<hash hex>,<sec>,<utf8url 余下整行> */
@@ -5894,20 +5903,25 @@ static char *BuildConfigText(DWORD *lenOut)
     if (!g_traySound) SbAddf(&sb, "traysound=0\n");   /* 默认开，仅关时记录 */
 
     SbAddf(&sb, "\n[lastplayed]\n");
-    /* 续播记忆：正在播放/暂停时记住剧集与位置；已手动停止则不写（下次不续播） */
-    if (g_playUrl && g_playState != 0) {
-        long long pos = PlayerGet100ns(0);
-        char *u8;
-        if (pos < 0) pos = 0;
-        SbAddf(&sb, "resume=%d\n", (int)(pos / 10000000LL));
-        SbAddf(&sb, "resumeplay=%d\n", g_playState == 1 ? 1 : 0);
-        u8 = WToU8(g_playUrl);
-        if (u8) { SbAddf(&sb, "resumeurl=%s\n", u8); free(u8); }
-        /* 退出时刻把当前剧集精确写入每播客标记（订阅视图才记） */
-        if (g_playPod >= 0 && g_playPod < g_podCount &&
-            g_pods[g_playPod].feedUrl)
-            LastEpSet(LastEpHash(g_pods[g_playPod].feedUrl), g_playUrl,
-                      pos / 10000000LL);
+    /* 续播记忆：明确记录最后在播的是播客(1)还是电台(2)，与退出时停在哪个页签无关。
+     * 电台在播时绝不写播客续播，避免把旧剧集 URL 配上台的当前位置。 */
+    {
+        int kind = g_radioActiveCfg ? 2 : ((g_playUrl && g_playState != 0) ? 1 : 0);
+        if (kind) SbAddf(&sb, "resumekind=%d\n", kind);
+        if (kind == 1) {
+            long long pos = PlayerGet100ns(0);
+            char *u8;
+            if (pos < 0) pos = 0;
+            SbAddf(&sb, "resume=%d\n", (int)(pos / 10000000LL));
+            SbAddf(&sb, "resumeplay=%d\n", g_playState == 1 ? 1 : 0);
+            u8 = WToU8(g_playUrl);
+            if (u8) { SbAddf(&sb, "resumeurl=%s\n", u8); free(u8); }
+            /* 退出时刻把当前剧集精确写入每播客标记（订阅视图才记） */
+            if (g_playPod >= 0 && g_playPod < g_podCount &&
+                g_pods[g_playPod].feedUrl)
+                LastEpSet(LastEpHash(g_pods[g_playPod].feedUrl), g_playUrl,
+                          pos / 10000000LL);
+        }
     }
     /* 每播客“上次听到哪”：行数=订阅数，体积极小 */
     {
@@ -10287,7 +10301,7 @@ static void PlayPodcastDefault(int pod)
 static void TryResumePlayback(void)
 {
     int i, j, pod = -1, ep = -1;
-    if (g_radioActiveCfg) return;   /* 电台续播优先，不抢回播客 */
+    if (g_resumeKind == 2 || g_radioActiveCfg) return;   /* 最后在播电台：不抢回播客 */
     if (!g_resumeUrl || !g_resumeUrl[0]) return;
     /* 先查“已缓存”聚合视图，再查普通订阅；pod=g_podCount 表示缓存视图 */
     for (j = 0; j < g_cachePod.epCount && pod < 0; j++)
@@ -10304,6 +10318,7 @@ static void TryResumePlayback(void)
             }
     if (pod >= 0) {
         g_resumeSeek100ns = ResumeSeek100ns(g_resumeSec);
+        if (g_activeTab != 0) SwitchTab(0);   /* 续播播客：界面切回播客页 */
         LbSelectOne(g_listPod, pod);
         SelectPodcast(pod);
         RequestPlayEpisode(pod, ep);
@@ -10833,21 +10848,21 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         for (i = 0; i < 3; i++)
             CreateWindowExW(0, L"BUTTON", tr(radios[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                18, 12 + i * 28, 344, 24, hwnd, (HMENU)(CL_RADIO_BASE + i), NULL, NULL);
+                18, 12 + i * 28, 344, 24, hwnd, (HMENU)(INT_PTR)(CL_RADIO_BASE + i), NULL, NULL);
         /* 6 个 checkbox：2 列 × 3 行，全部并排，不独占 */
         for (i = 0; i < 6; i++) {
             int x = (i % 2) ? 196 : 24;
             int y = 96 + (i / 2) * 26;
             CreateWindowExW(0, L"BUTTON", tr(chks[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                x, y, 150, 22, hwnd, (HMENU)(CL_CHK_BASE + i), NULL, NULL);
+                x, y, 150, 22, hwnd, (HMENU)(INT_PTR)(CL_CHK_BASE + i), NULL, NULL);
         }
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-            190, 222, 80, 28, hwnd, (HMENU)IDOK, NULL, NULL);
+            190, 222, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            280, 222, 80, 28, hwnd, (HMENU)IDCANCEL, NULL, NULL);
+            280, 222, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -15956,11 +15971,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         /* 第一行状态文本由 WM_PAINT 自绘跑马灯，这里不建 STATIC */
         g_sldSeek = CreateWindowExW(0, TRACKBAR_CLASSW, NULL,
             WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-            0,0,0,0, hwnd, (HMENU)IDC_SLD_SEEK, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_SLD_SEEK, NULL, NULL);
         SendMessageW(g_sldSeek, TBM_SETRANGE, TRUE, MAKELONG(0, 1000));
         g_stTime = CreateWindowExW(0, L"STATIC", L"00:00 / 00:00",
             WS_CHILD | WS_VISIBLE | SS_RIGHT,
-            0,0,0,0, hwnd, (HMENU)IDC_ST_TIME, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_ST_TIME, NULL, NULL);
 
         /* 全部方形图标按钮 */
         {
@@ -15982,11 +15997,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         /* “只显示已收藏”星形开关（自绘） */
         g_btnFavOnly = CreateWindowExW(0, L"BUTTON", NULL,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0,0,0,0, hwnd, (HMENU)IDC_BTN_FAVONLY, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_BTN_FAVONLY, NULL, NULL);
 
         g_sldVol = CreateWindowExW(0, TRACKBAR_CLASSW, NULL,
             WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-            0,0,0,0, hwnd, (HMENU)IDC_SLD_VOL, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_SLD_VOL, NULL, NULL);
         SendMessageW(g_sldVol, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
         SendMessageW(g_sldVol, TBM_SETPOS, TRUE, g_volume);
         {
@@ -15994,22 +16009,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             swprintf(vt, 8, L"%d", g_volume);
             g_stVol = CreateWindowExW(0, L"STATIC", vt,
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
-                0,0,0,0, hwnd, (HMENU)IDC_ST_VOL, NULL, NULL);
+                0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_ST_VOL, NULL, NULL);
         }
         g_stFormat = CreateWindowExW(0, L"STATIC", L"",
             WS_CHILD | WS_VISIBLE | SS_RIGHT,
-            0,0,0,0, hwnd, (HMENU)IDC_ST_FORMAT, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_ST_FORMAT, NULL, NULL);
 
         g_listPod = CreateWindowExW(0, L"LISTBOX", NULL,
             lbStyle | LBS_OWNERDRAWFIXED | LBS_EXTENDEDSEL,
-            0,0,0,0, hwnd, (HMENU)IDC_LIST_POD, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_LIST_POD, NULL, NULL);
         /* Tab 按钮：播客 / 电台（与工具栏同一行，自绘同右侧简介/章节 tab） */
         g_btnTabPod = CreateWindowExW(0, L"BUTTON", tr(TR_PODCAST_TAB),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0,0,0,0, hwnd, (HMENU)IDC_BTN_TABPOD, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_BTN_TABPOD, NULL, NULL);
         g_btnTabRadio = CreateWindowExW(0, L"BUTTON", tr(TR_RADIO_TAB),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0,0,0,0, hwnd, (HMENU)IDC_BTN_TABRADIO, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_BTN_TABRADIO, NULL, NULL);
         SubclassForFontWheel(g_btnTabPod);
         SubclassForFontWheel(g_btnTabRadio);
         /* 行高 54px 由 WM_MEASUREITEM 统一设置 */
@@ -16018,7 +16033,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_listEp = CreateWindowExW(0, WC_LISTVIEWW, NULL,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPCHILDREN |
             LVS_REPORT | LVS_SHOWSELALWAYS,
-            0,0,0,0, hwnd, (HMENU)IDC_LIST_EP, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_LIST_EP, NULL, NULL);
         {
             const wchar_t *colTitles[3] = { tr(TR_COL_TITLE), tr(TR_COL_DATE), tr(TR_COL_DUR) };
             int i;
@@ -16040,31 +16055,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_editDesc = CreateWindowExW(0, L"EDIT", NULL,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL |
             ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-            0,0,0,0, hwnd, (HMENU)IDC_EDIT_DESC, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_EDIT_DESC, NULL, NULL);
 
         /* 简介区顶部按钮：简介/章节/字幕 三个切换 tab + 方形字幕开关 + 共用列表 */
         g_btnSubView = CreateWindowExW(0, L"BUTTON", tr(TR_SUB_VIEW_DESC),
             WS_CHILD | WS_CLIPSIBLINGS | BS_OWNERDRAW,
-            0,0,0,0, hwnd, (HMENU)IDC_BTN_SUBVIEW, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SUBVIEW, NULL, NULL);
         g_btnSubChap = CreateWindowExW(0, L"BUTTON", tr(TR_SUB_VIEW_CHAPTERS),
             WS_CHILD | WS_CLIPSIBLINGS | BS_OWNERDRAW,
-            0,0,0,0, hwnd, (HMENU)IDC_BTN_CHAPTERS, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_BTN_CHAPTERS, NULL, NULL);
         g_btnSubTab = CreateWindowExW(0, L"BUTTON", tr(TR_SUB_VIEW_LIST),
             WS_CHILD | WS_CLIPSIBLINGS | BS_OWNERDRAW,
-            0,0,0,0, hwnd, (HMENU)IDC_BTN_SUBTAB, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SUBTAB, NULL, NULL);
         g_btnSubOn = CreateWindowExW(0, L"BUTTON", tr(TR_SUB_ON),
             WS_CHILD | WS_CLIPSIBLINGS | BS_OWNERDRAW,
-            0,0,0,0, hwnd, (HMENU)IDC_BTN_SUBON, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SUBON, NULL, NULL);
         g_listSub = CreateWindowExW(0, L"LISTBOX", NULL,
             WS_CHILD | WS_CLIPSIBLINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
             LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_SHOWSELALWAYS,
-            0,0,0,0, hwnd, (HMENU)IDC_LIST_SUB, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_LIST_SUB, NULL, NULL);
         SendMessageW(g_listSub, WM_SETFONT, (WPARAM)g_font, TRUE);
 
         /* 剧集标题过滤框：即时过滤，空串=不过滤 */
         g_editFilter = CreateWindowExW(0, L"EDIT", NULL,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | ES_AUTOHSCROLL,
-            0,0,0,0, hwnd, (HMENU)IDC_EDIT_FILTER, NULL, NULL);
+            0,0,0,0, hwnd, (HMENU)(INT_PTR)IDC_EDIT_FILTER, NULL, NULL);
 
         /* 自绘滚动条（唯一滚动条；剧集列表另有水平条） */
         g_vsPod  = CreateDarkScrollBar(hwnd, g_listPod,  0, 0, IDC_SB_POD);
@@ -18429,13 +18444,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
         LbSelectOne(g_listPod, g_podCount);
         SelectPodcast(g_podCount);
     }
-    /* 恢复上次页签；若停在电台页或电台还在播，自动续播上次的台 */
-    if (g_startTab == 1 || g_radioActiveCfg) {
-        int ri = g_radioCurUrl[0] ? RadioFindByUrl(g_radioCurUrl) : -1;
-        SwitchTab(1);
-        UpdateTipText(g_btnAdd, tr(TR_CTX_ADD_RADIO));
-        if (ri >= 0) PlayRadioStation(ri);
-        else g_radioActiveCfg = 0;   /* 电台已被删掉：别挡着播客续播 */
+    /* 恢复页签与续播：续播对象只看“最后在播的是谁”，不看退出时停在哪一页。
+     * resumekind 缺省（旧配置）时退回用 radioactive / resumeurl 推断。 */
+    {
+        int wantRadio = (g_resumeKind == 2) ||
+                        (g_resumeKind == 0 && g_radioActiveCfg);
+        int wantPod = (g_resumeKind == 1) ||
+                      (g_resumeKind == 0 && !g_radioActiveCfg &&
+                       g_resumeUrl && g_resumeUrl[0]);
+        if (wantRadio) {
+            int ri = g_radioCurUrl[0] ? RadioFindByUrl(g_radioCurUrl) : -1;
+            SwitchTab(1);
+            UpdateTipText(g_btnAdd, tr(TR_CTX_ADD_RADIO));
+            if (ri >= 0) PlayRadioStation(ri);
+            else { g_radioActiveCfg = 0; g_resumeKind = 0; }   /* 电台已删：允许播客续播 */
+        } else if (g_startTab == 1 && !wantPod) {
+            /* 最后没在播放，只是停在电台页：恢复页面，不自动播放 */
+            SwitchTab(1);
+            UpdateTipText(g_btnAdd, tr(TR_CTX_ADD_RADIO));
+        }
     }
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
