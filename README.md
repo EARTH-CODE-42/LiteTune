@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Minimalist, portable RSS podcast player** — pure C + native Win32 API, a single 32-bit executable (~300 KB), works on Windows 7–11 (32/64-bit). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
+**Minimalist, portable RSS podcast & internet radio player** — pure C + native Win32 API, a single 32-bit executable (~300 KB), works on Windows 7–11 (32/64-bit). Plays podcasts and Icecast / Shoutcast streams (MP3, AAC, HE-AAC, OGG Vorbis). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
 
 ![version](https://img.shields.io/badge/Version-1.9.0-blue)
 ![size](https://img.shields.io/badge/Size-300%20KB-brightgreen)
@@ -69,6 +69,11 @@ https://github.com/user-attachments/assets/e0595a50-6e5e-40c9-91ec-232fd2d9ec43
 - **Drag & drop**: drop an `.opml` / `.ini` onto the window to import subscriptions or a full config (the config takes effect after a restart); drop a subtitle file onto an episode row to bind it
 - Import / export: export the subscription list as OPML (interoperates with other podcast apps); import / export the full config (.ini) for backup and migration
 - **Podcast search**: type a keyword (plain text, no `://`) in the "Add Subscription" box and press Enter or hit OK — results from iTunes appear below. A single click fills the RSS URL back into the edit box (press Enter again to add); a double-click adds it immediately
+- **Internet radio**: add any Icecast / Shoutcast / HTTP stream URL, play it alongside your podcast library; MP3, AAC, HE-AAC and OGG Vorbis auto-detected
+- **ICY metadata**: reads `icy-name`, `icy-description`, `icy-genre`, `icy-br` (bitrate), `icy-sr` (sample rate) and `icy-url` (station homepage); station name is auto-fetched from the stream when not known
+- **Now-playing history**: each radio keeps a rolling list of past tracks (title, timestamp), sortable by time or name; click a track to see its full `YYYY-MM-DD HH:MM` time in the status bar; duplicate consecutive tracks are filtered out
+- **Auto-expiring history**: radio track history older than 7 days is pruned on startup, both in memory and on disk — the `radio_hist.txt` file is rewritten in place so stale entries never accumulate
+- **Shared episode filter**: the filter box above the episode pane filters both podcast episode titles and radio track titles live (case-insensitive, stackable with favorites / cached only)
 - Playback controls: previous / play-pause / next / stop / mute / volume
 - Play modes: sequential / shuffle / repeat one / play once (stop after this episode)
 - Playback speed: 0.5x–3.0x (quick presets 0.75 / 1 / 1.25 / 1.5 / 2)

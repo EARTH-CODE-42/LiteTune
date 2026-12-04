@@ -1,4 +1,4 @@
-﻿﻿﻿﻿/*
+﻿/*
  * LiteTune - 纯 C / Win32 播客播放器
  *
  * 功能：
@@ -1781,6 +1781,21 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
     SelectObject(hdc, oldPen_p);
     DeleteObject(edge);
     DeleteObject(acb);
+
+    /* 音量滑块：滑槽正下方画 2px 指示条（条长 = 当前音量比例） */
+    if (sld == g_sldVol) {
+        RECT iv;
+        HBRUSH ivbr;
+        iv.left = tr.left;
+        iv.top = tr.bottom + 3;
+        iv.right = tr.left + (int)((long)(tr.right - tr.left) * pos / 100);
+        iv.bottom = iv.top + 2;
+        if (iv.right > iv.left) {
+            ivbr = CreateSolidBrush(ThAccent());
+            FillRect(hdc, &iv, ivbr);
+            DeleteObject(ivbr);
+        }
+    }
 
     SelectObject(hdc, oldPen);
     return 1;
@@ -3670,6 +3685,23 @@ static void FormatRadioHistTime(long long sec, wchar_t *out, int outMax)
     swprintf(out, outMax, L"%d/%02u:%02u", dow, st.wHour, st.wMinute);
 }
 
+/* Unix UTC 秒 → "YYYY-MM-DD HH:MM" 本地时间。电台曲目点击时显示完整时间 */
+static void FormatRadioHistFullTime(long long sec, wchar_t *out, int outMax)
+{
+    ULARGE_INTEGER ul;
+    FILETIME ft, ftLocal;
+    SYSTEMTIME st;
+    if (sec < 0) sec = 0;
+    ul.QuadPart = (ULONGLONG)sec * 10000000ULL + 116444736000000000ULL;
+    ft.dwLowDateTime  = ul.LowPart;
+    ft.dwHighDateTime = ul.HighPart;
+    if (!FileTimeToLocalFileTime(&ft, &ftLocal) || !FileTimeToSystemTime(&ftLocal, &st)) {
+        swprintf(out, outMax, L"?"); return;
+    }
+    swprintf(out, outMax, L"%04u-%02u-%02u %02u:%02u",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+}
+
 /* 电台 URL → txt 里的哈希键（8位小写 hex），复用 CacheUrlHash */
 static unsigned int RadioUrlHash(const wchar_t *url)
 {
@@ -3712,15 +3744,30 @@ static void SaveRadioHistAll(void)
 }
 
 /* 从 radio_hist.txt 恢复各电台的 hist[]。
+ * 过期（>7 天）条目跳过，读全量后原地重写 txt 把旧数据物理清掉。
  * 电台 URL hash 匹配不到（电台已删）就跳过。启动时（LoadConfig 之后）调用 */
 static void LoadRadioHistFile(void)
 {
     wchar_t path[MAX_PATH];
-    FILE *fp;
+    wchar_t tmp[MAX_PATH];
+    FILE *fp, *fptmp;
     char buf[1024];
+    long long now;
+    long long ftnow = 0;
+    ULARGE_INTEGER ul;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ul.LowPart = ft.dwLowDateTime; ul.HighPart = ft.dwHighDateTime;
+    ftnow = (long long)ul.QuadPart;
+    now = (ftnow - 116444736000000000LL) / 10000000LL;
     RadioHistFile(path, MAX_PATH);
     fp = _wfopen(path, L"rb");
     if (!fp) return;
+    /* 先全量读入内存过滤，再原地写回，避免旧行残留 */
+    CacheDir(tmp, MAX_PATH); CreateDirectoryW(tmp, NULL);
+    wcscat_s(tmp, MAX_PATH, L"\\radio_hist.tmp");
+    fptmp = _wfopen(tmp, L"wb");
+    int kept = 0, skipped = 0;
     while (fgets(buf, sizeof(buf), fp)) {
         char *nl = strchr(buf, '\n');   if (nl) *nl = 0;
         nl = strchr(buf, '\r');   if (nl) *nl = 0;
@@ -3735,27 +3782,33 @@ static void LoadRadioHistFile(void)
             char *title_u8;
             wchar_t *title_w;
             char secbuf[16];
-            if (!tab2) continue;
+            if (!tab2) { if (fptmp) fprintf(fptmp, "%s\n", buf); continue; }
             tab3 = strchr(tab2 + 1, '\t');
-            if (!tab3) continue;
+            if (!tab3) { if (fptmp) fprintf(fptmp, "%s\n", buf); continue; }
             *tab2 = 0; *tab3 = 0;
             sec = atoll(buf);
+            /* 7 天 = 604800 秒 */
+            if (now - sec > 604800LL) { skipped++; continue; }
             want = (unsigned int)strtoul(tab2 + 1, NULL, 16);
             title_u8 = tab3 + 1;
-            /* 找电台 */
             for (j = 0; j < g_radioCount; j++)
                 if (RadioUrlHash(g_radios[j].url) == want) { ri = j; break; }
-            if (ri < 0 || !title_u8[0]) continue;
-            title_w = U8ToW(title_u8);
-            snprintf(secbuf, sizeof(secbuf), "%lld", sec);
-            if (title_w && title_w[0]) {
-                swprintf(wline, 700, L"%S\t%s", secbuf, title_w);
-                RadioHistAppend(ri, wline);
+            /* 电台还在：进内存；不管 ri 是否有效都写回 tmp（电台删了留到下次） */
+            if (ri >= 0 && title_u8[0]) {
+                title_w = U8ToW(title_u8);
+                snprintf(secbuf, sizeof(secbuf), "%lld", sec);
+                if (title_w && title_w[0]) {
+                    swprintf(wline, 700, L"%S\t%s", secbuf, title_w);
+                    RadioHistAppend(ri, wline);
+                }
+                free(title_w);
             }
-            free(title_w);
+            if (fptmp) fprintf(fptmp, "%s\n", buf);
+            kept++;
         }
     }
     fclose(fp);
+    if (fptmp) { fclose(fptmp); DeleteFileW(path); MoveFileW(tmp, path); }
 }
 
 /* 追加一条 radio hist 到内存 + 文件（时间秒用 _wfopen "ab" 追加） */
@@ -9211,8 +9264,9 @@ static void SetRadioColumns(void)
 }
 
 /* 一条曲目历史（"秒\t曲目"）→ 中间列表一行。
+ * histIdx：该行在 g_radios[i].hist[] 中的真实下标（用于点击回查完整时间）；
  * tab 前是 Unix 秒，用 FormatRadioHistTime 转成 "周X/HH:MM" 显示 */
-static void RadioHistAddRow(const wchar_t *line)
+static void RadioHistAddRow(const wchar_t *line, int histIdx)
 {
     wchar_t ts[32], title[512];
     const wchar_t *tab;
@@ -9227,11 +9281,14 @@ static void RadioHistAddRow(const wchar_t *line)
         ts[0] = 0;
         wcsncpy(title, line ? line : L"", 511); title[511] = 0;
     }
+    /* 电台曲目也走剧集过滤框 */
+    if (g_epFilter[0] && !StrStrIW(title, g_epFilter)) return;
     ZeroMemory(&li, sizeof(li));
-    li.mask = LVIF_TEXT;
+    li.mask = LVIF_TEXT | LVIF_PARAM;
     li.iItem = INT_MAX;
     li.iSubItem = 0;
     li.pszText = title;
+    li.lParam = (LPARAM)(INT_PTR)histIdx;
     idx = (int)SendMessageW(g_listEp, LVM_INSERTITEMW, 0, (LPARAM)&li);
     if (idx >= 0) {
         li.iItem = idx;
@@ -9259,7 +9316,7 @@ static void FillRadioHistory(int i)
     n = g_radios[i].histCount;
     if (n <= 0) return;
     if (g_radioHistSort == 0 && g_radioHistDir > 0) {
-        for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[j]);
+        for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[j], j);
     } else {
         /* 只排显示顺序：n<=30，插入排序足够 */
         ord = (int*)malloc(n * sizeof(int));
@@ -9278,10 +9335,10 @@ static void FillRadioHistory(int i)
                 }
                 ord[k + 1] = v;
             }
-            for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[ord[j]]);
+            for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[ord[j]], ord[j]);
             free(ord);
         } else {
-            for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[j]);
+            for (j = 0; j < n; j++) RadioHistAddRow(g_radios[i].hist[j], j);
         }
     }
     /* 新曲目在下方（升序）时滚到末尾，降序时滚到顶部 */
@@ -9453,7 +9510,7 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
         /* 只有“时间升序”新曲目正好接在末尾；名称序/降序都要重排 */
         if (g_radioHistSort == 1 || g_radioHistDir < 0)
             FillRadioHistory(g_radioPlayIdx);
-        else RadioHistAddRow(line);   /* 不在电台页就别动播客剧集列表 */
+        else RadioHistAddRow(line, g_radios[g_radioPlayIdx].histCount - 1);   /* 不在电台页就别动播客剧集列表 */
     }
 }
 
@@ -12579,10 +12636,10 @@ static void LayoutControls(HWND hwnd)
             if (g_btnFavOnly) MoveWindow(g_btnFavOnly, cx - 27, by, 24, 24, TRUE);
             if (g_editFilter) {
                 int ex2 = cx - 27 - 6;
-                MoveWindow(g_editFilter, ex + 2, by + 1,
-                    ex2 - (ex + 2), 22, TRUE);
+                MoveWindow(g_editFilter, ex + 2, by,
+                    ex2 - (ex + 2), 24, TRUE);
                 /* 外圈细边紧贴输入框，右侧留 1px 与收藏按钮分开 */
-                SetRect(&g_rcFilterFrame, ex + 1, by, ex2 + 1, by + 24);
+                SetRect(&g_rcFilterFrame, ex + 1, by - 1, ex2 + 1, by + 25);
             } else {
                 SetRectEmpty(&g_rcFilterFrame);
             }
@@ -17385,6 +17442,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     else { g_radioHistSort = key; g_radioHistDir = 1; }
                     FillRadioHistory(g_radioSel);
                     SaveConfig();
+                }
+            }
+        } else if (nm->idFrom == IDC_LIST_EP && g_activeTab == 1) {
+            /* 电台曲目列表：选中时把完整时间（年月日 时:分）显示到状态栏 */
+            if (nm->code == LVN_ITEMCHANGED) {
+                LPNMLISTVIEW lv = (LPNMLISTVIEW)lParam;
+                if ((lv->uNewState & LVIS_SELECTED) && lv->iItem >= 0) {
+                    LVITEMW li;
+                    ZeroMemory(&li, sizeof(li));
+                    li.mask = LVIF_PARAM;
+                    li.iItem = lv->iItem;
+                    if (SendMessageW(g_listEp, LVM_GETITEMW, 0, (LPARAM)&li)) {
+                        int histIdx = (int)(INT_PTR)li.lParam;
+                        if (g_radioSel >= 0 && g_radioSel < g_radioCount &&
+                            histIdx >= 0 && histIdx < g_radios[g_radioSel].histCount) {
+                            const wchar_t *line = g_radios[g_radioSel].hist[histIdx];
+                            wchar_t full[256], title[512];
+                            const wchar_t *tab = wcschr(line, L'\t');
+                            long long sec = _wtoi64(line);
+                            FormatRadioHistFullTime(sec, full, 256);
+                            if (tab) { wcsncpy(title, tab + 1, 511); title[511] = 0; }
+                            else { wcsncpy(title, line, 511); title[511] = 0; }
+                            wchar_t combined[800];
+                            swprintf(combined, 800, L"%s  —  %s", full, title);
+                            SetStatus(combined);
+                        }
+                    }
                 }
             }
         } else if (nm->idFrom == IDC_LIST_EP && g_activeTab == 0) {
