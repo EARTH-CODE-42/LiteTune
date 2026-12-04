@@ -264,6 +264,9 @@ static RadioStation g_radios[MAX_RADIOS];
 static int      g_radioCount = 0;
 static int      g_radioPlayIdx = -1;   /* 正在播放的电台下标，-1 = 无 */
 static int      g_radioSel = -1;       /* 当前浏览/选中的电台下标 */
+static wchar_t  g_radioSelTrackTime[64] = {0};  /* 选中曲目的完整时间（右侧简介显示） */
+static wchar_t  g_radioSelTrack[600]    = {0};  /* 选中曲目名 */
+static int      g_radioSelTrackValid = 0;
 static wchar_t  g_radioCurUrl[512] = {0};  /* 上次/当前播放的电台地址（ini 持久化） */
 static int      g_radioActiveCfg = 0;      /* 退出时电台仍在播放/暂停 */
 static int      g_startTab = 0;            /* 上次退出时所在的页签 0=播客 1=电台 */
@@ -1772,7 +1775,8 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
     SelectObject(hdc, oldBr);
     DeleteObject(tb);
 
-    /* 把手：主题色圆角块 + 浅边，保证在蓝色进度上也能看清 */
+    /* 把手：主题色圆角块 + 浅边，保证在蓝色进度上也能看清
+     * （电平指示条等 2.0 重构引擎后再做，这里两种滑块统一用普通把手） */
     acb = CreateSolidBrush(ThAccent());
     SelectObject(hdc, acb);
     edge = CreatePen(PS_SOLID, 1, ThSliderEdge());
@@ -1781,21 +1785,6 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
     SelectObject(hdc, oldPen_p);
     DeleteObject(edge);
     DeleteObject(acb);
-
-    /* 音量滑块：滑槽正下方画 2px 指示条（条长 = 当前音量比例） */
-    if (sld == g_sldVol) {
-        RECT iv;
-        HBRUSH ivbr;
-        iv.left = tr.left;
-        iv.top = tr.bottom + 3;
-        iv.right = tr.left + (int)((long)(tr.right - tr.left) * pos / 100);
-        iv.bottom = iv.top + 2;
-        if (iv.right > iv.left) {
-            ivbr = CreateSolidBrush(ThAccent());
-            FillRect(hdc, &iv, ivbr);
-            DeleteObject(ivbr);
-        }
-    }
 
     SelectObject(hdc, oldPen);
     return 1;
@@ -9291,6 +9280,10 @@ static void RadioHistAddRow(const wchar_t *line, int histIdx)
     li.lParam = (LPARAM)(INT_PTR)histIdx;
     idx = (int)SendMessageW(g_listEp, LVM_INSERTITEMW, 0, (LPARAM)&li);
     if (idx >= 0) {
+        /* 子项必须用干净的 LVITEM（只带 LVIF_TEXT），复用上面带 LVIF_PARAM 的结构
+         * 会让部分 comctl32 把 lParam 当作设置项参数而丢掉子项文本 */
+        ZeroMemory(&li, sizeof(li));
+        li.mask = LVIF_TEXT;
         li.iItem = idx;
         li.iSubItem = 1;
         li.pszText = ts;
@@ -9310,6 +9303,7 @@ static const wchar_t* RadioHistTitle(const wchar_t *line)
 static void FillRadioHistory(int i)
 {
     int j, n, *ord = NULL;
+    g_radioSelTrackValid = 0;   /* 换台/重排后清掉旧的选中曲目信息 */
     SendMessageW(g_listEp, LVM_DELETEALLITEMS, 0, 0);
     SetRadioColumns();
     if (i < 0 || i >= g_radioCount) return;
@@ -9406,6 +9400,12 @@ static void ShowRadioDetail(int idx)
     r = &g_radios[idx];
     buf[0] = 0;
     ShowDetailField(buf, 8192, &pos, tr(TR_F_TITLE), r->name);
+    /* 选中某条曲目时，把完整时间 + 曲目名显示在这里（不再塞到播放状态栏） */
+    if (g_radioSelTrackValid && idx == g_radioSel) {
+        wchar_t sel[700];
+        swprintf(sel, 700, L"%s  %s", g_radioSelTrackTime, g_radioSelTrack);
+        ShowDetailField(buf, 8192, &pos, tr(TR_COL_TIME), sel);
+    }
     if (idx == g_radioPlayIdx && (g_radioHdrValid || g_radioAfValid)) {
         ShowDetailField(buf, 8192, &pos, tr(TR_RADIO), g_radioHdr.name);
         ShowDetailField(buf, 8192, &pos, tr(TR_F_DESC), g_radioHdr.desc);
@@ -12298,18 +12298,28 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (idx >= 0) {
                 wchar_t tip[1024];
                 if (g_activeTab == 1) {
-                    /* 电台曲目历史：悬停显示该行的完整曲目名 + 时间 */
+                    /* 电台曲目历史：悬停显示完整曲目名 + 完整时间（YYYY-MM-DD HH:MM） */
                     LVITEMW li;
-                    wchar_t title[512] = L"", ts[32] = L"";
+                    wchar_t title[512] = L"";
+                    int histIdx = -1;
                     ZeroMemory(&li, sizeof(li));
-                    li.mask = LVIF_TEXT;
+                    li.mask = LVIF_TEXT | LVIF_PARAM;
                     li.iItem = idx;
                     li.pszText = title; li.cchTextMax = 512;
-                    SendMessageW(hwnd, LVM_GETITEMW, 0, (LPARAM)&li);
-                    li.iSubItem = 1;
-                    li.pszText = ts; li.cchTextMax = 32;
-                    SendMessageW(hwnd, LVM_GETITEMW, 0, (LPARAM)&li);
-                    swprintf(tip, 1024, L"%s\r\n%s", title, ts);
+                    if (SendMessageW(hwnd, LVM_GETITEMW, 0, (LPARAM)&li))
+                        histIdx = (int)(INT_PTR)li.lParam;
+                    if (g_radioSel >= 0 && g_radioSel < g_radioCount &&
+                        histIdx >= 0 && histIdx < g_radios[g_radioSel].histCount) {
+                        const wchar_t *line = g_radios[g_radioSel].hist[histIdx];
+                        const wchar_t *tab = wcschr(line, L'\t');
+                        wchar_t full[64], name[512];
+                        FormatRadioHistFullTime(_wtoi64(line), full, 64);
+                        if (tab) { wcsncpy(name, tab + 1, 511); name[511] = 0; }
+                        else     { wcsncpy(name, line, 511);     name[511] = 0; }
+                        swprintf(tip, 1024, L"%s\r\n%s", name, full);
+                    } else {
+                        swprintf(tip, 1024, L"%s", title);
+                    }
                 } else {
                     BuildEpisodeTipText(tip, 1024, idx);
                 }
@@ -12631,15 +12641,25 @@ static void LayoutControls(HWND hwnd)
          * 右侧是收藏/缓存开关，左侧过滤框自动填满剩余宽度 */
         {
             int ex = x + w1 + GAP_W;
-            int cx = ex + w2 - 26;   /* 缓存按钮右缘距面板右缘 2px */
+            int cx = ex + w2 - 24;   /* 缓存按钮右缘贴面板右缘，与播客工具栏同口径对齐 */
             if (g_btnCache)   MoveWindow(g_btnCache,   cx,      by, 24, 24, TRUE);
             if (g_btnFavOnly) MoveWindow(g_btnFavOnly, cx - 27, by, 24, 24, TRUE);
             if (g_editFilter) {
                 int ex2 = cx - 27 - 6;
-                MoveWindow(g_editFilter, ex + 2, by,
-                    ex2 - (ex + 2), 24, TRUE);
-                /* 外圈细边紧贴输入框，右侧留 1px 与收藏按钮分开 */
-                SetRect(&g_rcFilterFrame, ex + 1, by - 1, ex2 + 1, by + 25);
+                int th = 16, etop;
+                HDC dc = GetDC(g_editFilter);
+                if (dc) {
+                    TEXTMETRICW tm;
+                    HFONT of = g_font ? (HFONT)SelectObject(dc, g_font) : NULL;
+                    if (GetTextMetricsW(dc, &tm) && tm.tmHeight > 0) th = tm.tmHeight;
+                    if (of) SelectObject(dc, of);
+                    ReleaseDC(g_editFilter, dc);
+                }
+                /* 外框保持 24px 与按钮同高；编辑框缩到文字行高、在框内垂直居中，
+                 * 文字与右侧方形按钮中心对齐。编辑框底色与工具栏一致，上下不留白条 */
+                etop = by + (24 - th) / 2;
+                MoveWindow(g_editFilter, ex + 2, etop, ex2 - (ex + 2), th, TRUE);
+                SetRect(&g_rcFilterFrame, ex + 1, by, ex2 + 1, by + 24);
             } else {
                 SetRectEmpty(&g_rcFilterFrame);
             }
@@ -12667,16 +12687,19 @@ static void LayoutControls(HWND hwnd)
         } else {
             int contY = by + 30;
             int contH = bh - 32;
-            int inner = w3 - 4;
             int subBtnW = 24;   /* 方形字幕开关（图案），与 tab 同高，确保正方便于区分于切换 tab */
-            int tabW = (inner - subBtnW - 8) / 3;   /* 三个 tab 等宽，4 个 2px 间距 */
+            int tabLeft = x + 2;
+            int subX = x + w3 - subBtnW;   /* 方块右缘贴面板右缘，与播客工具栏同口径对齐 */
+            int tabAreaW = subX - 2 - tabLeft; /* 三个 tab 均分剩余宽度，预留 2 个 2px 间隔 */
+            int tabW = (tabAreaW - 4) / 3;
+            if (tabW < 20) tabW = 20;
             /* 内容框顶边与另两列对齐（同为 by+28），按钮行放在工具栏基线 */
             g_rcPanel[2].left = x;           g_rcPanel[2].top = by + 28;
             g_rcPanel[2].right = x + w3;     g_rcPanel[2].bottom = by + bh;
-            MoveWindow(g_btnSubView, x + 2,            by, tabW, 24, TRUE);
-            MoveWindow(g_btnSubChap, x + 4 + tabW,     by, tabW, 24, TRUE);
-            MoveWindow(g_btnSubTab,  x + 6 + tabW * 2, by, tabW, 24, TRUE);
-            MoveWindow(g_btnSubOn,   x + 8 + tabW * 3, by, subBtnW, 24, TRUE);
+            MoveWindow(g_btnSubView, tabLeft,                    by, tabW, 24, TRUE);
+            MoveWindow(g_btnSubChap, tabLeft + tabW + 2,         by, tabW, 24, TRUE);
+            MoveWindow(g_btnSubTab,  tabLeft + (tabW + 2) * 2,   by, tabW, 24, TRUE);
+            MoveWindow(g_btnSubOn,   subX,                       by, subBtnW, 24, TRUE);
             ShowWindow(g_btnSubView, SW_SHOWNA);
             ShowWindow(g_btnSubChap, SW_SHOWNA);
             ShowWindow(g_btnSubTab, SW_SHOWNA);
@@ -16855,8 +16878,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         /* 过滤输入框外圈 1px：让输入框与右侧两个开关在视觉上成组 */
         if (g_editFilter && g_rcFilterFrame.right > g_rcFilterFrame.left) {
             HBRUSH fb = CreateSolidBrush(ThBtnBorder());
+            HBRUSH pb = CreateSolidBrush(ThPanel());
             RECT fr = g_rcFilterFrame;
+            /* 先用面板色填满外框内部：编辑框缩到文字行高后，上下露出的这块与框内底色一致，
+             * 既没有白条，也不会出现深浅两截 */
+            FillRect(hdc, &fr, pb);
             FrameRect(hdc, &fr, fb);
+            DeleteObject(pb);
             DeleteObject(fb);
         }
 
@@ -17445,7 +17473,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             }
         } else if (nm->idFrom == IDC_LIST_EP && g_activeTab == 1) {
-            /* 电台曲目列表：选中时把完整时间（年月日 时:分）显示到状态栏 */
+            /* 电台曲目列表：选中时把完整时间 + 曲目名显示到右侧简介 */
             if (nm->code == LVN_ITEMCHANGED) {
                 LPNMLISTVIEW lv = (LPNMLISTVIEW)lParam;
                 if ((lv->uNewState & LVIS_SELECTED) && lv->iItem >= 0) {
@@ -17458,15 +17486,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         if (g_radioSel >= 0 && g_radioSel < g_radioCount &&
                             histIdx >= 0 && histIdx < g_radios[g_radioSel].histCount) {
                             const wchar_t *line = g_radios[g_radioSel].hist[histIdx];
-                            wchar_t full[256], title[512];
                             const wchar_t *tab = wcschr(line, L'\t');
                             long long sec = _wtoi64(line);
-                            FormatRadioHistFullTime(sec, full, 256);
-                            if (tab) { wcsncpy(title, tab + 1, 511); title[511] = 0; }
-                            else { wcsncpy(title, line, 511); title[511] = 0; }
-                            wchar_t combined[800];
-                            swprintf(combined, 800, L"%s  —  %s", full, title);
-                            SetStatus(combined);
+                            g_radioSelTrackValid = 1;
+                            FormatRadioHistFullTime(sec, g_radioSelTrackTime, 64);
+                            if (tab) { wcsncpy(g_radioSelTrack, tab + 1, 599); g_radioSelTrack[599] = 0; }
+                            else     { wcsncpy(g_radioSelTrack, line, 599);     g_radioSelTrack[599] = 0; }
+                            ShowRadioDetail(g_radioSel);
                         }
                     }
                 }

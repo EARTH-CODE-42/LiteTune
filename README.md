@@ -71,7 +71,7 @@ https://github.com/user-attachments/assets/e0595a50-6e5e-40c9-91ec-232fd2d9ec43
 - **Podcast search**: type a keyword (plain text, no `://`) in the "Add Subscription" box and press Enter or hit OK — results from iTunes appear below. A single click fills the RSS URL back into the edit box (press Enter again to add); a double-click adds it immediately
 - **Internet radio**: add any Icecast / Shoutcast / HTTP stream URL, play it alongside your podcast library; MP3, AAC, HE-AAC and OGG Vorbis auto-detected
 - **ICY metadata**: reads `icy-name`, `icy-description`, `icy-genre`, `icy-br` (bitrate), `icy-sr` (sample rate) and `icy-url` (station homepage); station name is auto-fetched from the stream when not known
-- **Now-playing history**: each radio keeps a rolling list of past tracks (title, timestamp), sortable by time or name; click a track to see its full `YYYY-MM-DD HH:MM` time in the status bar; duplicate consecutive tracks are filtered out
+- **Now-playing history**: each radio keeps a rolling list of past tracks (title, timestamp), sortable by time or name; click a track to see its full `YYYY-MM-DD HH:MM` time in the description pane; duplicate consecutive tracks are filtered out
 - **Auto-expiring history**: radio track history older than 7 days is pruned on startup, both in memory and on disk — the `radio_hist.txt` file is rewritten in place so stale entries never accumulate
 - **Shared episode filter**: the filter box above the episode pane filters both podcast episode titles and radio track titles live (case-insensitive, stackable with favorites / cached only)
 - Playback controls: previous / play-pause / next / stop / mute / volume
