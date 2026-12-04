@@ -1474,8 +1474,8 @@ static void HideSubTip(void)
 
 /* 给剧集表头的 3 列设置/取消自绘格式（选中播客会重建列，必须重新应用） */
 static void SubclassHeader(void);
-/* 暗色下表头各列改用自绘（HDF_OWNERDRAW），亮色恢复系统绘制 */
-static void HeaderSetOwnerDraw(HWND hdr, int cols)
+/* ownerDraw=1 强制自绘（主列表两主题统一）；0 按主题（暗色自绘、亮色系统） */
+static void HeaderSetOwnerDraw(HWND hdr, int cols, int ownerDraw)
 {
     int ci;
     for (ci = 0; ci < cols; ci++) {
@@ -1483,8 +1483,8 @@ static void HeaderSetOwnerDraw(HWND hdr, int cols)
         ZeroMemory(&hi, sizeof(hi));
         hi.mask = HDI_FORMAT;
         if (SendMessageW(hdr, HDM_GETITEMW, ci, (LPARAM)&hi)) {
-            if (g_darkMode) hi.fmt |= HDF_OWNERDRAW;
-            else            hi.fmt &= ~HDF_OWNERDRAW;
+            if (ownerDraw) hi.fmt |= HDF_OWNERDRAW;
+            else           hi.fmt &= ~HDF_OWNERDRAW;
             SendMessageW(hdr, HDM_SETITEMW, ci, (LPARAM)&hi);
         }
     }
@@ -1516,6 +1516,13 @@ static void PaintHeaderGap(HWND hdr)
     if (hdc) ReleaseDC(hdr, hdc);
 }
 
+/* 排序状态变化后刷新表头（列未重建时用）；表头自绘，重画即可读到最新方向 */
+static void RefreshHeaderSort(void)
+{
+    HWND hv = g_listEp ? (HWND)SendMessageW(g_listEp, LVM_GETHEADER, 0, 0) : NULL;
+    if (hv) InvalidateRect(hv, NULL, TRUE);
+}
+
 static void ApplyHeaderTheme(void)
 {
     HWND hdr;
@@ -1523,7 +1530,7 @@ static void ApplyHeaderTheme(void)
     hdr = (HWND)SendMessageW(g_listEp, LVM_GETHEADER, 0, 0);
     if (!hdr) return;
     SubclassHeader();
-    HeaderSetOwnerDraw(hdr, 3);
+    HeaderSetOwnerDraw(hdr, 3, 1);   /* 主列表两种主题都自绘，绘制逻辑/配色统一 */
     InvalidateRect(hdr, NULL, TRUE);
 }
 
@@ -1534,7 +1541,7 @@ static LRESULT CALLBACK HeaderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     /* 表头擦背景用主题色：默认类背景是浅色，滚动/拖动时右边会闪出浅色块。
      * 但擦除阶段单独落笔会形成一帧空屏（“消失又出现”），所以直接吞掉；
      * 表头各列在 WM_DRAWITEM/WM_PAINT 里自己铺满 */
-    if (g_darkMode && msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_ERASEBKGND) return 1;
     LRESULT lr = CallWindowProcW(g_origHdrProc, hwnd, msg, wp, lp);
     /* ListView 每次重算滚动条都会把表头缩窄，右边露出一条 ListView 底色；
      * 水平滚动更是直接把表头窗口整体左移，露出的右侧根本不归表头画。
@@ -1543,7 +1550,7 @@ static LRESULT CALLBACK HeaderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HWND par = GetParent(hwnd);
         if (par) FitListViewHeader(par);
     }
-    if (g_darkMode && msg == WM_PAINT) PaintHeaderGap(hwnd);
+    if (msg == WM_PAINT) PaintHeaderGap(hwnd);
     return lr;
 }
 
@@ -10115,6 +10122,7 @@ static void ChangeSort(int col)
     SortPodcast(p);
     RebindPlayingEp(p);
     FillEpisodeList();
+    RefreshHeaderSort();   /* 列未重建，单独刷新亮色排序箭头 */
 
     for (i = 0; i < p->epCount; i++) {
         int row;
@@ -11478,7 +11486,7 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                  * 经 LVCFMT 透传在部分 comctl32 版本上不可靠） */
                 hdr = (HWND)SendMessageW(lv, LVM_GETHEADER, 0, 0);
                 if (hdr) {
-                    HeaderSetOwnerDraw(hdr, 2);
+                    HeaderSetOwnerDraw(hdr, 2, g_darkMode);
                     if (!g_ibOrigHdrProc)
                         g_ibOrigHdrProc = (WNDPROC)SetWindowLongPtrW(hdr, GWLP_WNDPROC, (LONG_PTR)IbHeaderProc);
                     SendMessageW(hdr, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -12188,7 +12196,9 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     /* 暗色表头：ODT_HEADER 的 WM_DRAWITEM 发给表头的父窗口 ListView */
-    if (g_darkMode && msg == WM_DRAWITEM &&
+    /* 表头：ODT_HEADER 的 WM_DRAWITEM 发给表头的父窗口 ListView。
+     * 主列表两种主题都自绘；IB 列表仅暗色自绘（其 header 未打 OWNERDRAW 时不会发此消息） */
+    if (msg == WM_DRAWITEM &&
         (hwnd == g_listEp || hwnd == g_ibList)) {
         DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT*)lp;
         if (di->CtlType == ODT_HEADER)
