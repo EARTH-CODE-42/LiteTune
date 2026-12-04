@@ -2286,7 +2286,11 @@ static int DrawHeaderItem(DRAWITEMSTRUCT *di)
         if ((int)di->itemID == sortColIdx && GetParent(di->hwndItem) == g_listEp) {
             int cx = rc.right - 9, cy = rc.top + (rc.bottom - rc.top) / 2;
             HBRUSH ab = CreateSolidBrush(ThHeaderText());
+            /* 描边与填充同色：否则 Polygon 会用 DC 默认黑笔描边，
+             * 亮色下黑填充+黑边合成一块、暗色下黑边在深底上不可见，视觉一大一小 */
+            HPEN ap = CreatePen(PS_SOLID, 1, ThHeaderText());
             HGDIOBJ ob = SelectObject(di->hDC, ab);
+            HGDIOBJ op2 = SelectObject(di->hDC, ap);
             POINT tri[3];
             if (!asc) {  /* 降序 ▼ */
                 tri[0].x=cx-3; tri[0].y=cy-1;
@@ -2298,7 +2302,9 @@ static int DrawHeaderItem(DRAWITEMSTRUCT *di)
                 tri[2].x=cx;   tri[2].y=cy-3;
             }
             Polygon(di->hDC, tri, 3);
+            SelectObject(di->hDC, op2);
             SelectObject(di->hDC, ob);
+            DeleteObject(ap);
             DeleteObject(ab);
         }
     }
