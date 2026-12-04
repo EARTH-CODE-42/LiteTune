@@ -231,3 +231,12 @@ https://example.com/feed2.xml
 ## 许可证
 
 [GPL-2.0](LICENSE) © 2026 Lincos
+
+`third_party/` 内收录的第三方组件：
+
+| 组件 | 许可 |
+|------|------|
+| [miniaudio](https://github.com/mackron/miniaudio) | 公有域 / CC0 |
+| [FAAD2](https://github.com/pulseaudio/faad) | GPL-2.0（用于 AAC / HE-AAC 解码） |
+
+完整 GPL-2.0 正文见 [COPYING](COPYING)。v2.0 之前的原始代码以 MIT 发布，GPL 迁移历史保留在 git 中。

@@ -226,4 +226,13 @@ The overall design and feature decisions (ESC to quit, single-file with zero dep
 
 ## License
 
-[MIT](LICENSE) © 2026 Lincos
+[GPL-2.0](LICENSE) © 2026 Lincos
+
+Third-party components bundled in `third_party/`:
+
+| Component | License |
+|-----------|---------|
+| [miniaudio](https://github.com/mackron/miniaudio) | Public domain / CC0 |
+| [FAAD2](https://github.com/pulseaudio/faad) | GPL-2.0 (for AAC / HE-AAC decoding) |
+
+Full GPL-2.0 text is in [COPYING](COPYING). The original codebase was released under MIT before v2.0 — history prior to the GPL migration is preserved in git.
