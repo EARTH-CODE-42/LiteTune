@@ -17352,7 +17352,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (LOWORD(wParam) == IDC_EDIT_FILTER && HIWORD(wParam) == EN_CHANGE) {
             GetWindowTextW(g_editFilter, g_epFilter, 128);
-            FillEpisodeList();
+            if (g_activeTab == 1) FillRadioHistory(g_radioSel);   /* 电台曲目也实时过滤 */
+            else FillEpisodeList();
             SyncScrollBar(g_vsEp);
             return 0;
         }
@@ -18583,10 +18584,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
             DestroyWindow(hwnd);
             continue;
         }
-        /* 空格键暂停/恢复（仅当主窗口或其子控件有焦点时） */
+        /* 空格键暂停/恢复（仅当主窗口或其子控件有焦点时；过滤框内空格按字符输入） */
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_SPACE) {
             HWND focus = GetFocus();
-            if (focus == hwnd || IsChild(hwnd, focus)) {
+            if (focus != g_editFilter && (focus == hwnd || IsChild(hwnd, focus))) {
                 SendMessageW(hwnd, WM_COMMAND,
                     MAKEWPARAM(IDC_BTN_PLAY, BN_CLICKED), (LPARAM)g_btnPlay);
                 continue;
