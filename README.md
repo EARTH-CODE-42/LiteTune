@@ -9,7 +9,7 @@ English | [简体中文](README.zh-CN.md)
 ![deps](https://img.shields.io/badge/Deps-none-success)
 ![registry](https://img.shields.io/badge/Registry-untouched-lightgrey)
 ![platform](https://img.shields.io/badge/Platform-Win%207--11%2032%2F64-0078D6)
-![license](https://img.shields.io/badge/License-MIT-green)
+![license](https://img.shields.io/badge/License-GPL--2.0-orange)
 
 ![language](https://img.shields.io/badge/Language-pure%20C-00599C)
 ![ui](https://img.shields.io/badge/UI-native%20Win32-0078D6)
@@ -114,7 +114,7 @@ https://github.com/user-attachments/assets/e0595a50-6e5e-40c9-91ec-232fd2d9ec43
 | `resource.rc` / `app.manifest` / `app.ico` | Build resources (DPI-aware manifest, icon) |
 | `screenshot.png` | Screenshot for the README (desktop + phone web) |
 | `litetune-demo.mp4` | Demo video (portable / phone remote / offline cache) |
-| `LICENSE` | MIT license |
+| `LICENSE` | GPL-2.0 license; includes miniaudio (public domain) and FAAD2 (GPL-2.0) |
 | `tools\make_ico.ps1` | Icon generator (run after changing the icon, then rebuild) |
 
 ## Config storage

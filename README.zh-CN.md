@@ -9,7 +9,7 @@
 ![deps](https://img.shields.io/badge/Deps-none-success)
 ![registry](https://img.shields.io/badge/Registry-untouched-lightgrey)
 ![platform](https://img.shields.io/badge/Platform-Win%207--11%2032%2F64-0078D6)
-![license](https://img.shields.io/badge/License-MIT-green)
+![license](https://img.shields.io/badge/License-GPL--2.0-orange)
 
 ![language](https://img.shields.io/badge/Language-pure%20C-00599C)
 ![ui](https://img.shields.io/badge/UI-native%20Win32-0078D6)
@@ -118,7 +118,7 @@ https://github.com/user-attachments/assets/e0595a50-6e5e-40c9-91ec-232fd2d9ec43
 | `resource.rc` / `app.manifest` / `app.ico` | 编译资源（DPI 感知清单、图标） |
 | `screenshot.png` | README 展示用界面截图（桌面端 + 手机网页） |
 | `litetune-demo.mp4` | 演示视频（免安装 / 手机遥控 / 离线缓存） |
-| `LICENSE` | MIT 许可证 |
+| `LICENSE` | GPL-2.0 许可证；附带 miniaudio（公有域）与 FAAD2（GPL-2.0） |
 | `tools\make_ico.ps1` | 图标生成脚本（改图标后运行，再重新编译） |
 
 ## 配置存储
@@ -225,4 +225,4 @@ https://example.com/feed2.xml
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 Lincos
+[GPL-2.0](LICENSE) © 2026 Lincos
