@@ -3763,16 +3763,20 @@ static unsigned int RadioUrlHash(const wchar_t *url)
     return CacheUrlHash(url ? url : L"");
 }
 
-/* 全量写 radio_hist.txt。每行 "秒\t<hex>\t<utf8曲目>" */
+/* 全量写 radio_hist.txt。每行 "秒\t<hex>\t<utf8曲目>"。
+ * 先写同目录临时文件，成功关闭后再原子替换，避免中断留下半个文件。 */
 static void SaveRadioHistAll(void)
 {
     wchar_t path[MAX_PATH];
+    wchar_t tmp[MAX_PATH];
     FILE *fp;
-    int ri, hi;
+    int ri, hi, ok = 1;
     CacheDir(path, MAX_PATH);
     CreateDirectoryW(path, NULL);
     RadioHistFile(path, MAX_PATH);
-    fp = _wfopen(path, L"wb");
+    wcscpy_s(tmp, MAX_PATH, path);
+    wcscat_s(tmp, MAX_PATH, L".tmp");
+    fp = _wfopen(tmp, L"wb");
     if (!fp) return;
     for (ri = 0; ri < g_radioCount; ri++) {
         unsigned int h = RadioUrlHash(g_radios[ri].url);
@@ -3795,20 +3799,25 @@ static void SaveRadioHistAll(void)
             free(u8);
         }
     }
-    fclose(fp);
+    if (ferror(fp)) ok = 0;
+    if (fclose(fp) != 0) ok = 0;
+    if (ok) {
+        if (MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return;
+    }
+    DeleteFileW(tmp);   /* 写入/替换失败：保留原文件 */
 }
 
 /* 从 radio_hist.txt 恢复各电台的 hist[]。
- * 过期（>7 天）条目跳过，读全量后原地重写 txt 把旧数据物理清掉。
- * 电台 URL hash 匹配不到（电台已删）就跳过。启动时（LoadConfig 之后）调用 */
+ * 过期（>7 天）或电台已删除的条目只在加载时跳过，启动过程绝不改写原文件；
+ * 物理清理由正常退出时 SaveRadioHistAll 的原子全量保存完成。 */
 static void LoadRadioHistFile(void)
 {
     wchar_t path[MAX_PATH];
-    wchar_t tmp[MAX_PATH];
-    FILE *fp, *fptmp;
+    FILE *fp;
     char buf[1024];
     long long now;
-    long long ftnow = 0;
+    long long ftnow;
     ULARGE_INTEGER ul;
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
@@ -3818,52 +3827,42 @@ static void LoadRadioHistFile(void)
     RadioHistFile(path, MAX_PATH);
     fp = _wfopen(path, L"rb");
     if (!fp) return;
-    /* 先全量读入内存过滤，再原地写回，避免旧行残留 */
-    CacheDir(tmp, MAX_PATH); CreateDirectoryW(tmp, NULL);
-    wcscat_s(tmp, MAX_PATH, L"\\radio_hist.tmp");
-    fptmp = _wfopen(tmp, L"wb");
-    int kept = 0, skipped = 0;
     while (fgets(buf, sizeof(buf), fp)) {
-        char *nl = strchr(buf, '\n');   if (nl) *nl = 0;
-        nl = strchr(buf, '\r');   if (nl) *nl = 0;
+        char *nl = strchr(buf, '\n');
+        char *tab2, *tab3;
+        long long sec;
+        unsigned int want;
+        int j, ri = -1;
+        wchar_t wline[700];
+        char *title_u8;
+        wchar_t *title_w;
+        char secbuf[16];
+        if (nl) *nl = 0;
+        nl = strchr(buf, '\r');
+        if (nl) *nl = 0;
         if (!buf[0]) continue;
-        {
-            char *tab2 = strchr(buf, '\t');
-            char *tab3;
-            long long sec;
-            unsigned int want;
-            int j, ri = -1;
-            wchar_t wline[700];
-            char *title_u8;
-            wchar_t *title_w;
-            char secbuf[16];
-            if (!tab2) { if (fptmp) fprintf(fptmp, "%s\n", buf); continue; }
-            tab3 = strchr(tab2 + 1, '\t');
-            if (!tab3) { if (fptmp) fprintf(fptmp, "%s\n", buf); continue; }
-            *tab2 = 0; *tab3 = 0;
-            sec = atoll(buf);
-            /* 7 天 = 604800 秒 */
-            if (now - sec > 604800LL) { skipped++; continue; }
-            want = (unsigned int)strtoul(tab2 + 1, NULL, 16);
-            title_u8 = tab3 + 1;
-            for (j = 0; j < g_radioCount; j++)
-                if (RadioUrlHash(g_radios[j].url) == want) { ri = j; break; }
-            /* 电台还在：进内存；不管 ri 是否有效都写回 tmp（电台删了留到下次） */
-            if (ri >= 0 && title_u8[0]) {
-                title_w = U8ToW(title_u8);
-                snprintf(secbuf, sizeof(secbuf), "%lld", sec);
-                if (title_w && title_w[0]) {
-                    swprintf(wline, 700, L"%S\t%s", secbuf, title_w);
-                    RadioHistAppend(ri, wline);
-                }
-                free(title_w);
+        tab2 = strchr(buf, '\t');
+        if (!tab2) continue;
+        tab3 = strchr(tab2 + 1, '\t');
+        if (!tab3) continue;
+        *tab2 = 0; *tab3 = 0;
+        sec = atoll(buf);
+        if (now - sec > 604800LL) continue;   /* 7 天 = 604800 秒 */
+        want = (unsigned int)strtoul(tab2 + 1, NULL, 16);
+        title_u8 = tab3 + 1;
+        for (j = 0; j < g_radioCount; j++)
+            if (RadioUrlHash(g_radios[j].url) == want) { ri = j; break; }
+        if (ri >= 0 && title_u8[0]) {
+            title_w = U8ToW(title_u8);
+            snprintf(secbuf, sizeof(secbuf), "%lld", sec);
+            if (title_w && title_w[0]) {
+                swprintf(wline, 700, L"%S\t%s", secbuf, title_w);
+                RadioHistAppend(ri, wline);
             }
-            if (fptmp) fprintf(fptmp, "%s\n", buf);
-            kept++;
+            free(title_w);
         }
     }
     fclose(fp);
-    if (fptmp) { fclose(fptmp); DeleteFileW(path); MoveFileW(tmp, path); }
 }
 
 /* 追加一条 radio hist 到内存 + 文件（时间秒用 _wfopen "ab" 追加） */
