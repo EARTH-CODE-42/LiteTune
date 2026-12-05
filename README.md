@@ -195,15 +195,17 @@ After enabling "Phone playback / remote" in the Settings menu, the status bar sh
 
 The primary build is **32-bit** (one exe for Windows 7–11, 32/64-bit). The repo ships a portable toolchain `mingw32\` (winlibs i686-msvcrt gcc 15.2.0; the msvcrt runtime is built into Windows 7, no extra DLLs needed):
 
+The whole application is a single C file, `main.c` (the audio engine implementation is at the end of the same file). Third-party code lives in `third_party\`: miniaudio is header-only (`miniaudio.h`, compiled into `main.c`), and FAAD2 is a prebuilt static library (`build\faad\libfaad.a`).
+
 ```powershell
 .\mingw32\bin\windres.exe resource.rc -O coff -o resource32.o
 .\mingw32\bin\gcc.exe -Os -s -mwindows -municode -std=gnu17 -Wall -Wextra `
     '-D_WIN32_WINNT=0x0601' '-fno-unwind-tables' '-fno-asynchronous-unwind-tables' `
     '-Wl,--subsystem,windows:6.01' `
-    -o LiteTune.exe main.c resource32.o `
+    -o LiteTune.exe main.c build\faad\libfaad.a resource32.o `
     -lwinhttp -lwinmm -lole32 -luuid -lshlwapi -lcomctl32 -lshell32 `
     -lpropsys -lws2_32 -liphlpapi -lgdiplus -ladvapi32 -lcomdlg32 `
-    -lmf -lmfplat -lmfplay -lmfreadwrite
+    -lmf -lmfplat -lmfreadwrite -ldsound
 ```
 
 Any other MinGW-w64 32-bit toolchain works with the same flags (make sure it uses the msvcrt runtime, not ucrt — otherwise ucrtbase.dll is missing on Windows 7 and the exe won't start).

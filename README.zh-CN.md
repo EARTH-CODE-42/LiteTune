@@ -199,15 +199,17 @@ https://example.com/feed2.xml
 
 主力构建为 **32 位**（Win7–Win11 32/64 位通用）。项目自带便携工具链 `mingw32\`（winlibs i686-msvcrt gcc 15.2.0，msvcrt 运行时为 Win7 原生自带，无需额外 DLL）：
 
+整个程序只有一个自有源文件 `main.c`（播放引擎实现也在同一文件末尾）。第三方代码在 `third_party\`：miniaudio 为头文件形式（`miniaudio.h`，随 `main.c` 一起编译），FAAD2 为预编译静态库（`build\faad\libfaad.a`）。
+
 ```powershell
 .\mingw32\bin\windres.exe resource.rc -O coff -o resource32.o
 .\mingw32\bin\gcc.exe -Os -s -mwindows -municode -std=gnu17 -Wall -Wextra `
     '-D_WIN32_WINNT=0x0601' '-fno-unwind-tables' '-fno-asynchronous-unwind-tables' `
     '-Wl,--subsystem,windows:6.01' `
-    -o LiteTune.exe main.c resource32.o `
+    -o LiteTune.exe main.c build\faad\libfaad.a resource32.o `
     -lwinhttp -lwinmm -lole32 -luuid -lshlwapi -lcomctl32 -lshell32 `
     -lpropsys -lws2_32 -liphlpapi -lgdiplus -ladvapi32 -lcomdlg32 `
-    -lmf -lmfplat -lmfplay -lmfreadwrite
+    -lmf -lmfplat -lmfreadwrite -ldsound
 ```
 
 若用其它 MinGW-w64 32 位工具链，同样参数即可（注意选 msvcrt 而非 ucrt 运行时，否则 Win7 上缺 ucrtbase.dll 无法启动）。

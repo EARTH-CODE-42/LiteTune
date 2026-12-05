@@ -3,6 +3,7 @@ mingw32/
 
 # 编译中间产物
 *.o
+build/
 
 # 编译输出（单文件 exe 仅作为 Release attachment 上传，不进仓库）
 LiteTune.exe

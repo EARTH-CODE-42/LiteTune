@@ -16,35 +16,41 @@
 
 ## P0 前置（不改变播放行为，可单独提交）
 
-- [ ] `LICENSE` 改为 GPL-2.0 全文，新增 `COPYING`；README 与关于框注明
-- [ ] `third_party/miniaudio.h` + `miniaudio.c` 入库（记录版本号）
-- [ ] `third_party/faad2/`（`libfaad` 源码 + `include` + `COPYING`）入库
-- [ ] 编译命令加入 third_party 源文件；确认 `-Os -s` 后体积
+- [x] `LICENSE` 改为 GPL-2.0 全文，新增 `COPYING`；README 与关于框注明
+- [x] `third_party/miniaudio/`（`miniaudio.h` v0.11.26；实现由 `main.c` 内 `MINIAUDIO_IMPLEMENTATION` 一次编译）入库
+- [x] `third_party/faad2/`（`libfaad` 源码 + `include` + `COPYING`，v2.11.4）入库
+- [x] 编译命令加入 third_party 源文件；确认 `-Os -s` 后体积
+      （实测 881,152 字节，较 1.9 的 296,960 增加约 571 KB）
 - [x] 修复 `main.c` 多个 UTF-8 BOM（9 字节 → 3 字节），GCC 才能正常编译
-- [ ] README 编译说明同步（资源 + third_party + 链接库）
+- [x] README 编译说明同步（中英双语：单 `main.c` + miniaudio 头 + `libfaad.a` + `-ldsound`）
 
-## P1 播放层（新文件 `play_audio.c` / `play_audio.h`）
+## P1 播放层（实现已合并进 `main.c`，仓库不再有 `play_audio.c/.h`）
 
-- [ ] `PbPlayer`：Open（本地 / http / icecast）、Play / Pause / Stop / Seek / SetRate
-- [ ] HTTP 拉流：**用 WinHTTP 流式读取**（spike 为求快用了裸 socket，仅支持 http；正式版必须走 WinHTTP 才支持 https 电台）+ Range 续传 + 超时 + 断线重连
-- [ ] Icecast：IFY metaint、metadata 解析、曲目变化回调
-- [ ] 解码：MP3（dr_mp3）/ AAC + HE-AAC（FAAD2）/ OGG（stb_vorbis）；ADTS 切帧
-- [ ] 输出：WASAPI 主，DirectSound / WinMM 兜底（老机、XP 目标）
-- [ ] 环形缓冲 + 播放时钟 + underrun 处理
-- [ ] PCM 旁路：真电平表、录制、静音裁剪的公共入口
-- [ ] 倍速：WSOLA 变速不变调（播客与电台通用）
-- [ ] 替换 `main.c` 中全部 MFPlay 调用点（电台 / 播客 / 续播 / 探测）
-- [ ] 设置项：自动重连、重连延迟、最多重试、缓冲秒数
+> 进度：引擎已接入 `main.c`（播客 / 电台 / 续播 / 暂停 / seek / 倍速 / 音量全部走新引擎），
+> `-Wall -Wextra` 零警告编译通过；MF 仅保留给 `ProbeAudio` 做元数据探测。
+> 修复：miniaudio 探测失败路径无条件调用 `onSeek`，直播流会崩溃——现在始终传 `DecSeek`
+> （直播分支把“回起点/丢弃前向字节”实现为成功），MP3 显式指定编码，启动后不再闪退。
+
+- [x] `PbPlayer`：Open（本地 / http / icecast）、Play / Pause / Stop / Seek / SetRate
+- [x] HTTP 拉流：WinHTTP 流式读取（支持 https）、超时、断线重连（播客播放本地缓存，暂不需要 Range）
+- [x] Icecast：ICY metaint、metadata 解析、曲目变化回调
+- [ ] 解码：MP3（miniaudio/内置 dr_mp3）+ AAC/HE-AAC（FAAD2）+ ADTS 切帧已完成；OGG 待编入 stb_vorbis
+- [x] 输出：WASAPI 主，DirectSound / WinMM 兜底（miniaudio 自带）
+- [x] 环形缓冲 + 播放时钟 + underrun 处理
+- [x] PCM 旁路：真电平表、录制、静音裁剪的公共入口
+- [x] 倍速：WSOLA 变速不变调（播客与电台通用）
+- [x] 替换 `main.c` 中全部 MFPlay 调用点（电台 / 播客 / 续播 / 探测；探测仍用 MF）
+- [ ] 设置项：自动重连、重连延迟、最多重试、缓冲秒数（引擎 API 已备，UI 未接）
 
 ## P2 打磨（原 1.10 清单）
 
-- [ ] 过滤框文本偏上：`EM_SETMARGINS` / 字体度量调垂直居中
+- [x] 过滤框文本偏上：`EM_SETMARGINS` / 字体度量调垂直居中
 - [ ] 简介区按钮行右对齐审计，与下方列表左右边距一致
 - [ ] 音量滑块底部 2px 指示条（2.0 有 PCM 后可升级为真电平）
-- [ ] 电台曲目列表接入 `g_epFilter`
-- [ ] 点击电台曲目 → 简介显示曲目名 + 完整本地时间（年月日 时:分），右键复制
-- [ ] 重连去重：`RadioAppendCurrentTrack` 同曲目跳过
-- [ ] `radio_hist.txt` 7 天自动淘汰
+- [x] 电台曲目列表接入 `g_epFilter`
+- [x] 点击电台曲目 → 简介显示曲目名 + 完整本地时间（年月日 时:分），右键复制
+- [x] 重连去重：`RadioAppendCurrentTrack` 同曲目跳过
+- [x] `radio_hist.txt` 7 天自动淘汰
 - [ ] 电台当前曲目异步查 iTunes，命中则简介显示封面 / 艺人
 - [x] 清理缓存窗口溢出（1.9 已修正）
 

@@ -1,0 +1,31 @@
+HTTP/1.1 302 Found
+Server: nginx
+Date: Sat, 05 Dec 2026 07:08:32 GMT
+Content-Type: text/html
+Transfer-Encoding: chunked
+Connection: keep-alive
+Access-Control-Allow-Origin: *
+Location: http://listen2.myradio24.com/1987
+
+HTTP/1.1 200 OK
+Server: nginx
+Date: Sat, 05 Dec 2026 07:08:32 GMT
+Content-Type: audio/mpeg
+Transfer-Encoding: chunked
+Connection: keep-alive
+Expires: Mon, 26 Jul 1997 05:00:00 GMT
+Cache-Control: no-store, no-cache
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, OPTIONS, HEAD
+Access-Control-Allow-Headers: Origin, Accept, Content-Type, X-Requested-With
+icy-br: 192
+icy-pub: 1
+icy-name: www.spacesynth.ru
+icy-djname: www.spacesynth.ru
+icy-description: SpaceSynth.Ru
+icy-genre: electro
+icy-url: https://spacesynth.ru
+icy-limit: 1000
+icy-burst: 80000
+icy-pro: 1
+

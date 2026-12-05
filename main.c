@@ -6,14 +6,17 @@
  *     由磁盘现状决定——有 feeds.ini 用外挂，否则用内嵌尾部，两者皆无的首启
  *     弹窗询问；设置菜单可随时切换，并支持导入/导出 OPML 订阅列表与配置 ini
  *   - 后台线程下载并解析 RSS 2.0（含 itunes 扩展）
- *   - 音频先下载到 cache\ 缓存，再用 Media Foundation 播放，支持离线收听
- *   - 显示码率 / 采样率 / 声道 / 格式 / 进度，支持 seek、暂停、音量
+ *   - 音频先下载到 cache\ 缓存，再由自建引擎播放（miniaudio + FAAD2），支持离线收听
+ *   - 显示码率 / 采样率 / 声道 / 格式 / 进度，支持 seek、暂停、音量、倍速
  *   - 亮色/暗色主题、中英文双语、定时关机、字号调节、任务栏缩略图按钮
  *
- * 编译（MinGW）:
- *   windres resource.rc -O coff -o resource.o
- *   gcc -Os -s -mwindows -municode -o LiteTune.exe main.c resource.o \
- *       -lcomctl32 -lwinhttp -lmf -lmfplat -lmfplay -lmfreadwrite -lole32 -lgdiplus -lws2_32 -liphlpapi -lshell32
+ * 编译（MinGW，FAAD2 静态库见 third_party/faad2）:
+ *   windres resource.rc -O coff -o resource32.o
+ *   gcc -Os -s -mwindows -municode -std=gnu17 -o LiteTune.exe main.c \
+ *       build\faad\libfaad.a resource32.o \
+ *       -lcomctl32 -lwinhttp -lmf -lmfplat -lmfreadwrite -lole32 -lgdiplus \
+ *       -lws2_32 -liphlpapi -lshell32 -lshlwapi -lpropsys -ladvapi32 -luuid \
+ *       -lwinmm -ldsound
  */
 #ifndef UNICODE
 #define UNICODE
@@ -45,7 +48,6 @@
 #include <propsys.h>
 #include <mfapi.h>
 #include <mfidl.h>
-#include <mfplay.h>
 #include <mfreadwrite.h>
 #include <mmsystem.h>   /* PlaySound：新剧集提示音 */
 #include <gdiplus.h>
@@ -57,6 +59,83 @@
 #include <math.h>
 #include <share.h>
 #include <time.h>
+
+/* ================= 2.0 自建播放引擎（接口） =================
+ * 实现见本文件末尾。整个工程只有 main.c 一个自有源文件。
+ * 线程模型：PbOpen 后由内部线程完成联网、解码与缓冲；事件回调在内部
+ * 线程触发，调用方（UI）只应做 PostMessage 之类的轻量操作。
+ */
+typedef struct PbPlayer PbPlayer;
+
+/* 事件码；回调参数含义见注释 */
+enum {
+    PB_EV_OPENED = 1,   /* a = 总时长毫秒（直播为 0） */
+    PB_EV_FORMAT,       /* a = 采样率，b = 声道数；码率/编码用 PbGetFormat 取 */
+    PB_EV_PLAYING,      /* 预缓冲完成，开始出声 */
+    PB_EV_PAUSED,       /* 已暂停 */
+    PB_EV_BUFFERING,    /* a = 0..100，预缓冲进度 */
+    PB_EV_ENDED,        /* 正常播完（本地文件） */
+    PB_EV_ERROR,        /* a = PB_ERR_* */
+    PB_EV_META,         /* ICY 曲目/台名变化，用 PbGetIcyTitle / PbGetIcyName 取 */
+    PB_EV_RECONNECT     /* a = 第几次重连（从 1 开始） */
+};
+
+enum {
+    PB_ERR_OPEN = 1,    /* 打开失败（文件不存在 / HTTP 拒连） */
+    PB_ERR_DECODE,      /* 解码失败或格式不支持 */
+    PB_ERR_DEVICE       /* 音频设备不可用 */
+};
+
+typedef void (*PbEventCb)(void *user, int ev, long long a, long long b);
+
+/* PCM 旁路：音频线程回调，pcm 为立体声 s16，frames 为每声道帧数。
+ * 电平表 / 录制等共用；回调内不要做阻塞操作。 */
+typedef void (*PbPcmFn)(void *user, const short *pcm, int frames, int channels, int rate);
+
+/* 电台响应头（icy-*）：播放开始后可从任意线程查询，返回值已加锁复制。 */
+typedef struct {
+    wchar_t name[128];
+    wchar_t desc[256];
+    wchar_t genre[64];
+    wchar_t home[256];
+} PbIcyInfo;
+
+/* user 传 NULL 时回调收到 PbPlayer* 自身，方便判断事件是否属于当前实例 */
+PbPlayer *PbCreate(PbEventCb cb, void *user);
+void      PbDestroy(PbPlayer *p);
+
+/* 打开并异步开始播放。isRadio != 0 时启用直播重连语义。
+ * 返回 0 表示任务已受理；同一实例只允许打开一次。 */
+int  PbOpen(PbPlayer *p, const wchar_t *url, int isRadio);
+
+void PbSetPaused(PbPlayer *p, int paused);
+void PbSeekMs(PbPlayer *p, long long ms);      /* 仅本地文件有效 */
+void PbSetRate(PbPlayer *p, int percent);      /* 50..300，100 = 原速 */
+void PbSetVolume(PbPlayer *p, int percent);    /* 0..100 */
+void PbSetMute(PbPlayer *p, int mute);
+
+long long PbGetPosMs(PbPlayer *p);
+long long PbGetDurMs(PbPlayer *p);
+int  PbGetBuffering(PbPlayer *p);              /* 0..100 */
+void PbGetFormat(PbPlayer *p, int *rate, int *ch, int *kbps,
+                 wchar_t *codec, int codecCap);
+int  PbGetIcyTitle(PbPlayer *p, wchar_t *out, int cap);
+int  PbGetIcyName(PbPlayer *p, wchar_t *out, int cap);
+void PbGetIcyInfo(PbPlayer *p, PbIcyInfo *out);
+
+void PbSetPcmSink(PbPlayer *p, PbPcmFn fn, void *user);
+void PbSetBufferMs(PbPlayer *p, int ms);       /* 预缓冲秒数，0 = 默认 */
+void PbSetReconnect(PbPlayer *p, int delayMs, int maxTries);  /* maxTries 0 = 无限 */
+
+/* 第三方库：实现随本文件一次编译，仓库不再有独立的 .c 实现单元 */
+#define MINIAUDIO_IMPLEMENTATION
+#define MA_NO_ENCODING
+#define MA_NO_GENERATION
+#define MA_NO_ENGINE
+#define MA_NO_NODE_GRAPH
+#define MA_NO_RESOURCE_MANAGER
+#include "third_party/miniaudio/miniaudio.h"
+#include "third_party/faad2/include/neaacdec.h"
 
 /* msvcrt 的 _snprintf/_snwprintf 截断时不补 '\0'，包一层保证字符串终止。
  * 宽字符 printf 里 %s 就是宽字符串（%hs 才是窄字符串），与原来的 %ls 用法等价
@@ -145,6 +224,7 @@ DEFINE_GUID_L(IID_ITaskbarList3_L,0xea1afb91,0x9e28,0x4b86,0x90,0xe9,0x9e,0x9f,0
 #define WM_APP_EP_READY     (WM_APP + 3)   /* lParam = EpReady* */
 #define WM_APP_DL_PROGRESS  (WM_APP + 4)   /* wParam = 0..100 */
 #define WM_APP_MF_EVENT     (WM_APP + 5)   /* wParam = MFP_EVENT_TYPE, lParam = HRESULT */
+#define WM_APP_PB_EVENT     (WM_APP + 25)  /* lParam = PbEvMsg*（自建引擎事件） */
 #define WM_APP_SUB_READY    (WM_APP + 20)  /* lParam = SubRaw*（字幕下载完成，UI 线程解析） */
 
 /* 滑块几何消息（部分旧版 commctrl.h 未声明） */
@@ -274,14 +354,7 @@ static int      g_radioHdrValid = 0;
 static HWND     g_btnTabPod   = NULL;
 static HWND     g_btnTabRadio = NULL;
 
-/* ICY 元数据线程：独立连接，不干扰 MF 播放 */
-static HANDLE   g_icyThread   = NULL;
-struct IcyJob {                        /* 每次播放一个 job，自带停止标志，避免新旧线程共用标志 */
-    volatile LONG stop;
-    volatile LONG refs;                /* UI 与线程各持一份，最后一个负责释放 */
-    wchar_t      *url;
-};
-static struct IcyJob *g_icyJob = NULL;
+/* ICY 曲目（由自建引擎的 PB_EV_META 驱动） */
 static wchar_t  g_icyCurTitle[512] = {0}; /* 最新一首（UI 线程写，用于状态栏/章节追加去重） */
 
 struct IcyHeaders {                     /* UI 线程消费 */
@@ -294,10 +367,6 @@ struct IcyHeaders {                     /* UI 线程消费 */
     wchar_t sr[16];         /* icy-sr / ice-audio-info 的采样率 */
     wchar_t ch[16];         /* ice-audio-info 的声道数 */
     wchar_t ainfo[256];     /* ice-audio-info 原文（解析后即弃） */
-};
-struct IcyMeta {                         /* UI 线程消费后 free */
-    wchar_t artist[256];   /* 从 StreamTitle 解析：Artist - Title，缺 Artist 时留空 */
-    wchar_t title[256];
 };
 /* 添加电台后的一次性台名解析结果（不通电台播放线程，拿完 icy-name 即断） */
 struct RadioNamed {
@@ -451,8 +520,8 @@ static int  g_playEp  = -1;         /* 正在播放的剧集下标，独立于�
 static wchar_t *g_playUrl = NULL;   /* 当前请求播放的音频 URL */
 static long long g_dur100ns = 0;
 static int  g_posSec = 0, g_durSec = 0;  /* 500ms 定时器缓存的进度（秒），供手机 /status 读 */
-static int  g_pbHasPlayer = 0;      /* UI 侧：已投递 PLAY 且未 STOP */
-static volatile LONG g_pbPosMs = -1, g_pbDurMs = -1;  /* 播放线程写的进度（毫秒） */
+static int  g_pbHasPlayer = 0;      /* UI 侧：已投递播放且未 STOP */
+static PbPlayer * volatile g_pbPlayer = NULL;   /* 当前自建引擎实例；停止即置空 */
 
 /* ================= 字幕 ================= */
 static SubCue *g_subCues = NULL;     /* 当前剧集的字幕条目 */
@@ -2205,26 +2274,6 @@ static void SyncDescScrollBar(void)
 {
     /* 字幕列表模式下简介控件是隐藏的，绝不能把它的滚条弹出来盖在字幕条上 */
     if (!g_descHidden && !g_subInDesc) SyncScrollBar(g_vsDesc);
-}
-
-/* 播放失败的状态栏文案：音频设备缺失/失效单独提示，其余统一“播放出错”。
- * 播客与电台共用，避免同一个错误两边给出不同说法 */
-static const wchar_t* PlayFailText(HRESULT hr)
-{
-    static wchar_t buf[160];
-    unsigned long c = (unsigned long)hr;
-    if (c == 0xC00D4A43UL ||   /* MF_E_NO_AUDIO_PLAYBACK_DEVICE */
-        c == 0xC00D4A44UL ||   /* MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED */
-        c == 0xC00D4A45UL ||   /* MF_E_AUDIO_SERVICE_NOT_RUNNING */
-        (c & 0xFFFF0000UL) == 0x88890000UL)   /* AUDCLNT_E_* */
-        return tr(TR_NO_AUDIO_DEV);
-    /* 兜底：系统当前没有任何音频输出端点。禁用/拔掉声卡时 MF 返回的码不一定是
-     * 上面几个，waveOut 的端点数是最可靠的判断。 */
-    if (waveOutGetNumDevs() == 0)
-        return tr(TR_NO_AUDIO_DEV);
-    /* 其余错误附上 HRESULT，方便对照具体原因 */
-    swprintf(buf, 160, L"%s (0x%08lX)", tr(TR_PLAY_ERROR), c);
-    return buf;
 }
 
 /* 暗色表头自绘（WM_DRAWITEM/ODT_HEADER 由表头的父窗口 ListView 接收） */
@@ -7564,120 +7613,33 @@ static void ProbeAudioMeta(const wchar_t *path, Episode *e)
 
 static void LoadCachePodcast(void);   /* 前置声明：/eps?p=缓存行 懒加载时用 */
 
-/* ================= MFPlay 回调 ================= */
-/* 每个播放会话一个回调对象：id 与 g_pbGen 不同就说明会话已被切走，事件直接丢弃 */
+/* ================= 自建播放引擎事件 ================= */
+/* 引擎在内部线程回调；这里只做 PostMessage，UI 状态一律在窗口过程里改。
+ * 带上会话代号，快速切歌时旧实例的滞留事件也不会改到新播放状态。 */
 typedef struct {
-    IMFPMediaPlayerCallbackVtbl *lpVtbl;
-    LONG ref;
-    LONG id;
-} PlayerCallback;
+    PbPlayer *p;
+    LONG      gen;
+    int       ev;
+    long long a, b;
+} PbEvMsg;
 
-static HRESULT STDMETHODCALLTYPE PC_QueryInterface(IMFPMediaPlayerCallback *This, REFIID riid, void **ppv)
+static void PbOnEvent(void *user, int ev, long long a, long long b)
 {
-    (void)riid;
-    if (!ppv) return E_POINTER;
-    InterlockedIncrement(&((PlayerCallback*)This)->ref);   /* COM 规则：成功必须 AddRef */
-    *ppv = This;
-    return S_OK;
-}
-static ULONG STDMETHODCALLTYPE PC_AddRef(IMFPMediaPlayerCallback *This)
-{
-    return (ULONG)InterlockedIncrement(&((PlayerCallback*)This)->ref);
-}
-static ULONG STDMETHODCALLTYPE PC_Release(IMFPMediaPlayerCallback *This)
-{
-    LONG r = InterlockedDecrement(&((PlayerCallback*)This)->ref);
-    if (r == 0) free(This);
-    return (ULONG)(r > 0 ? r : 0);
-}
-static void STDMETHODCALLTYPE PC_OnMediaPlayerEvent(IMFPMediaPlayerCallback *This, MFP_EVENT_HEADER *hdr)
-{
-    PlayerCallback *cb = (PlayerCallback*)This;
-    /* 旧会话（已被新的播放请求顶掉）的事件一律不生效，
-     * 这样即使旧线程还在回收，也不会改到当前播放的 UI 状态 */
-    if (cb->id != g_pbGen) return;
-    if (hdr->eEventType == MFP_EVENT_TYPE_MEDIAITEM_CREATED) return;
-    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT,
-                             (WPARAM)hdr->eEventType, (LPARAM)hdr->hrEvent);
+    PbEvMsg *m;
+    if ((PbPlayer*)user != g_pbPlayer) return;   /* 已被切走或停止 */
+    m = (PbEvMsg*)malloc(sizeof(PbEvMsg));
+    if (!m) return;
+    m->p = (PbPlayer*)user;
+    m->gen = InterlockedCompareExchange(&g_pbGen, 0, 0);
+    m->ev = ev;
+    m->a = a;
+    m->b = b;
+    if (!g_hwnd || !PostMessageW(g_hwnd, WM_APP_PB_EVENT, 0, (LPARAM)m)) free(m);
 }
 
-static IMFPMediaPlayerCallbackVtbl g_pcVtbl = {
-    PC_QueryInterface, PC_AddRef, PC_Release, PC_OnMediaPlayerEvent
-};
 
-/* ================= 播放会话（每次播放一个线程 + 一个播放器） ================= */
-/* MFPlay 的播放器只属于创建它的线程。这里为“每次播放”开一个独立线程和独立
- * 播放器：切歌/切台时直接作废旧会话，坏流卡住也只会卡死它自己那条线程，
- * 绝不会拖累 UI 或后续播放。进度由各会话线程每 200ms 写入原子变量。 */
-#define WM_PB_CMD (WM_APP + 40)
-enum { PB_START = 1, PB_PAUSE, PB_RESUME, PB_STOP, PB_SEEK, PB_VOL, PB_MUTE, PB_RATE };
-typedef struct {
-    int cmd;
-    long long i64;
-    int i32, i32b, i32c;
-} PbCmd;
-
-typedef struct PbSession {
-    HANDLE th;
-    DWORD  tid;
-    HWND   wnd;              /* 会话线程的消息窗（UI 投递暂停/跳转等命令） */
-    volatile LONG cancel;    /* UI：该会话已作废 */
-    LONG   id;               /* 与 g_pbGen 比对，旧会话事件不生效 */
-    wchar_t *url;
-    int vol, mute, rate;
-    IMFPMediaItem *item;     /* 当前媒体项（留着查音频流属性），done 时释放 */
-    int fmtTries, fmtSent;   /* 音频格式查询：最多重试 ~6 秒，拿到即停 */
-} PbSession;
-
-static PbSession *g_pbSess = NULL;   /* UI 线程：当前会话 */
-static LONG g_pbClassReg = 0;
-
-static void IcyStop(void);
-static void IcyStart(const wchar_t *url);
-
-static LRESULT CALLBACK PbSessionProc(HWND h, UINT m, WPARAM w, LPARAM l)
-{
-    return DefWindowProcW(h, m, w, l);
-}
-
-/* 注册播放消息窗类（主窗创建后调用一次） */
-static void PbInit(void)
-{
-    WNDCLASSEXW wc;
-    if (InterlockedCompareExchange(&g_pbClassReg, 1, 0)) return;
-    ZeroMemory(&wc, sizeof(wc));
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = PbSessionProc;
-    wc.hInstance = GetModuleHandleW(NULL);
-    wc.lpszClassName = L"LiteTunePlayback";
-    RegisterClassExW(&wc);
-}
-
-/* 会话线程内执行：命令都只作用于本会话自己的播放器 */
-static void PbSessionCmd(IMFPMediaPlayer *pl, PbCmd *c)
-{
-    if (!pl || !c) return;
-    switch (c->cmd) {
-    case PB_PAUSE:  pl->lpVtbl->Pause(pl); break;
-    case PB_RESUME: pl->lpVtbl->Play(pl); break;
-    case PB_STOP:   pl->lpVtbl->Stop(pl); break;
-    case PB_SEEK: {
-        PROPVARIANT pv;
-        memset(&pv, 0, sizeof(pv));
-        pv.vt = VT_I8;
-        pv.hVal.QuadPart = c->i64;
-        pl->lpVtbl->SetPosition(pl, &MFP_POSITIONTYPE_100NS, &pv);
-        break;
-    }
-    case PB_VOL:  pl->lpVtbl->SetVolume(pl, (float)c->i32 / 100.0f); break;
-    case PB_MUTE: pl->lpVtbl->SetMute(pl, c->i32 ? TRUE : FALSE); break;
-    case PB_RATE: pl->lpVtbl->SetRate(pl, (float)c->i32 / 100.0f); break;
-    default: break;
-    }
-}
-
-/* Media Foundation 只在首次播放时初始化：不播放就不加载解码器/音频栈，
- * 空闲时常驻内存低一个数量级。g_mfInited：0=未初始化 1=初始化中 2=已就绪 */
+/* Media Foundation 仅用于 ProbeAudio/ProbeAudioMeta 的元数据探测：
+ * 不探测就不加载 MF 栈。g_mfInited：0=未初始化 1=初始化中 2=已就绪 */
 static void EnsureMF(void)
 {
     LONG st = InterlockedCompareExchange(&g_mfInited, 1, 0);
@@ -7690,240 +7652,11 @@ static void EnsureMF(void)
     InterlockedExchange(&g_mfInited, 2);
 }
 
-/* 创建播放器、打开媒体、开始播放（在会话线程的消息循环里执行） */
-static int PbSessionOpen(PbSession *s, IMFPMediaPlayer **ppl)
-{
-    IMFPMediaPlayer *pl = NULL;
-    IMFPMediaItem *item = NULL;
-    PlayerCallback *cb;
-    HRESULT hr;
-
-    EnsureMF();
-    cb = (PlayerCallback*)calloc(1, sizeof(PlayerCallback));
-    if (!cb) return 0;
-    cb->lpVtbl = &g_pcVtbl;
-    cb->ref = 1;
-    cb->id = s->id;
-    hr = MFPCreateMediaPlayer(NULL, FALSE, MFP_OPTION_NONE,
-                              (IMFPMediaPlayerCallback*)cb, s->wnd, &pl);
-    if (FAILED(hr) || !pl) {
-        PC_Release((IMFPMediaPlayerCallback*)cb);
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)hr);
-        return 0;
-    }
-    PC_Release((IMFPMediaPlayerCallback*)cb);   /* 播放器已持有引用 */
-
-    /* 同步打开：慢也只卡本会话线程；被切走时返回后立刻发现并退出 */
-    hr = pl->lpVtbl->CreateMediaItemFromURL(pl, s->url, TRUE, 0, &item);
-    if (s->id != g_pbGen || s->cancel) goto fail;
-    if (FAILED(hr) || !item) {
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR,
-                                 (LPARAM)(FAILED(hr) ? hr : E_FAIL));
-        goto fail;
-    }
-    hr = pl->lpVtbl->SetMediaItem(pl, item);
-    if (FAILED(hr) || s->id != g_pbGen || s->cancel) goto fail;
-    hr = pl->lpVtbl->Play(pl);
-    if (FAILED(hr)) {
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)hr);
-        goto fail;
-    }
-    pl->lpVtbl->SetVolume(pl, (float)s->vol / 100.0f);
-    pl->lpVtbl->SetMute(pl, s->mute ? TRUE : FALSE);
-    pl->lpVtbl->SetRate(pl, (float)s->rate / 100.0f);
-    *ppl = pl;
-    s->item = item;           /* 留着查音频流属性，done 时统一释放 */
-    return 1;
-fail:
-    if (item) item->lpVtbl->Release(item);
-    pl->lpVtbl->SetMute(pl, TRUE);
-    pl->lpVtbl->Release(pl);
-    return 0;
-}
-
-/* 读当前媒体项的音频流属性（采样率/声道/码率/编码），拿到任意一项就上报 UI。
- * 属性要等流真正开始后才可能有，所以由 200ms 计时器驱动重试。 */
-static int PbQueryAudioFmt(PbSession *s)
-{
-    PROPVARIANT pv;
-    struct RadioAf af;
-    struct RadioAf *out;
-    int got = 0;
-    if (!s->item) return 0;
-    ZeroMemory(&af, sizeof(af));
-#define AF_U32(guid, field) do { \
-        memset(&pv, 0, sizeof(pv)); \
-        if (SUCCEEDED(s->item->lpVtbl->GetStreamAttribute(s->item, 0, &(guid), &pv)) && \
-            pv.vt == VT_UI4 && pv.ulVal) { af.field = (int)pv.ulVal; got = 1; } \
-    } while (0)
-    AF_U32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sr);
-    AF_U32(MF_MT_AUDIO_NUM_CHANNELS, ch);
-#undef AF_U32
-    memset(&pv, 0, sizeof(pv));
-    if (SUCCEEDED(s->item->lpVtbl->GetStreamAttribute(s->item, 0,
-            &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &pv)) && pv.vt == VT_UI4 && pv.ulVal)
-        af.br = (int)(pv.ulVal * 8u / 1000u);
-    memset(&pv, 0, sizeof(pv));
-    if (SUCCEEDED(s->item->lpVtbl->GetStreamAttribute(s->item, 0, &MF_MT_SUBTYPE, &pv)) &&
-        pv.vt == VT_CLSID && pv.puuid) {
-        const GUID *g = pv.puuid;
-        if (IsEqualGUID(g, &MFAudioFormat_MP3)) wcscpy_s(af.codec, 16, L"MP3");
-        else if (IsEqualGUID(g, &MFAudioFormat_AAC)) wcscpy_s(af.codec, 16, L"AAC");
-        else if (IsEqualGUID(g, &MFAudioFormat_WMAudioV8) ||
-                 IsEqualGUID(g, &MFAudioFormat_WMAudioV9)) wcscpy_s(af.codec, 16, L"WMA");
-        else if (IsEqualGUID(g, &MFAudioFormat_PCM)) wcscpy_s(af.codec, 16, L"PCM");
-        if (af.codec[0]) got = 1;
-    }
-    if (!got) return 0;
-    out = (struct RadioAf*)malloc(sizeof(struct RadioAf));
-    if (!out) return 1;   /* 不再重试，只是这次没显示 */
-    *out = af;
-    if (!g_hwnd || !PostMessageW(g_hwnd, WM_APP_AFMT, (WPARAM)s->id, (LPARAM)out)) free(out);
-    return 1;
-}
-
-/* 一个播放会话：自己连流/打开文件/播放/上报进度。网络慢也只慢自己。 */
-static DWORD WINAPI PbSessionThread(LPVOID param)
-{
-    PbSession *s = (PbSession*)param;
-    IMFPMediaPlayer *pl = NULL;
-    MSG msg;
-
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    s->wnd = CreateWindowExW(0, L"LiteTunePlayback", L"", 0, 0, 0, 0, 0,
-                             HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
-    if (!s->wnd) {
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_MF_EVENT, MFP_EVENT_TYPE_ERROR, (LPARAM)E_FAIL);
-        goto done;
-    }
-    /* 打开/播放放到消息循环里做（和原来可用的时序一致） */
-    {
-        PbCmd *c = (PbCmd*)calloc(1, sizeof(PbCmd));
-        if (c) c->cmd = PB_START;
-        if (!c || !PostMessageW(s->wnd, WM_PB_CMD, 0, (LPARAM)c)) { free(c); goto done; }
-    }
-
-    while (!s->cancel && GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (msg.message == WM_PB_CMD) {
-            PbCmd *c = (PbCmd*)msg.lParam;
-            if (c) {
-                if (c->cmd == PB_START) {
-                    if (!PbSessionOpen(s, &pl)) { free(c); break; }
-                    SetTimer(s->wnd, 1, 200, NULL);
-                } else {
-                    PbSessionCmd(pl, c);
-                }
-                free(c);
-            }
-            continue;
-        }
-        if (msg.message == WM_TIMER && msg.wParam == 1) {
-            PROPVARIANT pv;
-            if (s->id != g_pbGen || !pl) continue;   /* 已切走：别再写当前进度 */
-            if (!s->fmtSent && s->fmtTries < 30) {
-                s->fmtTries++;
-                if (PbQueryAudioFmt(s)) s->fmtSent = 1;
-            }
-            memset(&pv, 0, sizeof(pv));
-            if (SUCCEEDED(pl->lpVtbl->GetPosition(pl, &MFP_POSITIONTYPE_100NS, &pv)) && pv.vt == VT_I8)
-                InterlockedExchange(&g_pbPosMs, (LONG)(pv.hVal.QuadPart / 10000LL));
-            memset(&pv, 0, sizeof(pv));
-            if (SUCCEEDED(pl->lpVtbl->GetDuration(pl, &MFP_POSITIONTYPE_100NS, &pv)) && pv.vt == VT_I8)
-                InterlockedExchange(&g_pbDurMs, (LONG)(pv.hVal.QuadPart / 10000LL));
-            continue;
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-done:
-    if (s->wnd) { KillTimer(s->wnd, 1); DestroyWindow(s->wnd); s->wnd = NULL; }
-    /* 先静音再释放：Release 在卡住的直播流上可能耗时，避免旧声音和新声音重叠 */
-    if (pl) pl->lpVtbl->SetMute(pl, TRUE);
-    if (s->item) { s->item->lpVtbl->Release(s->item); s->item = NULL; }
-    if (pl) pl->lpVtbl->Release(pl);
-    CoUninitialize();
-    return 0;
-}
-
-/* 回收已作废的会话：等它自己退出（网络超时后），最多 30 秒再强杀 */
-static DWORD WINAPI PbReaper(LPVOID param)
-{
-    PbSession *s = (PbSession*)param;
-    if (WaitForSingleObject(s->th, 30000) != WAIT_OBJECT_0)
-        TerminateThread(s->th, 0);
-    CloseHandle(s->th);
-    free(s->url);
-    free(s);
-    return 0;
-}
-
-/* 作废当前会话：不阻塞 UI、不等待；卡住的旧线程交给回收线程 */
-static void PbStopSession(void)
-{
-    PbSession *s = g_pbSess;
-    HANDLE r;
-    if (!s) return;
-    g_pbSess = NULL;
-    InterlockedExchange(&s->cancel, 1);
-    if (s->wnd) PostMessageW(s->wnd, WM_PB_CMD, 0, 0);   /* 唤醒消息循环 */
-    r = CreateThread(NULL, 0, PbReaper, s, 0, NULL);
-    if (r) { CloseHandle(r); return; }
-    if (WaitForSingleObject(s->th, 3000) != WAIT_OBJECT_0)
-        TerminateThread(s->th, 0);
-    CloseHandle(s->th);
-    free(s->url);
-    free(s);
-}
-
-static PbCmd* PbNewCmd(int cmd)
-{
-    PbCmd *c = (PbCmd*)calloc(1, sizeof(PbCmd));
-    if (c) c->cmd = cmd;
-    return c;
-}
-
-/* 命令只投递给“当前会话”；旧会话已被摘掉，不会收到任何命令 */
-static void PbSend(PbCmd *c)
-{
-    PbSession *s = g_pbSess;
-    if (!c) return;
-    if (!s || !s->wnd || !PostMessageW(s->wnd, WM_PB_CMD, 0, (LPARAM)c)) free(c);
-}
-
-static void PbPostCmd(int cmd)
-{
-    PbSend(PbNewCmd(cmd));
-}
-
-static void PbPostI32(int cmd, int v)
-{
-    PbCmd *c = PbNewCmd(cmd);
-    if (!c) return;
-    c->i32 = v;
-    PbSend(c);
-}
-
-static void PbPostSeek(long long pos100ns)
-{
-    PbCmd *c = PbNewCmd(PB_SEEK);
-    if (!c) return;
-    c->i64 = pos100ns;
-    PbSend(c);
-}
-
-/* 退出程序：作废当前会话即可，进程结束会回收线程 */
-static void PbShutdown(void)
-{
-    InterlockedIncrement(&g_pbGen);
-    PbStopSession();
-}
-
 static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
 {
-    PbSession *s;
-    LONG id;
-    g_pbHasPlayer = 1;
+    PbPlayer *p, *old;
+    int isRadio;
+
     /* 记录当前播放的本地文件，供手机 HTTP 服务流式输出 */
     EnterCriticalSection(&g_nowCs);
     wcsncpy(g_nowPath, path ? path : L"", MAX_PATH - 1);
@@ -7932,31 +7665,39 @@ static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
     g_nowTitle[255] = 0;
     LeaveCriticalSection(&g_nowCs);
 
-    /* 新会话代号先生效：旧会话说得再晚，事件也不会再影响 UI */
-    id = InterlockedIncrement(&g_pbGen);
-    PbStopSession();
-    InterlockedExchange(&g_pbPosMs, -1);
-    InterlockedExchange(&g_pbDurMs, -1);
+    /* 新会话代号先生效：旧实例滞留的事件一律丢弃 */
+    InterlockedIncrement(&g_pbGen);
+    old = (PbPlayer*)g_pbPlayer;
+    g_pbPlayer = NULL;
+    if (old) PbDestroy(old);
+    g_pbHasPlayer = 1;
 
-    s = (PbSession*)calloc(1, sizeof(PbSession));
-    if (!s) { SetStatus(tr(TR_CANT_OPEN)); return; }
-    s->url = _wcsdup(path ? path : L"");
-    if (!s->url) { free(s); SetStatus(tr(TR_CANT_OPEN)); return; }
-    s->id   = id;
-    s->vol  = (int)SendMessageW(g_sldVol, TBM_GETPOS, 0, 0);
-    s->mute = g_muted ? 1 : 0;
-    s->rate = g_speed;
-    s->th = CreateThread(NULL, 0, PbSessionThread, s, 0, &s->tid);
-    if (!s->th) { free(s->url); free(s); SetStatus(tr(TR_CANT_OPEN)); return; }
-    g_pbSess = s;
+    isRadio = path && (wcsncmp(path, L"http://", 7) == 0 ||
+                       wcsncmp(path, L"https://", 8) == 0);
+    p = PbCreate(PbOnEvent, NULL);
+    if (!p) { g_pbHasPlayer = 0; SetStatus(tr(TR_CANT_OPEN)); return; }
+    PbSetVolume(p, (int)SendMessageW(g_sldVol, TBM_GETPOS, 0, 0));
+    PbSetMute(p, g_muted ? 1 : 0);
+    PbSetRate(p, g_speed);
+    if (isRadio) PbSetReconnect(p, 2000, 3);   /* 连续 3 次连不上才报错 */
+    g_pbPlayer = p;   /* 先挂上再 Open：首个事件不会因身份比对被丢 */
+    if (PbOpen(p, path ? path : L"", isRadio) != 0) {
+        g_pbPlayer = NULL;
+        g_pbHasPlayer = 0;
+        PbDestroy(p);
+        SetStatus(tr(TR_CANT_OPEN));
+        return;
+    }
     UpdateWindowTitle();
 }
 
 static void PlayerStop(void)
 {
-    InterlockedIncrement(&g_pbGen);   /* 旧会话事件立即失效 */
-    IcyStop();
-    PbStopSession();
+    PbPlayer *old;
+    InterlockedIncrement(&g_pbGen);   /* 旧实例事件立即失效 */
+    old = (PbPlayer*)g_pbPlayer;
+    g_pbPlayer = NULL;
+    if (old) PbDestroy(old);          /* 引擎异步回收线程，UI 不等待 */
     g_pbHasPlayer = 0;
     g_playState = 0;
     g_dur100ns = 0;
@@ -7981,34 +7722,42 @@ static void PlayerStop(void)
     UpdateWindowTitle();
 }
 
-/* 取当前位置或总时长（wantDur=1），单位 100ns；无播放/失败返回 -1。
- * 只读播放线程写好的原子毫秒数，不跨线程调 COM（否则 UI 会被拖住）。 */
+/* 取当前位置或总时长（wantDur=1），单位 100ns；无播放返回 -1，
+ * 时长未知（直播）返回 0。只读引擎原子量，不跨线程做阻塞操作。 */
 static long long PlayerGet100ns(int wantDur)
 {
-    LONG v = InterlockedCompareExchange(wantDur ? &g_pbDurMs : &g_pbPosMs, 0, 0);
-    return v >= 0 ? (long long)v * 10000LL : -1;
+    PbPlayer *p = (PbPlayer*)g_pbPlayer;
+    long long ms;
+    if (!p) return -1;
+    ms = wantDur ? PbGetDurMs(p) : PbGetPosMs(p);
+    return ms > 0 ? ms * 10000LL : 0;
 }
 
 static void PlayerSeekToFrac(int permille)
 {
-    if (!g_pbHasPlayer || g_dur100ns <= 0) return;
-    PbPostSeek(g_dur100ns * permille / 1000);
+    long long ms;
+    if (!g_pbPlayer || g_dur100ns <= 0) return;
+    ms = g_dur100ns / 10000 * permille / 1000;
+    PbSeekMs((PbPlayer*)g_pbPlayer, ms);
 }
 
 /* 跳转到指定秒数（字幕点击用） */
 static void PlayerSeekToSec(double sec)
 {
-    long long t;
-    if (!g_pbHasPlayer || g_dur100ns <= 0 || sec < 0) return;
-    t = (long long)(sec * 10000000.0);
-    if (t > g_dur100ns) t = g_dur100ns;
-    PbPostSeek(t);
+    long long ms, maxMs;
+    if (!g_pbPlayer || sec < 0) return;
+    ms = (long long)(sec * 1000.0);
+    if (g_dur100ns > 0) {
+        maxMs = g_dur100ns / 10000;
+        if (ms > maxMs) ms = maxMs;
+    }
+    PbSeekMs((PbPlayer*)g_pbPlayer, ms);
 }
 
 /* 应用当前倍速到播放器；g_speed 单位为百分之一（100=1.0x） */
 static void ApplySpeed(void)
 {
-    if (g_pbHasPlayer) PbPostI32(PB_RATE, g_speed);
+    if (g_pbPlayer) PbSetRate((PbPlayer*)g_pbPlayer, g_speed);
 }
 
 /* 倍速按钮显示文本，如 "1.0x" */
@@ -9554,7 +9303,7 @@ static void PlayRadioStation(int idx)
     wchar_t msg[256];
     if (idx < 0 || idx >= g_radioCount) return;
     if (g_downloading) AbortDownloadConnection();
-    PlayerStop();               /* 同时 IcyStop / 清状态 */
+    PlayerStop();               /* 清状态 */
     FreeSubCues();
     SubRefreshUI();
     g_radioPlayIdx = idx;
@@ -9562,6 +9311,7 @@ static void PlayRadioStation(int idx)
     g_radioHdrValid = 0;
     g_radioAfValid = 0;
     g_fmtValid = 0;   /* 清掉上一集播客的格式串，等电台信息到了再拼 */
+    g_icyCurTitle[0] = 0;
     ZeroMemory(&g_radioHdr, sizeof(g_radioHdr));
     ZeroMemory(&g_radioAf, sizeof(g_radioAf));
     wcsncpy(g_radioCurUrl, g_radios[idx].url, 511);
@@ -9574,7 +9324,6 @@ static void PlayRadioStation(int idx)
     g_fmtValid = 0;
     if (g_stFormat) SetWindowTextW(g_stFormat, L"");
     PlayerPlayFile(g_radios[idx].url, g_radios[idx].name);
-    IcyStart(g_radios[idx].url);
     swprintf(msg, 256, tr(TR_PLAYING_LIVE_FMT), g_radios[idx].name);
     SetStatus(msg);
     LbSelectOne(g_listPod, idx);
@@ -9584,353 +9333,6 @@ static void PlayRadioStation(int idx)
     ShowTimeLabel(0, 0);
 }
 
-
-/* ================= ICY 元数据线程 ================= */
-
-/* ICY 文本 → 宽字符并清洗：优先严格 UTF-8（非法序列不会被替换成 U+FFFD），
- * 失败时按单字节 Latin-1 展开（很多老电台用 ISO-8859-1/cp1251），
- * 最后去掉控制符/替换符并压缩连续空格。 */
-static int IcyDecodeText(const char *s, int n, wchar_t *dst, int cap)
-{
-    int wn, i, out = 0;
-    if (!s || n <= 0 || !dst || cap <= 1) return 0;
-    wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, dst, cap - 1);
-    if (wn <= 0) {
-        for (i = 0; i < n && out < cap - 1; i++)
-            dst[out++] = (wchar_t)(unsigned char)s[i];
-    } else {
-        out = wn;
-    }
-    /* 清洗：U+FFFD（解码失败残留）、控制字符、连续空白 */
-    {
-        int w = 0;
-        for (i = 0; i < out; i++) {
-            wchar_t c = dst[i];
-            if (c == 0xFFFD || c < 0x20) continue;
-            if (c == L'\t') c = L' ';
-            if (c == L' ' && (w == 0 || dst[w - 1] == L' ')) continue;
-            dst[w++] = c;
-        }
-        while (w > 0 && dst[w - 1] == L' ') w--;
-        dst[w] = 0;
-        out = w;
-    }
-    return out;
-}
-
-/* 解析 StreamTitle='Artist - Title'; 或 StreamTitle='Title';
- * 输入是 UTF-8 帧内容（去掉帧长前缀后的原始字节，可能带多帧），
- * 只取第一对 StreamTitle=...，返回 0=无有效标题，1=成功。
- * Artist/Title 以 UTF-16 形式写入 IcyMeta 结构。 */
-static int IcyParseStreamTitle(const char *frame, int frameLen, struct IcyMeta *out)
-{
-    static const char needle[] = "streamtitle=";   /* 小写：输入字符逐个转小写后比较 */
-    const char *p = NULL, *eq, *q;
-    int n, i, nl = (int)sizeof(needle) - 1;
-    wchar_t *wbuf;
-    ZeroMemory(out, sizeof(*out));
-    if (!frame || frameLen <= 0) return 0;
-    /* 帧长度内不区分大小写查找；用偏移而不是移动 frame 指针，
-     * 后面算剩余长度才不会多算 12 字节（越界读到堆内容 → 曲名重复/乱码） */
-    for (i = 0; i + nl <= frameLen; i++) {
-        int k, ok = 1;
-        for (k = 0; k < nl; k++) {
-            char c = frame[i + k];
-            if (c >= 'A' && c <= 'Z') c += 32;
-            if (c != needle[k]) { ok = 0; break; }
-        }
-        if (ok) { p = frame + i; break; }
-    }
-    if (!p) return 0;
-    eq = p + nl;
-    n = frameLen - (int)(eq - frame);
-    if (n < 2 || *eq != '\'') return 0;
-    eq++; n--;
-    q = memchr(eq, '\'', (size_t)n);
-    if (!q) {
-        /* 超长标题把 4080 字节的帧撑满时没有结尾引号：退到帧内第一个 \0
-         * （Icecast 用 0 填充），绝不再往缓冲区外找引号 */
-        const char *z = (const char*)memchr(eq, 0, (size_t)n);
-        q = z ? z : eq + n;
-    }
-    n = (int)(q - eq);
-    if (n <= 0) return 0;
-    wbuf = (wchar_t*)malloc(((size_t)n + 1) * sizeof(wchar_t));
-    if (!wbuf) return 0;
-    if (!IcyDecodeText(eq, n, wbuf, n + 1)) { free(wbuf); return 0; }
-    {
-        wchar_t *sep = wcsstr(wbuf, L" - ");
-        if (sep && sep > wbuf) {
-            int an = (int)(sep - wbuf);
-            if (an > 255) an = 255;
-            wcsncpy(out->artist, wbuf, an);
-            out->artist[an] = 0;
-            wcsncpy(out->title, sep + 3, 255);
-            out->title[255] = 0;
-        } else {
-            wcsncpy(out->title, wbuf, 255);
-            out->title[255] = 0;
-        }
-    }
-    free(wbuf);
-    return (out->artist[0] || out->title[0]) ? 1 : 0;
-}
-
-/* 从 WinHTTP 读一个响应头字段（值返回 UTF-16，调用方保证 dst 够大） */
-static int IcyQueryHeader(HINTERNET hReq, DWORD flag, wchar_t *dst, int dstN)
-{
-    DWORD sz = (DWORD)(dstN * sizeof(wchar_t));
-    DWORD idx = 0;
-    BOOL ok = WinHttpQueryHeaders(hReq, flag, NULL, dst, &sz, &idx);
-    if (!ok || sz == 0 || dst[0] == 0) { dst[0] = 0; return 0; }
-    return 1;
-}
-
-/* ice-audio-info: "ice-samplerate=44100;ice-bitrate=320;ice-channels=2"
- * （Icecast 也可能不带 ice- 前缀）。逐段拆 key=value，填入采样率/声道/码率。 */
-static void IcyParseAudioInfo(wchar_t *val, struct IcyHeaders *h)
-{
-    wchar_t *p = val;
-    while (p && *p) {
-        wchar_t *tok = p, *eq, *e;
-        p = wcschr(tok, L';');
-        if (p) *p++ = 0;
-        while (*tok == L' ') tok++;
-        eq = wcschr(tok, L'=');
-        if (!eq) continue;
-        *eq++ = 0;
-        e = eq - 1;                       /* 键尾空格 */
-        while (e > tok && e[-1] == L' ') *--e = 0;
-        if (wcsncmp(tok, L"ice-", 4) == 0) tok += 4;
-        if (_wcsicmp(tok, L"samplerate") == 0 && !h->sr[0])
-            wcsncpy_s(h->sr, 16, eq, _TRUNCATE);
-        else if (_wcsicmp(tok, L"channels") == 0)
-            wcsncpy_s(h->ch, 16, eq, _TRUNCATE);
-        else if (_wcsicmp(tok, L"bitrate") == 0 && !h->br[0])
-            wcsncpy_s(h->br, 16, eq, _TRUNCATE);
-    }
-}
-
-/* 读满 n 字节；超时视为暂时没数据（直播流正常现象），继续等，直到 stop 或断开 */
-static int IcyReadFull(HINTERNET h, void *buf, int n, volatile LONG *stop)
-{
-    int got = 0;
-    while (got < n) {
-        DWORD rd = 0;
-        if (InterlockedCompareExchange(stop, 0, 0)) return got;
-        if (!WinHttpReadData(h, (BYTE*)buf + got, (DWORD)(n - got), &rd)) {
-            if (GetLastError() == ERROR_WINHTTP_TIMEOUT) continue;  /* 1 秒没数据，回去看 STOP */
-            return got;                                            /* 断线/句柄无效 */
-        }
-        if (rd == 0) return got;
-        got += (int)rd;
-    }
-    return got;
-}
-
-static void IcyJobRelease(struct IcyJob *j)
-{
-    if (j && InterlockedDecrement(&j->refs) == 0) { free(j->url); free(j); }
-}
-
-static DWORD WINAPI IcyThread(LPVOID param)
-{
-    struct IcyJob *job = (struct IcyJob*)param;
-    volatile LONG *stopFlag;
-    HINTERNET hSes = NULL, hCon = NULL, hReq = NULL;
-    struct IcyHeaders hdrs;
-    URL_COMPONENTS uc;
-    int metaint = 0;
-    static const int CHUNK = 4096;
-    BYTE audioSkip[4096];   /* 音频只是跳过，但必须真读掉，否则位置对不上 */
-
-    if (!job) return 0;
-    stopFlag = &job->stop;
-    if (!job->url || !job->url[0]) goto done;
-
-    ZeroMemory(&uc, sizeof(uc));
-    uc.dwStructSize = sizeof(uc);
-    uc.dwSchemeLength = (DWORD)-1;
-    uc.dwHostNameLength = (DWORD)-1;
-    uc.dwUrlPathLength = (DWORD)-1;
-    if (!WinHttpCrackUrl(job->url, 0, 0, &uc)) goto done;
-
-    {
-        /* CrackUrl 返回的是原串里的片段，不以 \0 结尾，必须自己复制 */
-        wchar_t host[256], path[1024];
-        if (uc.dwHostNameLength >= 256 || uc.dwUrlPathLength >= 1024) goto done;
-        wcsncpy(host, uc.lpszHostName, uc.dwHostNameLength); host[uc.dwHostNameLength] = 0;
-        wcsncpy(path, uc.lpszUrlPath, uc.dwUrlPathLength);   path[uc.dwUrlPathLength] = 0;
-
-        hSes = WinHttpOpen(L"LiteTune/1.0 +Icy-MetaData",
-                           WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!hSes) goto done;
-
-        /* 端口必须用 URL 里解析出的 nPort：很多电台不用 80/443，
-         * 之前硬编码 80 导致 ICY 连接失败、连台名/码率都拿不到 */
-        hCon = WinHttpConnect(hSes, host, (INTERNET_PORT)uc.nPort, 0);
-        if (!hCon) goto done;
-
-        hReq = WinHttpOpenRequest(hCon, L"GET", path, NULL,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-            uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
-        if (!hReq) goto done;
-    }
-
-    /* 禁用自动解压（元数据帧紧跟原始音频，解压后位置对不上） */
-    { DWORD zero = 0; WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &zero, sizeof(zero)); }
-    /* 1 秒读超时：线程最多 1 秒就能响应停止请求，且不需要 UI 线程去关句柄 */
-    { DWORD t = 1000; WinHttpSetOption(hReq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &t, sizeof(t)); }
-
-    /* 请求 ICY 元数据 */
-    if (!WinHttpAddRequestHeaders(hReq, L"Icy-MetaData: 1\r\n", (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD))
-        goto done;
-
-    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) goto done;
-    if (!WinHttpReceiveResponse(hReq, NULL)) goto done;
-
-    {
-        DWORD status = 0, sz = sizeof(status);
-        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            NULL, &status, &sz, NULL);
-        if (status < 200 || status >= 300) goto done;
-    }
-
-    /* 回读响应头：icy-metaint 是关键。MSDN 要求 WINHTTP_QUERY_CUSTOM 的头名字串
-     * 以双 \0 结尾；且取长度时返回 FALSE + ERROR_INSUFFICIENT_BUFFER 但会填 needed。 */
-    {
-        wchar_t hname[] = L"icy-metaint\0";
-        DWORD needed = 0;
-        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, hname, NULL, &needed, NULL);
-        if (needed > 0) {
-            DWORD got = needed;
-            wchar_t *val = (wchar_t*)malloc(needed);
-            if (val && WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, hname, val, &got, NULL))
-                metaint = _wtoi(val);
-            free(val);
-        }
-    }
-    /* 先拿电台信息头（即使服务器不支持元数据，headers 也能填简介） */
-    ZeroMemory(&hdrs, sizeof(hdrs));
-    {
-        struct { const wchar_t *name; int offset; int cap; } map[] = {
-            { L"icy-name\0",         offsetof(struct IcyHeaders, name),  128 },
-            { L"icy-description\0",  offsetof(struct IcyHeaders, desc),  256 },
-            { L"icy-genre\0",        offsetof(struct IcyHeaders, genre),  64 },
-            { L"icy-br\0",           offsetof(struct IcyHeaders, br),     16 },
-            { L"icy-url\0",          offsetof(struct IcyHeaders, home),  256 },
-            { L"icy-sr\0",           offsetof(struct IcyHeaders, sr),     16 },
-            { L"ice-audio-info\0",   offsetof(struct IcyHeaders, ainfo), 256 },
-            { NULL, 0, 0 }
-        };
-        int i;
-        for (i = 0; map[i].name; i++) {
-            wchar_t *val = NULL;
-            DWORD needed = 0;
-            WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, map[i].name, NULL, &needed, NULL);
-            if (needed > 0) {
-                DWORD got = needed;
-                val = (wchar_t*)malloc(needed);
-                if (val && WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, map[i].name, val, &got, NULL)) {
-                    wchar_t *dst = (wchar_t*)((char*)&hdrs + map[i].offset);
-                    wcsncpy_s(dst, map[i].cap, val, _TRUNCATE);
-                }
-                free(val);
-            }
-        }
-    }
-    {
-        wchar_t ctype[64];
-        if (IcyQueryHeader(hReq, WINHTTP_QUERY_CONTENT_TYPE, ctype, 64))
-            wcsncpy_s(hdrs.ctype, 64, ctype, _TRUNCATE);
-    }
-    IcyParseAudioInfo(hdrs.ainfo, &hdrs);
-    hdrs.ainfo[0] = 0;
-
-    if (g_hwnd) {
-        struct IcyHeaders *out = (struct IcyHeaders*)malloc(sizeof(struct IcyHeaders));
-        if (out) { *out = hdrs; PostMessageW(g_hwnd, WM_APP_ICY_HEADERS, (WPARAM)job, (LPARAM)out); }
-    }
-
-    /* 服务器没给 icy-metaint：不会有曲目元数据，拿完信息头就收工，
-     * 否则会退化成“每次读 1 字节”的空转 */
-    if (metaint <= 0) goto done;
-
-    /* ---------- 主循环：每 metaint 字节音频 + 1 字节帧长 L + L*16 字节元数据帧 ---------- */
-    while (!InterlockedCompareExchange(stopFlag, 0, 0) && g_hwnd) {
-        int need = metaint;
-        while (need > 0) {
-            int chunk = need < CHUNK ? need : CHUNK;
-            if (IcyReadFull(hReq, audioSkip, chunk, stopFlag) < chunk) goto done;
-            need -= chunk;
-        }
-        {
-            BYTE lb = 0;
-            if (IcyReadFull(hReq, &lb, 1, stopFlag) < 1) goto done;
-            if (lb == 0) continue;   /* 本帧无元数据 */
-            {
-                int frameBytes = lb * 16;
-                char *frame = (char*)malloc(frameBytes);
-                if (!frame) goto done;
-                if (IcyReadFull(hReq, frame, frameBytes, stopFlag) == frameBytes) {
-                    struct IcyMeta meta;
-                    if (IcyParseStreamTitle(frame, frameBytes, &meta) && g_hwnd) {
-                        struct IcyMeta *out = (struct IcyMeta*)malloc(sizeof(struct IcyMeta));
-                        if (out) { *out = meta; PostMessageW(g_hwnd, WM_APP_ICY_META, (WPARAM)job, (LPARAM)out); }
-                    }
-                }
-                free(frame);
-            }
-        }
-    }
-
-done:
-    if (hReq)   WinHttpCloseHandle(hReq);
-    if (hCon)   WinHttpCloseHandle(hCon);
-    if (hSes)   WinHttpCloseHandle(hSes);
-    /* 若仍挂在全局上，顺手摘掉并释放 UI 那份引用；否则由 IcyStop 释放 */
-    if (InterlockedCompareExchangePointer((PVOID volatile*)&g_icyJob, NULL, job) == job)
-        IcyJobRelease(job);
-    IcyJobRelease(job);                /* 线程自己那份 */
-    return 0;
-}
-
-/* 停止 ICY：只置标志并摘指针，绝不等待线程退出 */
-static void IcyStop(void)
-{
-    /* 原子摘掉 job：UI 线程绝不等待；线程读 stop 后自行退出 */
-    struct IcyJob *j = (struct IcyJob*)InterlockedExchangePointer(
-        (PVOID volatile*)&g_icyJob, NULL);
-    if (j) {
-        InterlockedExchange(&j->stop, 1);
-        IcyJobRelease(j);
-    }
-}
-
-static void IcyStart(const wchar_t *url)
-{
-    struct IcyJob *job;
-    IcyStop();
-    /* 句柄直接关：线程读到 stop 后会自己退出。UI 线程绝不做任何等待，
-     * 否则快速连点切台时会被旧实现的 reap 队列卡住 1~2 秒。 */
-    if (g_icyThread) { CloseHandle(g_icyThread); g_icyThread = NULL; }
-    if (!url || !*url) return;
-    job = (struct IcyJob*)calloc(1, sizeof(*job));
-    if (!job) return;
-    job->refs = 2;                     /* UI + 线程 */
-    job->url = _wcsdup(url);
-    g_icyJob = job;
-    g_icyCurTitle[0] = 0;
-    g_icyThread = CreateThread(NULL, 0, IcyThread, job, 0, NULL);
-    if (!g_icyThread) {
-        g_icyJob = NULL;
-        InterlockedExchange(&job->stop, 1);
-        IcyJobRelease(job);            /* UI */
-        IcyJobRelease(job);            /* 线程 */
-    }
-}
 
 /* 添加电台后立即在后台取 icy-name（不用等双击播放）。
  * 只发请求拿响应头、不读音频，失败就静默放弃（列表保留按主机名起的名字）。 */
@@ -10252,8 +9654,8 @@ static void PauseResume(void)
         /* 正在播/暂停中：按钮永远只作用于当前那台，与列表选中了谁无关；
          * 只有停止状态才播放选中的电台 */
         if (g_radioPlayIdx >= 0 && g_playState != 0) {
-            if (g_playState == 1) PbPostCmd(PB_PAUSE);
-            else PbPostCmd(PB_RESUME);
+            if (g_playState == 1) { PbSetPaused((PbPlayer*)g_pbPlayer, 1); g_playState = 2; }
+            else { PbSetPaused((PbPlayer*)g_pbPlayer, 0); g_playState = 1; }
             UpdateThumbbarPlayPause();
             return;
         }
@@ -10265,9 +9667,11 @@ static void PauseResume(void)
         return;
     }
     if (g_playState == 1) {
-        PbPostCmd(PB_PAUSE);
+        PbSetPaused((PbPlayer*)g_pbPlayer, 1);
+        g_playState = 2;
     } else if (g_playState == 2) {
-        PbPostCmd(PB_RESUME);
+        PbSetPaused((PbPlayer*)g_pbPlayer, 0);
+        g_playState = 1;
     } else if (g_curPod >= 0 && g_curEp >= 0) {
         RequestPlayEpisode(g_curPod, g_curEp);
     }
@@ -10402,7 +9806,7 @@ static void TryResumePlayback(void)
 static void ToggleMute(void)
 {
     g_muted = !g_muted;
-    if (g_pbHasPlayer) PbPostI32(PB_MUTE, g_muted ? 1 : 0);
+    if (g_pbPlayer) PbSetMute((PbPlayer*)g_pbPlayer, g_muted ? 1 : 0);
     InvalidateRect(g_btnMute, NULL, TRUE);
 }
 
@@ -10418,10 +9822,10 @@ static void SetVolumeValue(int v)
     if (g_sldVol) SendMessageW(g_sldVol, TBM_SETPOS, TRUE, v);
     swprintf(buf, 16, L"%d", v);
     if (g_stVol) SetWindowTextW(g_stVol, buf);
-    if (g_pbHasPlayer) PbPostI32(PB_VOL, v);
+    if (g_pbPlayer) PbSetVolume((PbPlayer*)g_pbPlayer, v);
     if (g_muted) {
         g_muted = 0;
-        if (g_pbHasPlayer) PbPostI32(PB_MUTE, 0);
+        if (g_pbPlayer) PbSetMute((PbPlayer*)g_pbPlayer, 0);
         InvalidateRect(g_btnMute, NULL, TRUE);
     }
 }
@@ -15988,6 +15392,158 @@ static LRESULT PanelTextColors(HDC hdc)
     return (LRESULT)g_whiteBrush;
 }
 
+/* ================= 自建引擎事件分发（UI 线程） ================= */
+static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
+{
+    (void)b;
+    switch (ev) {
+    case PB_EV_OPENED: {
+        long long d = PbGetDurMs(p);
+        g_playState = 1;
+        InvalidateRect(g_btnPlay, NULL, TRUE);
+        UpdateThumbbarPlayPause();
+        if (d > 0) g_dur100ns = d * 10000LL;
+        /* 续播记忆：开播后跳到上次退出的位置（一次性）；电台直播不 seek */
+        if (g_radioPlayIdx < 0 && g_resumeSeek100ns > 0) {
+            long long t = g_resumeSeek100ns;
+            g_resumeSeek100ns = 0;
+            if (g_dur100ns > 0 && t >= g_dur100ns) t = 0;   /* 已到片尾就从头 */
+            if (t > 0) {
+                PbSeekMs(p, t / 10000);
+                g_posSec = (int)(t / 10000000);
+                g_durSec = g_dur100ns > 0 ? (int)(g_dur100ns / 10000000) : 0;
+                ShowTimeLabel(g_posSec, g_durSec);
+                if (g_dur100ns > 0)
+                    SendMessageW(g_sldSeek, TBM_SETPOS, TRUE,
+                                 (LPARAM)(t * 1000 / g_dur100ns));
+            }
+        }
+        /* 退出时是暂停：定位完成即暂停，恢复到暂停状态（不自动出声） */
+        if (g_resumePaused) {
+            g_resumePaused = 0;
+            PauseResume();
+        }
+        if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
+        if (g_listEp) InvalidateRect(g_listEp, NULL, TRUE);
+        UpdateWindowTitle();
+        break;
+    }
+    case PB_EV_FORMAT:
+        if (g_radioPlayIdx >= 0) {
+            struct IcyHeaders hd;
+            PbIcyInfo ii;
+            int rate = 0, ch = 0, kbps = 0;
+            wchar_t codec[16] = L"";
+            ZeroMemory(&hd, sizeof(hd));
+            ZeroMemory(&ii, sizeof(ii));
+            PbGetIcyInfo(p, &ii);
+            PbGetFormat(p, &rate, &ch, &kbps, codec, 16);
+            /* 播放条/简介优先用实测值 */
+            ZeroMemory(&g_radioAf, sizeof(g_radioAf));
+            g_radioAf.sr = rate;
+            g_radioAf.ch = ch;
+            g_radioAf.br = kbps;
+            wcsncpy_s(g_radioAf.codec, 16, codec, _TRUNCATE);
+            g_radioAfValid = (rate || ch || kbps || codec[0]) ? 1 : 0;
+
+            wcsncpy_s(hd.name, 128, ii.name, _TRUNCATE);
+            wcsncpy_s(hd.desc, 256, ii.desc, _TRUNCATE);
+            wcsncpy_s(hd.genre, 64, ii.genre, _TRUNCATE);
+            wcsncpy_s(hd.home, 256, ii.home, _TRUNCATE);
+            wcsncpy_s(hd.ctype, 64, codec, _TRUNCATE);
+            if (kbps > 0) swprintf(hd.br, 16, L"%d", kbps);
+            if (rate > 0) swprintf(hd.sr, 16, L"%d", rate);
+            if (ch > 0) swprintf(hd.ch, 16, L"%d", ch);
+            ShowRadioDetailHeaders(&hd);
+        }
+        break;
+    case PB_EV_PLAYING:
+        g_playState = 1;
+        InvalidateRect(g_btnPlay, NULL, TRUE);
+        UpdateThumbbarPlayPause();
+        UpdateWindowTitle();
+        break;
+    case PB_EV_PAUSED:
+        g_playState = 2;
+        InvalidateRect(g_btnPlay, NULL, TRUE);
+        UpdateThumbbarPlayPause();
+        InvalidateRect(g_listPod, NULL, TRUE);
+        InvalidateRect(g_listEp, NULL, TRUE);
+        break;
+    case PB_EV_ENDED: {
+        PbPlayer *old = (PbPlayer*)g_pbPlayer;
+        g_pbPlayer = NULL;
+        g_pbHasPlayer = 0;
+        g_playState = 0;
+        if (old) PbDestroy(old);
+        if (g_radioPlayIdx >= 0) {
+            /* 电台直播流断开：只复位 UI */
+            g_radioPlayIdx = -1;
+            g_radioHdrValid = 0;
+            g_radioActiveCfg = 0;
+            if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
+            if (g_btnPlay) InvalidateRect(g_btnPlay, NULL, TRUE);
+            SetStatus(tr(TR_STOPPED));
+            break;
+        }
+        if (g_playMode == 2) {
+            /* 单曲循环：重新播放当前集 */
+            if (g_playPod >= 0 && g_playEp >= 0)
+                RequestPlayEpisode(g_playPod, g_playEp);
+        } else if (g_playMode == 3) {
+            PlayerStop();
+            SetStatus(tr(TR_FINISHED));
+        } else if (g_playPod >= 0 && g_playEp >= 0) {
+            int epN = (g_playPod == g_podCount)
+                ? g_cachePod.epCount : g_pods[g_playPod].epCount;
+            if (epN > 1) PlayAdjacent(+1);   /* 顺序/随机：自动下一曲 */
+            else { PlayerStop(); SetStatus(tr(TR_FINISHED)); }
+        } else {
+            PlayerStop();
+            SetStatus(tr(TR_FINISHED));
+        }
+        InvalidateRect(g_listPod, NULL, TRUE);
+        InvalidateRect(g_listEp, NULL, TRUE);
+        break;
+    }
+    case PB_EV_ERROR: {
+        PbPlayer *old = (PbPlayer*)g_pbPlayer;
+        const wchar_t *msg = tr(TR_PLAY_ERROR);
+        g_pbPlayer = NULL;
+        g_pbHasPlayer = 0;
+        if (old) PbDestroy(old);
+        if (a == PB_ERR_DEVICE) msg = tr(TR_NO_AUDIO_DEV);
+        else if (a == PB_ERR_OPEN) msg = tr(TR_CANT_OPEN);
+        SetStatus(msg);
+        /* 播/停状态一律复位：否则失败后按钮还停在“暂停”，像在播却无声 */
+        g_playState = 0;
+        InvalidateRect(g_btnPlay, NULL, TRUE);
+        UpdateThumbbarPlayPause();
+        if (g_radioPlayIdx >= 0) {
+            g_radioPlayIdx = -1;
+            g_radioHdrValid = 0;
+            if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
+        }
+        break;
+    }
+    case PB_EV_META: {
+        wchar_t raw[256];
+        if (g_radioPlayIdx < 0) break;
+        if (!PbGetIcyTitle(p, raw, 256) || !raw[0]) break;
+        if (wcscmp(g_icyCurTitle, raw) != 0) {
+            wcsncpy(g_icyCurTitle, raw, 511);
+            g_icyCurTitle[511] = 0;
+            SetStatus(raw);
+            RadioAppendCurrentTrack(NULL, raw);
+            if (g_activeTab == 1) ShowRadioDetail(g_radioPlayIdx);
+        }
+        break;
+    }
+    default:   /* BUFFERING / RECONNECT：引擎内部消化，不打扰状态栏 */
+        break;
+    }
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     /* 任务栏缩略图工具栏：Explorer 广播此消息后初始化 */
@@ -16341,8 +15897,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_hwndPodTip = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 L"LpPodTip", NULL, WS_POPUP, 0,0, 360, 120, hwnd, NULL, GetModuleHandleW(NULL), NULL);
         }
-        /* 注册播放消息窗类；真正的播放器在每次播放的独立线程里创建 */
-        PbInit();
         return 0;
     }
 
@@ -17051,8 +16605,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             cmd = PopupMenu(m, hwnd, pt);
             DestroyMenu(m);
             if (cmd == 201) {
-                if (item == g_radioPlayIdx && g_playState == 1) PbPostCmd(PB_PAUSE);
-                else if (item == g_radioPlayIdx && g_playState == 2) PbPostCmd(PB_RESUME);
+                if (item == g_radioPlayIdx && g_playState == 1) {
+                    PbSetPaused((PbPlayer*)g_pbPlayer, 1);
+                    g_playState = 2;
+                } else if (item == g_radioPlayIdx && g_playState == 2) {
+                    PbSetPaused((PbPlayer*)g_pbPlayer, 0);
+                    g_playState = 1;
+                }
                 else PlayRadioStation(item);
             }
             else if (cmd == 202) {
@@ -17741,7 +17300,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         t = cur + (wParam ? 15LL : -15LL) * 10000000LL;
         if (t < 0) t = 0;
         if (t > g_dur100ns) t = g_dur100ns;
-        PbPostSeek(t);
+        PbSeekMs((PbPlayer*)g_pbPlayer, t / 10000);
         return 0;
     }
     /* 手机遥控：定时关机（wParam=分钟数，0=取消） */
@@ -18082,27 +17641,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
-    case WM_APP_ICY_HEADERS: {
-        /* ICY 线程回传电台响应头，填到右侧简介 */
-        struct IcyHeaders *hd = (struct IcyHeaders *)lParam;
-        if (!hd) return 0;
-        if ((struct IcyJob *)wParam == g_icyJob)
-            ShowRadioDetailHeaders(hd);
-        free(hd);
-        return 0;
-    }
-
-    case WM_APP_AFMT: {
-        /* 播放器实测的音频格式到了：只接受当前会话、且正在播电台 */
-        struct RadioAf *af = (struct RadioAf*)lParam;
-        if (!af) return 0;
-        if ((LONG)wParam == g_pbGen && g_radioPlayIdx >= 0) {
-            g_radioAf = *af;
-            g_radioAfValid = 1;
-            ShowRadioDetail(g_radioPlayIdx);
-            RadioRefreshFormatUI();
+    case WM_APP_PB_EVENT: {
+        /* 引擎事件：只接受当前实例 + 当前代号，旧实例滞留消息直接丢弃 */
+        PbEvMsg *m = (PbEvMsg*)lParam;
+        if (m) {
+            if (m->p == g_pbPlayer &&
+                m->gen == InterlockedCompareExchange(&g_pbGen, 0, 0))
+                PbHandleEvent(m->p, m->ev, m->a, m->b);
+            free(m);
         }
-        free(af);
         return 0;
     }
 
@@ -18128,146 +17675,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         free(rn);
         return 0;
     }
-
-    case WM_APP_ICY_META: {
-        /* ICY 线程回传 StreamTitle，UI 线程追加到中间曲目历史 + 刷新状态栏 */
-        struct IcyMeta *m = (struct IcyMeta *)lParam;
-        wchar_t combined[512];
-        if (!m) return 0;
-        if ((struct IcyJob *)wParam != g_icyJob || g_radioPlayIdx < 0) {
-            free(m);
-            return 0;
-        }
-
-        if (m->artist[0])
-            swprintf(combined, 512, L"%s - %s", m->artist, m->title);
-        else
-            wcscpy_s(combined, 512, m->title);
-
-        if (wcscmp(g_icyCurTitle, combined) != 0) {
-            wcscpy_s(g_icyCurTitle, 512, combined);
-            SetStatus(combined);
-            RadioAppendCurrentTrack(m->artist, m->title);
-            if (g_activeTab == 1) ShowRadioDetail(g_radioPlayIdx);
-        }
-        free(m);
-        return 0;
-    }
-
-    case WM_APP_MF_EVENT:
-        switch ((MFP_EVENT_TYPE)wParam) {
-        case MFP_EVENT_TYPE_PLAY:
-            if (SUCCEEDED((HRESULT)lParam)) {
-                long long d;
-                g_playState = 1;
-                InvalidateRect(g_btnPlay, NULL, TRUE);   /* 图标变成“暂停” */
-                UpdateThumbbarPlayPause();
-                /* 电台：切台期间若旧错误事件先到，这里把蓝条/状态修回来 */
-                if (g_activeTab == 1 && g_radioPlayIdx < 0 && g_playPod < 0 &&
-                    g_radioSel >= 0 && g_radioSel < g_radioCount)
-                    g_radioPlayIdx = g_radioSel;
-                d = PlayerGet100ns(1);
-                if (d > 0) g_dur100ns = d;
-                /* 续播记忆：开播后跳到上次退出的位置（一次性）；电台直播流不 seek */
-                if (g_radioPlayIdx < 0 && g_resumeSeek100ns > 0) {
-                    long long t = g_resumeSeek100ns;
-                    g_resumeSeek100ns = 0;
-                    if (g_dur100ns > 0 && t >= g_dur100ns) t = 0;   /* 已到片尾就从头 */
-                    if (t > 0) {
-                        PbPostSeek(t);
-                        /* 立刻把进度条/时间刷到续播位置：若启动时是暂停态，
-                         * 播放计时器不会再跑，等下也不会有人来修这两处 */
-                        g_posSec = (int)(t / 10000000);
-                        g_durSec = g_dur100ns > 0 ? (int)(g_dur100ns / 10000000) : 0;
-                        ShowTimeLabel(g_posSec, g_durSec);
-                        if (g_dur100ns > 0)
-                            SendMessageW(g_sldSeek, TBM_SETPOS, TRUE,
-                                         (LPARAM)(t * 1000 / g_dur100ns));
-                    }
-                }
-                /* 退出时是暂停：定位完成即暂停，恢复到暂停状态（不自动出声） */
-                if (g_resumePaused) {
-                    g_resumePaused = 0;
-                    PauseResume();
-                }
-                if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);   /* 标题变绿 */
-                if (g_listEp) InvalidateRect(g_listEp, NULL, TRUE);    /* 剧集变绿 */
-                UpdateWindowTitle();
-            } else {
-                /* 播放失败：按 HRESULT 区分设备问题，播客/电台同一套文案 */
-                g_playState = 0;
-                g_playPod = -1;
-                g_playEp = -1;
-                if (g_radioPlayIdx >= 0) {
-                    g_radioPlayIdx = -1;
-                    g_radioHdrValid = 0;
-                }
-                SetStatus(PlayFailText((HRESULT)lParam));
-                InvalidateRect(g_btnPlay, NULL, TRUE);
-                UpdateWindowTitle();
-                if (g_listEp) InvalidateRect(g_listEp, NULL, TRUE);
-                if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
-            }
-            break;
-        case MFP_EVENT_TYPE_PAUSE:
-            if (SUCCEEDED((HRESULT)lParam)) {
-                g_playState = 2;
-                InvalidateRect(g_btnPlay, NULL, TRUE);   /* 图标变回“播放” */
-                UpdateThumbbarPlayPause();
-                InvalidateRect(g_listPod, NULL, TRUE);
-                InvalidateRect(g_listEp, NULL, TRUE);
-            }
-            break;
-        case MFP_EVENT_TYPE_PLAYBACK_ENDED:
-            if (g_radioPlayIdx >= 0) {
-                /* 电台直播流断开：只复位 UI，不向播放线程补发 STOP——
-                 * 快速切台时旧条目的 ENDED 可能晚到，补发 STOP 会把新台停掉 */
-                g_playState = 0;
-                g_radioPlayIdx = -1;
-                g_radioHdrValid = 0;
-                g_radioActiveCfg = 0;
-                if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
-                if (g_btnPlay) InvalidateRect(g_btnPlay, NULL, TRUE);
-                SetStatus(tr(TR_STOPPED));
-                break;
-            }
-            if (g_playMode == 2) {
-                /* 单曲循环：重新播放当前集 */
-                if (g_playPod >= 0 && g_playEp >= 0)
-                    RequestPlayEpisode(g_playPod, g_playEp);
-            } else if (g_playMode == 3) {
-                /* 一次性播放：播放完毕即停止 */
-                PlayerStop();
-                SetStatus(tr(TR_FINISHED));
-            } else if (g_playPod >= 0 && g_playEp >= 0) {
-                int epN = (g_playPod == g_podCount)
-                    ? g_cachePod.epCount : g_pods[g_playPod].epCount;
-                if (epN > 1) PlayAdjacent(+1);   /* 顺序/随机：自动下一曲 */
-                else { PlayerStop(); SetStatus(tr(TR_FINISHED)); }
-            } else {
-                PlayerStop();
-                SetStatus(tr(TR_FINISHED));
-            }
-            InvalidateRect(g_listPod, NULL, TRUE);
-            InvalidateRect(g_listEp, NULL, TRUE);
-            break;
-        case MFP_EVENT_TYPE_ERROR:
-            SetStatus(PlayFailText((HRESULT)lParam));
-            /* 播/停状态一律复位：否则播放失败后按钮还停在“暂停”，像在播却无声 */
-            g_playState = 0;
-            g_pbHasPlayer = 0;   /* 再点一次播放会重新发起（新会话） */
-            InvalidateRect(g_btnPlay, NULL, TRUE);
-            UpdateThumbbarPlayPause();
-            if (g_radioPlayIdx >= 0) {
-                g_radioPlayIdx = -1;
-                g_radioHdrValid = 0;
-                if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
-            }
-            break;
-        default:
-            break;
-        }
-        return 0;
 
     /* 媒体键（全局热键） */
     case WM_HOTKEY:
@@ -18380,7 +17787,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
          * 进程终止即回收，删除反而有进入已释放 CS 的崩溃风险 */
         SaveConfig();   /* 退出时统一写盘：排序/列宽/音量/字号/窗口尺寸/订阅顺序 */
         SaveRadioHistAll();   /* radio hist 全量写回（电台删除等场景要同步） */
-        PbShutdown();   /* 播放线程释放 MFPlay（播放器只能在它自己的线程释放） */
+        {
+            PbPlayer *old = (PbPlayer*)g_pbPlayer;
+            g_pbPlayer = NULL;
+            if (old) PbDestroy(old);   /* 引擎内部线程自行退出，进程随即终止 */
+        }
         if (g_taskbar) { g_taskbar->lpVtbl->Release(g_taskbar); g_taskbar = NULL; }
         {
             int i;
@@ -18640,5 +18051,1499 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
     }
     if (g_gdipToken) GdiplusShutdown(g_gdipToken);
     return (int)msg.wParam;
+}
+
+/* ================= 2.0 自建播放引擎（实现） ================= */
+/*
+ * LiteTune 2.0 自建播放引擎（实现）
+ *
+ * 线程模型：
+ *   一条“泵线程”负责打开源、解复用/解码、WSOLA 变速，把 PCM 写入环形
+ *   缓冲；miniaudio 音频线程从环形缓冲取数据并输出。UI 线程只改原子标志、
+ *   发事件，不参与任何阻塞操作。
+ *
+ * 事件/状态由 PbEmit 从泵线程回调给上层；上层应只做 PostMessage。
+ * PbDestroy 立即静音并异步回收：泵线程持有一份引用，退出时自行释放。
+ */
+#include <winsock2.h>
+#include <windows.h>
+#include <winhttp.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <wchar.h>
+
+/* ================= 可调参数 ================= */
+#define PB_PREBUF_RADIO_MS 2000   /* 电台预缓冲 */
+#define PB_PREBUF_FILE_MS  400    /* 本地文件预缓冲 */
+#define PB_RING_MS         5000   /* 环形缓冲容量 */
+#define PB_MP3_CHUNK       2048   /* 每次解码请求的帧数 */
+#define PB_FRAME_CAP       8192   /* 单个 ADTS 帧上限 */
+#define PB_SRC_RAW         65536  /* HTTP/文件原始读缓冲 */
+
+/* ================= 内部类型 ================= */
+enum { PB_CODEC_MP3 = 0, PB_CODEC_AAC, PB_CODEC_OGG, PB_CODEC_FLAC, PB_CODEC_WAV, PB_CODEC_OTHER };
+enum { SESS_END = 0, SESS_RETRY = 1, SESS_FATAL = 2 };
+
+struct PbPlayer {
+    PbEventCb cb;
+    void     *user;
+    PbPcmFn   pcmSink;
+    void     *pcmUser;
+
+    /* 生命周期 */
+    LONG      refs;
+    HANDLE    th;
+    volatile LONG stop;
+    volatile LONG closed;
+    PVOID     abortReq;          /* HINTERNET：UI 关闭以打断阻塞读 */
+
+    /* 配置/命令 */
+    volatile LONG paused;
+    volatile LONG rate;          /* 百分之一 */
+    volatile LONG curRate;       /* 泵线程已生效的倍速 */
+    volatile LONG vol;
+    volatile LONG mute;
+    volatile LONG seekReq;
+    volatile LONG seekMs;
+    int       isRadio;
+    wchar_t  *url;
+    int       prebufMs;
+    int       reconnectDelayMs;
+    int       maxTries;
+
+    /* 输出环形缓冲（立体声 s16） */
+    CRITICAL_SECTION cs;
+    short    *ring;
+    int       ringCap;           /* 帧 */
+    int       ringFill;
+    int       ringRead, ringWrite;
+    HANDLE    hData, hSpace;
+
+    ma_device dev;
+    int       devInited;
+    int       devRate;
+    volatile LONG prebufFrames;
+    volatile LONG ready;
+    volatile LONG eof;
+    volatile LONG lastBufPct;
+
+    /* 进度 */
+    volatile LONG64 playedFrames;
+    volatile LONG64 seekBaseFrames;
+    volatile LONG posMs;
+    volatile LONG durMs;
+
+    /* 格式/元数据 */
+    volatile LONG srcRate;
+    volatile LONG srcCh;
+    volatile LONG kbps;
+    wchar_t   codec[16];
+    CRITICAL_SECTION csMeta;
+    wchar_t   icyTitle[256];
+    wchar_t   icyName[128];
+    wchar_t   icyDesc[256];
+    wchar_t   icyGenre[64];
+    wchar_t   icyHome[256];
+};
+
+typedef struct {
+    PbPlayer *owner;
+    int       isHttp;
+    int       isFile;
+    HANDLE    hFile;
+    HINTERNET hSes, hCon, hReq;
+    long long fileSize;
+    long long contentBase;       /* 本地文件：解码数据在文件中的起点 */
+    long long audioPos;          /* 已交付给解码器的字节数（seek 基准） */
+
+    /* 原始读缓冲 */
+    unsigned char raw[PB_SRC_RAW];
+    int rawPos, rawLen;
+
+    /* 预读回推（格式探测） */
+    unsigned char pre[64];
+    int prePos, preLen;
+
+    /* ICY 元数据 */
+    DWORD metaInt;
+    int   sinceMeta;
+    int   metaWait;              /* 1 = 下一个字节是元数据块长度 */
+    int   metaNeed;
+    int   metaFill;
+    unsigned char meta[4081];
+} PbSrc;
+
+/* WSOLA：固定分析帧 WS_N、合成跳 WS_O，50% 重叠 */
+#define WS_N 1024
+#define WS_O 512
+#define WS_S 128
+typedef struct {
+    short    *in;
+    int       inCap, inLen;
+    long long bufAbs, posAbs;
+    short     tail[WS_O * 2];
+    int       tailValid;
+    short     acc[WS_N * 2];
+} Wsola;
+
+static double        g_hann[WS_N];
+static volatile LONG g_hannState;
+
+/* ================= 前置声明 ================= */
+static void PbEmit(PbPlayer *p, int ev, long long a, long long b);
+static int  RingWrite(PbPlayer *p, const short *frames, int n);
+static void ClearRing(PbPlayer *p);
+static int  DeviceEnsure(PbPlayer *p, int rate);
+static void UpdateBuffer(PbPlayer *p);
+static void PbUnref(PbPlayer *p);
+
+/* ================= 工具 ================= */
+static int StartsWithNoCase(const wchar_t *s, const wchar_t *prefix)
+{
+    while (*prefix) {
+        wchar_t a = *s++, b = *prefix++;
+        if (a >= L'A' && a <= L'Z') a += 32;
+        if (b >= L'A' && b <= L'Z') b += 32;
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static double PbCos(double x) { return cos(x); }
+
+static void HannInit(void)
+{
+    int i;
+    if (InterlockedCompareExchange(&g_hannState, 1, 0) == 0) {
+        for (i = 0; i < WS_N; i++)
+            g_hann[i] = 0.5 - 0.5 * PbCos(2.0 * 3.14159265358979323846 * i / WS_N);
+        InterlockedExchange(&g_hannState, 2);
+    } else {
+        while (g_hannState != 2) Sleep(1);
+    }
+}
+
+static void PbEmit(PbPlayer *p, int ev, long long a, long long b)
+{
+    if (p->cb && !p->closed) p->cb(p->user, ev, a, b);
+}
+
+static int SleepAbort(PbPlayer *p, int ms)
+{
+    while (ms > 0 && !p->stop) {
+        int k = ms > 100 ? 100 : ms;
+        Sleep(k);
+        ms -= k;
+    }
+    return !p->stop;
+}
+
+static void ToStereo(const short *in, int frames, int ch, short *out)
+{
+    int i;
+    if (frames <= 0) return;
+    if (ch == 2) { memcpy(out, in, (size_t)frames * 2 * sizeof(short)); return; }
+    if (ch == 1) {
+        for (i = 0; i < frames; i++) { out[i * 2] = in[i]; out[i * 2 + 1] = in[i]; }
+        return;
+    }
+    if (ch <= 0) { memset(out, 0, (size_t)frames * 2 * sizeof(short)); return; }
+    for (i = 0; i < frames; i++) {
+        out[i * 2]     = in[i * ch];
+        out[i * 2 + 1] = in[i * ch + 1];
+    }
+}
+
+/* ================= 环形缓冲 ================= */
+static void ClearRing(PbPlayer *p)
+{
+    EnterCriticalSection(&p->cs);
+    p->ringFill = 0;
+    p->ringRead = 0;
+    p->ringWrite = 0;
+    LeaveCriticalSection(&p->cs);
+    if (p->hSpace) SetEvent(p->hSpace);
+}
+
+static int RingWrite(PbPlayer *p, const short *frames, int n)
+{
+    int done = 0;
+    while (done < n) {
+        int chunk = 0;
+        if (p->stop || !p->ring || p->ringCap <= 0) return 0;
+        EnterCriticalSection(&p->cs);
+        chunk = n - done;
+        if (chunk > p->ringCap - p->ringFill) chunk = p->ringCap - p->ringFill;
+        if (chunk > 0) {
+            int first = p->ringCap - p->ringWrite;
+            if (first > chunk) first = chunk;
+            memcpy(p->ring + (size_t)p->ringWrite * 2, frames + (size_t)done * 2,
+                   (size_t)first * 2 * sizeof(short));
+            if (chunk > first)
+                memcpy(p->ring, frames + (size_t)(done + first) * 2,
+                       (size_t)(chunk - first) * 2 * sizeof(short));
+            p->ringWrite = (p->ringWrite + chunk) % p->ringCap;
+            p->ringFill += chunk;
+        }
+        LeaveCriticalSection(&p->cs);
+        if (chunk > 0) { done += chunk; SetEvent(p->hData); }
+        else WaitForSingleObject(p->hSpace, 50);
+    }
+    return 1;
+}
+
+/* ================= 音频输出 ================= */
+static void PbDataCb(ma_device *dev, void *out, const void *in, ma_uint32 n)
+{
+    PbPlayer *p = (PbPlayer*)dev->pUserData;
+    short *o = (short*)out;
+    int chunk = 0;
+    int i;
+    (void)in;
+
+    memset(o, 0, (size_t)n * 2 * sizeof(short));
+    if (p->stop || p->closed) return;
+    if (!p->ready || p->paused) return;
+
+    EnterCriticalSection(&p->cs);
+    chunk = p->ringFill;
+    if (chunk > (int)n) chunk = (int)n;
+    if (chunk > 0) {
+        int first = p->ringCap - p->ringRead;
+        if (first > chunk) first = chunk;
+        memcpy(o, p->ring + (size_t)p->ringRead * 2, (size_t)first * 2 * sizeof(short));
+        if (chunk > first)
+            memcpy(o + (size_t)first * 2, p->ring, (size_t)(chunk - first) * 2 * sizeof(short));
+        p->ringRead = (p->ringRead + chunk) % p->ringCap;
+        p->ringFill -= chunk;
+    }
+    LeaveCriticalSection(&p->cs);
+
+    if (chunk > 0) {
+        LONG64 played;
+        long long content;
+        SetEvent(p->hSpace);
+        if (p->pcmSink) p->pcmSink(p->pcmUser, o, chunk, 2, (int)p->srcRate);
+
+        {
+            int vol = p->mute ? 0 : (int)p->vol;
+            if (vol != 100) {
+                int total = chunk * 2;
+                for (i = 0; i < total; i++) o[i] = (short)((int)o[i] * vol / 100);
+            }
+        }
+
+        played = InterlockedExchangeAdd64(&p->playedFrames, (LONG64)chunk) + chunk;
+        content = p->seekBaseFrames + played * p->curRate / 100;
+        if (p->srcRate > 0)
+            InterlockedExchange(&p->posMs, (LONG)(content * 1000 / p->srcRate));
+    }
+
+    if (chunk < (int)n && !p->eof && p->ready) {
+        /* 缓冲耗尽：回到预缓冲，避免反复爆音 */
+        InterlockedExchange(&p->ready, 0);
+        InterlockedExchange(&p->lastBufPct, -1);
+    }
+}
+
+static int DeviceEnsure(PbPlayer *p, int rate)
+{
+    ma_device_config cfg;
+
+    if (rate < 8000 || rate > 192000) rate = 44100;
+    if (p->devInited && p->devRate == rate) return 1;
+
+    if (p->devInited) {
+        ma_device_uninit(&p->dev);
+        p->devInited = 0;
+        ClearRing(p);
+    }
+
+    {
+        int cap = rate * PB_RING_MS / 1000;
+        if (cap != p->ringCap) {
+            short *nr = (short*)realloc(p->ring, (size_t)cap * 2 * sizeof(short));
+            if (!nr) return 0;
+            p->ring = nr;
+            p->ringCap = cap;
+            ClearRing(p);
+        }
+    }
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.sampleRate = (ma_uint32)rate;
+    cfg.playback.format = ma_format_s16;
+    cfg.playback.channels = 2;
+    cfg.periodSizeInMilliseconds = 40;
+    cfg.dataCallback = PbDataCb;
+    cfg.pUserData = p;
+
+    if (ma_device_init(NULL, &cfg, &p->dev) != MA_SUCCESS) return 0;
+    p->devInited = 1;
+    p->devRate = rate;
+    p->prebufFrames = (LONG)((long long)rate * p->prebufMs / 1000);
+    if (p->prebufFrames < 1) p->prebufFrames = 1;
+    InterlockedExchange(&p->lastBufPct, -1);
+    if (ma_device_start(&p->dev) != MA_SUCCESS) {
+        ma_device_uninit(&p->dev);
+        p->devInited = 0;
+        return 0;
+    }
+    return 1;
+}
+
+static void UpdateBuffer(PbPlayer *p)
+{
+    int fill, pre, pct;
+    if (p->ready || p->eof || p->ringCap <= 0) return;
+    fill = p->ringFill;
+    pre = p->prebufFrames > 0 ? (int)p->prebufFrames : 1;
+    pct = fill * 100 / pre;
+    if (pct > 100) pct = 100;
+    if (pct != p->lastBufPct) {
+        InterlockedExchange(&p->lastBufPct, pct);
+        PbEmit(p, PB_EV_BUFFERING, pct, 0);
+    }
+    if (fill >= pre) {
+        InterlockedExchange(&p->ready, 1);
+        PbEmit(p, PB_EV_PLAYING, 0, 0);
+    }
+}
+
+/* ================= WSOLA ================= */
+static void WsolaReset(Wsola *w, long long startFrame)
+{
+    w->inLen = 0;
+    w->bufAbs = startFrame;
+    w->posAbs = startFrame;
+    w->tailValid = 0;
+    memset(w->acc, 0, sizeof(w->acc));
+}
+
+static void WsolaFree(Wsola *w)
+{
+    free(w->in);
+    w->in = NULL;
+    w->inCap = w->inLen = 0;
+}
+
+static int WsolaReserve(Wsola *w, int need)
+{
+    int cap;
+    short *nr;
+    if (need <= w->inCap) return 1;
+    cap = w->inCap > 0 ? w->inCap : 8192;
+    while (cap < need) cap *= 2;
+    nr = (short*)realloc(w->in, (size_t)cap * 2 * sizeof(short));
+    if (!nr) return 0;
+    w->in = nr;
+    w->inCap = cap;
+    return 1;
+}
+
+static void WsolaCompact(Wsola *w)
+{
+    long long keepFrom = w->posAbs - WS_S;
+    if (keepFrom > w->bufAbs) {
+        long long drop = keepFrom - w->bufAbs;
+        if (drop > w->inLen) drop = w->inLen;
+        if (drop > 0) {
+            int d = (int)drop;
+            memmove(w->in, w->in + (size_t)d * 2,
+                    (size_t)(w->inLen - d) * 2 * sizeof(short));
+            w->inLen -= d;
+            w->bufAbs += d;
+        }
+    }
+}
+
+static int WsolaBestOffset(Wsola *w)
+{
+    double best = -2.0;
+    int bestD = 0;
+    int d, i;
+    for (d = -WS_S; d <= WS_S; d += 2) {
+        long long a0 = w->posAbs + d;
+        const short *cand;
+        long long sum = 0;
+        double e1 = 0.0, e2 = 0.0, score;
+        if (a0 < w->bufAbs || a0 + WS_O > w->bufAbs + w->inLen) continue;
+        cand = w->in + (size_t)(a0 - w->bufAbs) * 2;
+        for (i = 0; i < WS_O; i++) {
+            int x = w->tail[i * 2] + w->tail[i * 2 + 1];
+            int y = cand[i * 2] + cand[i * 2 + 1];
+            sum += (long long)x * y;
+            e1 += (double)x * x;
+            e2 += (double)y * y;
+        }
+        if (e1 < 1.0 || e2 < 1.0) continue;
+        score = (double)sum / sqrt(e1 * e2);
+        if (score > best) { best = score; bestD = d; }
+    }
+    return bestD;
+}
+
+static int WsolaProcess(PbPlayer *p, Wsola *w)
+{
+    int rate = (int)p->rate;
+    int ha, i;
+    if (rate < 50) rate = 50;
+    if (rate > 300) rate = 300;
+    ha = WS_O * rate / 100;
+    if (ha < 1) ha = 1;
+    if (g_hannState != 2) HannInit();
+
+    for (;;) {
+        int d = 0, off;
+        const short *seg;
+        if (p->stop) return 0;
+        if (w->bufAbs + w->inLen < w->posAbs + WS_N + WS_S) break;
+        if (w->tailValid && rate != 100) d = WsolaBestOffset(w);
+        off = (int)(w->posAbs + d - w->bufAbs);
+        if (off < 0) off = 0;
+        if (off + WS_N > w->inLen) break;
+        seg = w->in + (size_t)off * 2;
+
+        for (i = 0; i < WS_N; i++) {
+            double g = g_hann[i];
+            int l = w->acc[i * 2]     + (int)(seg[i * 2] * g);
+            int r = w->acc[i * 2 + 1] + (int)(seg[i * 2 + 1] * g);
+            if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+            if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+            w->acc[i * 2] = (short)l;
+            w->acc[i * 2 + 1] = (short)r;
+        }
+        if (!RingWrite(p, w->acc, WS_O)) return 0;
+        /* 必须在写入过程中推进预缓冲状态：否则缓冲满而设备尚未开闸会互相等待 */
+        UpdateBuffer(p);
+        memmove(w->acc, w->acc + WS_O * 2, (size_t)WS_O * 2 * sizeof(short));
+        memset(w->acc + WS_O * 2, 0, (size_t)WS_O * 2 * sizeof(short));
+        memcpy(w->tail, seg + WS_O * 2, (size_t)WS_O * 2 * sizeof(short));
+        w->tailValid = 1;
+        w->posAbs += ha;
+    }
+    return 1;
+}
+
+static int WsolaPush(PbPlayer *p, Wsola *w, const short *pcm, int frames)
+{
+    if (frames <= 0) return 1;
+    WsolaCompact(w);
+    if (!WsolaReserve(w, w->inLen + frames)) return 0;
+    memcpy(w->in + (size_t)w->inLen * 2, pcm, (size_t)frames * 2 * sizeof(short));
+    w->inLen += frames;
+    return WsolaProcess(p, w);
+}
+
+/* ================= ICY 元数据 ================= */
+static void IcyDecodeText(const char *s, int n, wchar_t *dst, int cap)
+{
+    int wn, i, out = 0;
+    if (!s || n <= 0 || !dst || cap <= 1) { if (dst && cap > 0) dst[0] = 0; return; }
+    wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, dst, cap - 1);
+    if (wn <= 0) {
+        for (i = 0; i < n && out < cap - 1; i++)
+            dst[out++] = (wchar_t)(unsigned char)s[i];
+    } else {
+        out = wn;
+    }
+    {
+        int w = 0;
+        for (i = 0; i < out; i++) {
+            wchar_t c = dst[i];
+            if (c == 0xFFFD || c < 0x20) continue;
+            if (c == L'\t') c = L' ';
+            if (c == L' ' && (w == 0 || dst[w - 1] == L' ')) continue;
+            dst[w++] = c;
+        }
+        while (w > 0 && dst[w - 1] == L' ') w--;
+        dst[w] = 0;
+    }
+}
+
+static void IcyHandleMeta(PbSrc *s)
+{
+    PbPlayer *p = s->owner;
+    const char *m = (const char*)s->meta;
+    const char *v = NULL, *e;
+    wchar_t title[256];
+    int i, changed = 0;
+
+    if (s->metaFill <= 0) return;
+    s->meta[s->metaFill] = 0;
+    for (i = 0; i + 12 <= s->metaFill; i++) {
+        if (_strnicmp(m + i, "StreamTitle=", 12) == 0) { v = m + i + 12; break; }
+    }
+    if (!v) return;
+    if (*v == '\'' || *v == '"') v++;
+    e = v;
+    while (*e && *e != '\'' && *e != '"') e++;
+    IcyDecodeText(v, (int)(e - v), title, 256);
+    if (!title[0]) return;
+
+    EnterCriticalSection(&p->csMeta);
+    if (wcscmp(title, p->icyTitle) != 0) {
+        wcsncpy(p->icyTitle, title, 255);
+        p->icyTitle[255] = 0;
+        changed = 1;
+    }
+    LeaveCriticalSection(&p->csMeta);
+    if (changed) PbEmit(p, PB_EV_META, 0, 0);
+}
+
+/* ================= HTTP / 文件数据源 ================= */
+static int SrcFillRaw(PbSrc *s)
+{
+    DWORD got = 0;
+    if (s->isHttp) {
+        if (!s->hReq) return -1;
+        if (!WinHttpReadData(s->hReq, s->raw, (DWORD)sizeof(s->raw), &got)) {
+            return -1;
+        }
+    } else {
+        if (!ReadFile(s->hFile, s->raw, (DWORD)sizeof(s->raw), &got, NULL)) return -1;
+    }
+    s->rawPos = 0;
+    s->rawLen = (int)got;
+    return (int)got;
+}
+
+/* 返回 >0 字节数，0=EOF，<0=错误/中止 */
+static int SrcRead(PbSrc *s, void *buf, int n)
+{
+    unsigned char *out = (unsigned char*)buf;
+    int produced = 0;
+    PbPlayer *p = s->owner;
+
+    while (produced < n) {
+        if (p && p->stop) return produced > 0 ? produced : -2;
+
+        if (s->prePos < s->preLen) {
+            int k = s->preLen - s->prePos;
+            if (k > n - produced) k = n - produced;
+            memcpy(out + produced, s->pre + s->prePos, (size_t)k);
+            s->prePos += k;
+            produced += k;
+            s->audioPos += k;
+            continue;
+        }
+
+        if (s->rawPos >= s->rawLen) {
+            int r = SrcFillRaw(s);
+            if (r < 0) return produced > 0 ? produced : -1;
+            if (r == 0) return produced;
+            continue;
+        }
+
+        if (s->metaInt == 0) {
+            int k = s->rawLen - s->rawPos;
+            if (k > n - produced) k = n - produced;
+            memcpy(out + produced, s->raw + s->rawPos, (size_t)k);
+            s->rawPos += k;
+            produced += k;
+            s->audioPos += k;
+            continue;
+        }
+
+        if (s->metaNeed > 0) {
+            int k = s->metaNeed;
+            if (k > s->rawLen - s->rawPos) k = s->rawLen - s->rawPos;
+            memcpy(s->meta + s->metaFill, s->raw + s->rawPos, (size_t)k);
+            s->metaFill += k;
+            s->metaNeed -= k;
+            s->rawPos += k;
+            if (s->metaNeed == 0) IcyHandleMeta(s);
+            continue;
+        }
+
+        if (s->metaWait) {
+            s->metaNeed = s->raw[s->rawPos++] * 16;
+            s->metaFill = 0;
+            s->metaWait = 0;
+            continue;
+        }
+
+        {
+            int k = s->metaInt - s->sinceMeta;
+            if (k > s->rawLen - s->rawPos) k = s->rawLen - s->rawPos;
+            if (k > n - produced) k = n - produced;
+            memcpy(out + produced, s->raw + s->rawPos, (size_t)k);
+            s->rawPos += k;
+            s->sinceMeta += k;
+            produced += k;
+            s->audioPos += k;
+            if (s->sinceMeta >= (int)s->metaInt) { s->sinceMeta = 0; s->metaWait = 1; }
+        }
+    }
+    return produced;
+}
+
+static int SrcReadFull(PbSrc *s, void *buf, int n)
+{
+    int total = 0;
+    while (total < n) {
+        int r = SrcRead(s, (char*)buf + total, n - total);
+        if (r < 0) return total > 0 ? total : r;
+        if (r == 0) break;
+        total += r;
+        if (s->owner->stop) break;
+    }
+    return total;
+}
+
+static int SrcSkip(PbSrc *s, long long n)
+{
+    char tmp[1024];
+    while (n > 0) {
+        int k = n > (long long)sizeof(tmp) ? (int)sizeof(tmp) : (int)n;
+        int r = SrcRead(s, tmp, k);
+        if (r <= 0) return 0;
+        n -= r;
+    }
+    return 1;
+}
+
+static int SrcPeek(PbSrc *s, unsigned char *out, int n)
+{
+    int got = 0;
+    while (got < n) {
+        int r = SrcRead(s, out + got, n - got);
+        if (r <= 0) break;
+        got += r;
+    }
+    if (got > (int)sizeof(s->pre)) got = (int)sizeof(s->pre);
+    memcpy(s->pre, out, (size_t)got);
+    s->prePos = 0;
+    s->preLen = got;
+    return got;
+}
+
+static int HttpQuery(HINTERNET h, const wchar_t *name, wchar_t *out, DWORD capChars)
+{
+    wchar_t nm[32];
+    DWORD sz = capChars * sizeof(wchar_t);
+    wcsncpy(nm, name, 31);
+    nm[31] = 0;
+    out[0] = 0;
+    return WinHttpQueryHeaders(h, WINHTTP_QUERY_CUSTOM, nm, out, &sz, NULL) ? 1 : 0;
+}
+
+static int SrcOpenHttp(PbSrc *s, const wchar_t *url)
+{
+    URL_COMPONENTS uc;
+    wchar_t host[256];
+    wchar_t path[2048];
+    DWORD code = 0, sz = sizeof(code);
+    DWORD zero = 0;
+    wchar_t val[256];
+    int plen, xlen;
+
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(url, 0, 0, &uc)) return 0;
+    if (uc.dwHostNameLength == 0 || uc.dwHostNameLength >= 256) return 0;
+
+    plen = (int)uc.dwUrlPathLength;
+    xlen = (int)uc.dwExtraInfoLength;
+    if (plen + xlen >= 2047) return 0;
+    wcsncpy(host, uc.lpszHostName, uc.dwHostNameLength);
+    host[uc.dwHostNameLength] = 0;
+    if (plen > 0) memcpy(path, uc.lpszUrlPath, (size_t)plen * sizeof(wchar_t));
+    if (xlen > 0) memcpy(path + plen, uc.lpszExtraInfo, (size_t)xlen * sizeof(wchar_t));
+    path[plen + xlen] = 0;
+    if (plen == 0) { path[0] = L'/'; path[1] = 0; }
+
+    s->hSes = WinHttpOpen(L"LiteTune/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s->hSes) goto fail;
+    WinHttpSetTimeouts(s->hSes, 8000, 8000, 8000, 8000);
+
+    s->hCon = WinHttpConnect(s->hSes, host, (INTERNET_PORT)uc.nPort, 0);
+    if (!s->hCon) goto fail;
+
+    s->hReq = WinHttpOpenRequest(s->hCon, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                 uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+    if (!s->hReq) goto fail;
+    WinHttpSetOption(s->hReq, WINHTTP_OPTION_DECOMPRESSION, &zero, sizeof(zero));
+
+    if (!WinHttpSendRequest(s->hReq, L"Icy-MetaData: 1\r\n", (DWORD)-1,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) goto fail;
+    if (!WinHttpReceiveResponse(s->hReq, NULL)) goto fail;
+
+    if (WinHttpQueryHeaders(s->hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            NULL, &code, &sz, NULL)) {
+        if (code < 200 || code >= 300) goto fail;
+    }
+
+    if (HttpQuery(s->hReq, L"icy-metaint", val, 256)) {
+        long v = wcstol(val, NULL, 10);
+        if (v > 0) s->metaInt = (DWORD)v;
+    }
+    s->isHttp = 1;
+    s->isFile = 0;
+
+    if (HttpQuery(s->hReq, L"icy-name", val, 256)) {
+        EnterCriticalSection(&s->owner->csMeta);
+        wcsncpy(s->owner->icyName, val, 127);
+        s->owner->icyName[127] = 0;
+        LeaveCriticalSection(&s->owner->csMeta);
+    }
+    if (HttpQuery(s->hReq, L"icy-description", val, 256)) {
+        EnterCriticalSection(&s->owner->csMeta);
+        wcsncpy(s->owner->icyDesc, val, 255);
+        s->owner->icyDesc[255] = 0;
+        LeaveCriticalSection(&s->owner->csMeta);
+    }
+    if (HttpQuery(s->hReq, L"icy-genre", val, 256)) {
+        EnterCriticalSection(&s->owner->csMeta);
+        wcsncpy(s->owner->icyGenre, val, 63);
+        s->owner->icyGenre[63] = 0;
+        LeaveCriticalSection(&s->owner->csMeta);
+    }
+    if (HttpQuery(s->hReq, L"icy-url", val, 256)) {
+        EnterCriticalSection(&s->owner->csMeta);
+        wcsncpy(s->owner->icyHome, val, 255);
+        s->owner->icyHome[255] = 0;
+        LeaveCriticalSection(&s->owner->csMeta);
+    }
+    if (HttpQuery(s->hReq, L"icy-br", val, 256)) {
+        long br = wcstol(val, NULL, 10);
+        if (br > 0) InterlockedExchange(&s->owner->kbps, (LONG)br);
+    }
+    return 1;
+
+fail:
+    if (s->hReq) { WinHttpCloseHandle(s->hReq); s->hReq = NULL; }
+    if (s->hCon) { WinHttpCloseHandle(s->hCon); s->hCon = NULL; }
+    if (s->hSes) { WinHttpCloseHandle(s->hSes); s->hSes = NULL; }
+    return 0;
+}
+
+static int SrcOpenFile(PbSrc *s, const wchar_t *path)
+{
+    LARGE_INTEGER li;
+    s->hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (s->hFile == INVALID_HANDLE_VALUE) { s->hFile = NULL; return 0; }
+    if (GetFileSizeEx(s->hFile, &li)) s->fileSize = li.QuadPart;
+    s->isHttp = 0;
+    s->isFile = 1;
+    return 1;
+}
+
+static int SrcOpen(PbSrc *s, const wchar_t *url)
+{
+    if (!url || !url[0]) return 0;
+    if (StartsWithNoCase(url, L"http://") || StartsWithNoCase(url, L"https://"))
+        return SrcOpenHttp(s, url);
+    return SrcOpenFile(s, url);
+}
+
+static void SrcClose(PbSrc *s)
+{
+    PbPlayer *p = s->owner;
+    if (s->hReq) {
+        HINTERNET req = s->hReq;
+        PVOID cur;
+        s->hReq = NULL;
+        cur = InterlockedCompareExchangePointer(&p->abortReq, NULL, (PVOID)req);
+        if (cur == (PVOID)req) WinHttpCloseHandle(req);
+    }
+    if (s->hCon) { WinHttpCloseHandle(s->hCon); s->hCon = NULL; }
+    if (s->hSes) { WinHttpCloseHandle(s->hSes); s->hSes = NULL; }
+    if (s->hFile) { CloseHandle(s->hFile); s->hFile = NULL; }
+}
+
+/* 计算本地文件“解码数据起点”，供 seek 使用 */
+static void SrcMarkContentStart(PbSrc *s)
+{
+    LARGE_INTEGER zero, pos;
+    s->audioPos = 0;
+    if (s->isHttp || !s->hFile) return;
+    zero.QuadPart = 0;
+    if (SetFilePointerEx(s->hFile, zero, &pos, FILE_CURRENT))
+        s->contentBase = pos.QuadPart - s->preLen;
+    else
+        s->contentBase = 0;
+}
+
+static int SkipId3(PbSrc *s)
+{
+    for (;;) {
+        unsigned char h[10];
+        long sz;
+        if (SrcPeek(s, h, 10) < 10) return 0;
+        if (!(h[0] == 'I' && h[1] == 'D' && h[2] == '3')) return 1;
+        sz = ((long)(h[6] & 0x7F) << 21) | ((long)(h[7] & 0x7F) << 14) |
+             ((long)(h[8] & 0x7F) << 7) | (long)(h[9] & 0x7F);
+        if (!SrcSkip(s, 10 + (long long)sz)) return 0;
+    }
+}
+
+static int DetectCodec(PbSrc *s)
+{
+    unsigned char h[10];
+    int n;
+    if (!SkipId3(s)) return -1;
+    n = SrcPeek(s, h, 10);
+    if (n < 2) return -1;
+    if (h[0] == 0xFF && (h[1] & 0xF6) == 0xF0) return PB_CODEC_AAC;
+    if (h[0] == 'O' && h[1] == 'g' && h[2] == 'g' && h[3] == 'S') return PB_CODEC_OGG;
+    if (h[0] == 0xFF && (h[1] & 0xE0) == 0xE0) return PB_CODEC_MP3;
+    if (n >= 4 && memcmp(h, "fLaC", 4) == 0) return PB_CODEC_FLAC;
+    if (n >= 4 && memcmp(h, "RIFF", 4) == 0) return PB_CODEC_WAV;
+    return PB_CODEC_OTHER;
+}
+
+/* ================= miniaudio 解码回调 ================= */
+static ma_result DecRead(ma_decoder *d, void *out, size_t bytes, size_t *got)
+{
+    PbSrc *s = (PbSrc*)d->pUserData;
+    int r = SrcReadFull(s, out, (int)bytes);
+    if (r < 0) { *got = 0; return MA_ERROR; }
+    *got = (size_t)r;
+    return r == 0 ? MA_AT_END : MA_SUCCESS;
+}
+
+static ma_result DecSeek(ma_decoder *d, ma_int64 offset, ma_seek_origin origin)
+{
+    PbSrc *s = (PbSrc*)d->pUserData;
+    long long pos;
+    LARGE_INTEGER li;
+    if (!s->isFile || !s->hFile) {
+        /* 直播流不能真正回跳：格式探测只要求“回到起点/当前位置”成功，
+         * 跳过 ID3 的前向 seek 用读取丢弃实现；其余一律不支持。 */
+        if (!s->isHttp) return MA_ERROR;
+        if (offset == 0 && (origin == ma_seek_origin_start || origin == ma_seek_origin_current))
+            return MA_SUCCESS;
+        if (origin == ma_seek_origin_current && offset > 0) {
+            unsigned char tmp[512];
+            long long left = (long long)offset;
+            while (left > 0) {
+                int k = left > (long long)sizeof(tmp) ? (int)sizeof(tmp) : (int)left;
+                int r = SrcReadFull(s, tmp, k);
+                if (r <= 0) return MA_ERROR;
+                left -= r;
+            }
+            return MA_SUCCESS;
+        }
+        return MA_ERROR;
+    }
+    if (origin == ma_seek_origin_start) pos = (long long)offset;
+    else if (origin == ma_seek_origin_current) pos = s->audioPos + (long long)offset;
+    else pos = (s->fileSize - s->contentBase) + (long long)offset;
+    if (pos < 0) return MA_ERROR;
+    li.QuadPart = (LONGLONG)(s->contentBase + pos);
+    if (!SetFilePointerEx(s->hFile, li, NULL, FILE_BEGIN)) return MA_ERROR;
+    s->rawPos = s->rawLen = 0;
+    s->prePos = s->preLen = 0;
+    s->audioPos = pos;
+    s->sinceMeta = 0;
+    s->metaNeed = 0;
+    s->metaWait = 0;
+    return MA_SUCCESS;
+}
+
+/* ================= ADTS 切帧 ================= */
+typedef struct { unsigned char buf[PB_FRAME_CAP * 2]; int len; } AacBuf;
+
+/* 返回帧字节数；0=EOF；-1=错误；-2=中止 */
+static int AacFrame(PbSrc *s, AacBuf *a, unsigned char *out, int cap)
+{
+    for (;;) {
+        int i, len;
+        if (s->owner->stop) return -2;
+        if (a->len < 7) {
+            int r = SrcRead(s, a->buf + a->len, (int)sizeof(a->buf) - a->len);
+            if (r < 0) return -1;
+            if (r == 0) return 0;
+            a->len += r;
+            continue;
+        }
+        i = 0;
+        while (i + 1 < a->len && !(a->buf[i] == 0xFF && (a->buf[i + 1] & 0xF6) == 0xF0)) i++;
+        if (i + 1 >= a->len) { a->len = 0; continue; }
+        if (i > 0) {
+            memmove(a->buf, a->buf + i, (size_t)(a->len - i));
+            a->len -= i;
+            continue;
+        }
+        if (a->len < 7) continue;
+        len = ((a->buf[3] & 3) << 11) | (a->buf[4] << 3) | ((a->buf[5] & 0xE0) >> 5);
+        if (len < 7 || len > cap) {
+            memmove(a->buf, a->buf + 1, (size_t)(a->len - 1));
+            a->len--;
+            continue;
+        }
+        while (a->len < len) {
+            int r = SrcRead(s, a->buf + a->len, (int)sizeof(a->buf) - a->len);
+            if (r < 0) return -1;
+            if (r == 0) return 0;
+            a->len += r;
+        }
+        memcpy(out, a->buf, (size_t)len);
+        memmove(a->buf, a->buf + len, (size_t)(a->len - len));
+        a->len -= len;
+        return len;
+    }
+}
+
+/* ================= 一次性播放会话 ================= */
+static void SetFormatInfo(PbPlayer *p, int rate, int ch, int kbps, const wchar_t *codec)
+{
+    InterlockedExchange(&p->srcRate, rate);
+    InterlockedExchange(&p->srcCh, ch);
+    InterlockedExchange(&p->kbps, kbps);
+    EnterCriticalSection(&p->csMeta);
+    if (codec) {
+        wcsncpy(p->codec, codec, 15);
+        p->codec[15] = 0;
+    }
+    LeaveCriticalSection(&p->csMeta);
+    PbEmit(p, PB_EV_FORMAT, rate, ch);
+}
+
+static int PumpSession(PbPlayer *p)
+{
+    PbSrc s;
+    Wsola ws;
+    short *pcmIn = NULL;
+    short *stereo = NULL;
+    unsigned char *frame = NULL;
+    ma_decoder dec;
+    int decInited = 0;
+    NeAACDecHandle aac = NULL;
+    AacBuf *ab = NULL;
+    int codec;
+    int sess = SESS_FATAL;
+    long long durFrames = 0;
+    int kbps = 0;
+
+    memset(&s, 0, sizeof(s));
+    memset(&ws, 0, sizeof(ws));
+    memset(&dec, 0, sizeof(dec));
+    s.owner = p;
+
+    if (!SrcOpen(&s, p->url)) {
+        if (p->isRadio && !p->stop) { SrcClose(&s); return SESS_RETRY; }
+        if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_OPEN, 0);
+        SrcClose(&s);
+        return SESS_FATAL;
+    }
+    InterlockedExchangePointer(&p->abortReq, (PVOID)s.hReq);
+
+    codec = DetectCodec(&s);
+    if (codec < 0 || codec == PB_CODEC_OGG) {
+        /* OGG 目前未编入 stb_vorbis，先按不支持处理 */
+        SrcClose(&s);
+        if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+        return SESS_FATAL;
+    }
+    SrcMarkContentStart(&s);
+
+    pcmIn = (short*)malloc(4096 * 8 * sizeof(short));
+    stereo = (short*)malloc(4096 * 2 * sizeof(short));
+    frame = (unsigned char*)malloc(PB_FRAME_CAP);
+    if (!pcmIn || !stereo || !frame) { SrcClose(&s); free(pcmIn); free(stereo); free(frame); return SESS_FATAL; }
+
+    p->curRate = InterlockedCompareExchange(&p->rate, 0, 0);
+
+    if (codec == PB_CODEC_AAC) {
+        NeAACDecConfigurationPtr cfg;
+        unsigned long sr = 0;
+        unsigned char chs = 0;
+        long consumed;
+        int fl, i;
+
+        ab = (AacBuf*)calloc(1, sizeof(*ab));
+        aac = NeAACDecOpen();
+        if (!ab || !aac) goto cleanup;
+        cfg = NeAACDecGetCurrentConfiguration(aac);
+        if (cfg) {
+            cfg->outputFormat = FAAD_FMT_16BIT;
+            cfg->dontUpSampleImplicitSBR = 0;
+            NeAACDecSetConfiguration(aac, cfg);
+        }
+
+        /* 先读到第一帧，完成初始化并拿到真实采样率 */
+        fl = AacFrame(&s, ab, frame, PB_FRAME_CAP);
+        if (fl <= 0) {
+            if (p->isRadio && !p->stop) { sess = SESS_RETRY; goto cleanup; }
+            if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+            goto cleanup;
+        }
+        consumed = NeAACDecInit(aac, frame, (unsigned long)fl, &sr, &chs);
+        if (consumed < 0) {
+            if (p->isRadio && !p->stop) { sess = SESS_RETRY; goto cleanup; }
+            if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+            goto cleanup;
+        }
+
+        /* 首帧解码成功后才建音频设备（SBR 会让采样率翻倍）。
+         * 开头几帧可能是脏数据，最多尝试 50 帧。 */
+        {
+            int gotOne = 0;
+            int firstLen = (consumed >= 0 && consumed < fl) ? fl - (int)consumed : 0;
+
+            for (i = 0; i < 50 && !gotOne; i++) {
+                NeAACDecFrameInfo fi;
+                void *outp;
+                unsigned char *buf;
+                unsigned long blen;
+                int fr, rate, ch;
+
+                if (p->stop) break;
+                if (i == 0) {
+                    buf = frame + consumed;
+                    blen = (unsigned long)firstLen;
+                } else {
+                    int fl2 = AacFrame(&s, ab, frame, PB_FRAME_CAP);
+                    if (fl2 <= 0) break;
+                    buf = frame;
+                    blen = (unsigned long)fl2;
+                }
+                if (blen == 0) continue;
+                memset(&fi, 0, sizeof(fi));
+                outp = NeAACDecDecode(aac, &fi, buf, blen);
+                if (fi.error || !outp || !fi.samples || !fi.channels) continue;
+
+                fr = (int)(fi.samples / fi.channels);
+                rate = (int)(fi.samplerate ? fi.samplerate : sr);
+                ch = (int)fi.channels;
+                ToStereo((const short*)outp, fr, ch, stereo);
+                if (!DeviceEnsure(p, rate)) {
+                    PbEmit(p, PB_EV_ERROR, PB_ERR_DEVICE, 0);
+                    break;
+                }
+                SetFormatInfo(p, rate, ch, (int)p->kbps,
+                              fi.sbr ? L"HE-AAC" : L"AAC");
+                if (!WsolaPush(p, &ws, stereo, fr)) break;
+                UpdateBuffer(p);
+                gotOne = 1;
+            }
+            if (!gotOne) {
+                if (!p->stop) {
+                    if (p->isRadio) sess = SESS_RETRY;
+                    else PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                }
+                goto cleanup;
+            }
+            PbEmit(p, PB_EV_OPENED, 0, 0);
+        }
+
+        {
+            int errCount = 0;
+            for (;;) {
+                NeAACDecFrameInfo fi;
+                void *outp;
+                int fr, ch;
+                int fl2;
+
+                if (p->stop) { sess = SESS_FATAL; break; }
+                if (p->paused) { Sleep(20); continue; }
+
+                fl2 = AacFrame(&s, ab, frame, PB_FRAME_CAP);
+                if (fl2 == -2) { sess = SESS_FATAL; break; }
+                if (fl2 < 0) { sess = p->isRadio ? SESS_RETRY : SESS_FATAL; break; }
+                if (fl2 == 0) { sess = p->isRadio ? SESS_RETRY : SESS_END; break; }
+
+                memset(&fi, 0, sizeof(fi));
+                outp = NeAACDecDecode(aac, &fi, frame, (unsigned long)fl2);
+                if (fi.error || !outp || !fi.samples || !fi.channels) {
+                    if (++errCount > 60) {
+                        if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                        sess = SESS_FATAL;
+                        break;
+                    }
+                    continue;
+                }
+                errCount = 0;
+                fr = (int)(fi.samples / fi.channels);
+                ch = (int)fi.channels;
+                if (fi.samplerate && (int)fi.samplerate != (int)p->srcRate) {
+                    if (!DeviceEnsure(p, (int)fi.samplerate)) {
+                        PbEmit(p, PB_EV_ERROR, PB_ERR_DEVICE, 0);
+                        sess = SESS_FATAL;
+                        break;
+                    }
+                    SetFormatInfo(p, (int)fi.samplerate, ch, (int)p->kbps,
+                                  fi.sbr ? L"HE-AAC" : L"AAC");
+                }
+                ToStereo((const short*)outp, fr, ch, stereo);
+                if (!WsolaPush(p, &ws, stereo, fr)) { sess = SESS_FATAL; break; }
+                UpdateBuffer(p);
+            }
+        }
+    } else {
+        ma_decoder_config dcfg;
+        ma_format fmt;
+        ma_uint32 ch = 2, rate = 0;
+        const wchar_t *cname = L"MP3";
+
+        dcfg = ma_decoder_config_init(ma_format_s16, 0, 0);
+        if (codec == PB_CODEC_MP3) dcfg.encodingFormat = ma_encoding_format_mp3;
+        {
+            /* 始终给 onSeek：miniaudio 在探测失败路径上会无条件调用它，
+             * 传 NULL 会直接崩溃（其已知缺陷），直播用上面的兼容实现。 */
+            ma_result ir = ma_decoder_init(DecRead, DecSeek, &s, &dcfg, &dec);
+            if (ir != MA_SUCCESS) {
+                if (p->isRadio && !p->stop) { sess = SESS_RETRY; goto cleanup; }
+                if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                goto cleanup;
+            }
+        }
+        decInited = 1;
+        if (ma_decoder_get_data_format(&dec, &fmt, &ch, &rate, NULL, 0) != MA_SUCCESS || rate == 0) {
+            if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+            goto cleanup;
+        }
+        if (codec == PB_CODEC_FLAC) cname = L"FLAC";
+        else if (codec == PB_CODEC_WAV) cname = L"WAV";
+
+        if (!p->isRadio) {
+            ma_uint64 lenFrames = 0;
+            if (ma_decoder_get_length_in_pcm_frames(&dec, &lenFrames) == MA_SUCCESS &&
+                lenFrames > 0) {
+                durFrames = (long long)lenFrames;
+                {
+                    long long ms = durFrames * 1000 / (long long)rate;
+                    if (ms > 0 && ms < 0x7FFFFFFF) InterlockedExchange(&p->durMs, (LONG)ms);
+                    if (s.fileSize > 0 && ms > 0)
+                        kbps = (int)((double)s.fileSize * 8.0 / ((double)ms / 1000.0) / 1000.0);
+                }
+            }
+        }
+        if (!DeviceEnsure(p, (int)rate)) {
+            PbEmit(p, PB_EV_ERROR, PB_ERR_DEVICE, 0);
+            goto cleanup;
+        }
+        SetFormatInfo(p, (int)rate, (int)ch, kbps > 0 ? kbps : (int)p->kbps, cname);
+        PbEmit(p, PB_EV_OPENED, (long long)p->durMs, 0);
+
+        for (;;) {
+            ma_uint64 got = 0;
+            ma_result mr;
+
+            if (p->stop) { sess = SESS_FATAL; break; }
+
+            /* 倍速变化：把已播内容折算进 seek 基准，进度不跳变 */
+            {
+                LONG r = InterlockedCompareExchange(&p->rate, 0, 0);
+                if (r != p->curRate) {
+                    LONG64 played = InterlockedCompareExchange64(&p->playedFrames, 0, 0);
+                    p->seekBaseFrames = p->seekBaseFrames + played * p->curRate / 100;
+                    InterlockedExchange64(&p->playedFrames, 0);
+                    p->curRate = r;
+                }
+            }
+
+            /* seek 请求 */
+            if (InterlockedExchange(&p->seekReq, 0)) {
+                long long ms = (LONG)InterlockedCompareExchange(&p->seekMs, 0, 0);
+                long long tf = ms * (long long)p->srcRate / 1000;
+                ma_uint64 total = 0;
+                ma_decoder_get_length_in_pcm_frames(&dec, &total);
+                if (total > 0 && (ma_uint64)tf > total) tf = (long long)total;
+                if (ma_decoder_seek_to_pcm_frame(&dec, (ma_uint64)tf) == MA_SUCCESS) {
+                    ClearRing(p);
+                    WsolaReset(&ws, tf);
+                    p->seekBaseFrames = tf;
+                    InterlockedExchange64(&p->playedFrames, 0);
+                    InterlockedExchange(&p->posMs, (LONG)ms);
+                    InterlockedExchange(&p->eof, 0);
+                    InterlockedExchange(&p->ready, 0);
+                    InterlockedExchange(&p->lastBufPct, -1);
+                }
+            }
+
+            if (p->paused) { Sleep(20); continue; }
+
+            mr = ma_decoder_read_pcm_frames(&dec, pcmIn, PB_MP3_CHUNK, &got);
+            if (got > 0) {
+                ToStereo(pcmIn, (int)got, (int)ch, stereo);
+                if (!WsolaPush(p, &ws, stereo, (int)got)) { sess = SESS_FATAL; break; }
+                UpdateBuffer(p);
+            }
+            if (mr == MA_AT_END || got == 0) {
+                sess = p->isRadio ? SESS_RETRY : SESS_END;
+                break;
+            }
+            if (mr != MA_SUCCESS) {
+                sess = p->isRadio ? SESS_RETRY : SESS_FATAL;
+                if (!p->isRadio && !p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                break;
+            }
+        }
+    }
+
+cleanup:
+    WsolaFree(&ws);
+    if (aac) NeAACDecClose(aac);
+    free(ab);
+    if (decInited) ma_decoder_uninit(&dec);
+    SrcClose(&s);
+    free(pcmIn);
+    free(stereo);
+    free(frame);
+    return sess;
+}
+
+static void DrainAndEnd(PbPlayer *p)
+{
+    InterlockedExchange(&p->eof, 1);
+    if (p->ringFill > 0 && !p->ready) {
+        InterlockedExchange(&p->ready, 1);
+        PbEmit(p, PB_EV_PLAYING, 0, 0);
+    }
+    while (!p->stop && p->ringFill > 0) Sleep(20);
+    if (!p->stop) PbEmit(p, PB_EV_ENDED, 0, 0);
+}
+
+static DWORD WINAPI PumpThread(LPVOID param)
+{
+    PbPlayer *p = (PbPlayer*)param;
+    int attempt = 0;
+
+    for (;;) {
+        int r = PumpSession(p);
+        if (r == SESS_END) { DrainAndEnd(p); break; }
+        if (r != SESS_RETRY || p->stop) break;
+        attempt++;
+        if (p->maxTries > 0 && attempt > p->maxTries) {
+            if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_OPEN, 0);
+            break;
+        }
+        PbEmit(p, PB_EV_RECONNECT, attempt, 0);
+        if (!SleepAbort(p, p->reconnectDelayMs)) break;
+        ClearRing(p);   /* 丢掉断线前残留的旧音频 */
+        InterlockedExchange(&p->ready, 0);
+        InterlockedExchange(&p->eof, 0);
+        InterlockedExchange(&p->lastBufPct, -1);
+    }
+
+    InterlockedExchange(&p->closed, 1);
+    if (p->devInited) { ma_device_uninit(&p->dev); p->devInited = 0; }
+    {
+        HANDLE th = (HANDLE)InterlockedExchangePointer(&p->th, NULL);
+        if (th) CloseHandle(th);
+    }
+    PbUnref(p);
+    return 0;
+}
+
+/* ================= 生命周期 ================= */
+static void PbUnref(PbPlayer *p)
+{
+    if (InterlockedDecrement(&p->refs) != 0) return;
+    if (p->hData) CloseHandle(p->hData);
+    if (p->hSpace) CloseHandle(p->hSpace);
+    {
+        HANDLE th = (HANDLE)InterlockedExchangePointer(&p->th, NULL);
+        if (th) CloseHandle(th);
+    }
+    DeleteCriticalSection(&p->cs);
+    DeleteCriticalSection(&p->csMeta);
+    free(p->ring);
+    free(p->url);
+    free(p);
+}
+
+PbPlayer *PbCreate(PbEventCb cb, void *user)
+{
+    PbPlayer *p = (PbPlayer*)calloc(1, sizeof(PbPlayer));
+    if (!p) return NULL;
+    p->cb = cb;
+    p->user = user ? user : p;   /* 默认把 player 自身交给回调，便于识别旧实例事件 */
+    p->refs = 1;
+    p->vol = 100;
+    p->rate = 100;
+    p->curRate = 100;
+    p->lastBufPct = -1;
+    p->reconnectDelayMs = 2000;
+    p->maxTries = 0;
+    InitializeCriticalSection(&p->cs);
+    InitializeCriticalSection(&p->csMeta);
+    p->hData = CreateEventW(NULL, FALSE, FALSE, NULL);
+    p->hSpace = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!p->hData || !p->hSpace) {
+        if (p->hData) CloseHandle(p->hData);
+        if (p->hSpace) CloseHandle(p->hSpace);
+        DeleteCriticalSection(&p->cs);
+        DeleteCriticalSection(&p->csMeta);
+        free(p);
+        return NULL;
+    }
+    return p;
+}
+
+void PbDestroy(PbPlayer *p)
+{
+    PVOID req;
+    if (!p) return;
+    InterlockedExchange(&p->closed, 1);
+    InterlockedExchange(&p->stop, 1);
+    req = InterlockedExchangePointer(&p->abortReq, NULL);
+    if (req) WinHttpCloseHandle((HINTERNET)req);
+    if (p->hData) SetEvent(p->hData);
+    if (p->hSpace) SetEvent(p->hSpace);
+    PbUnref(p);
+}
+
+int PbOpen(PbPlayer *p, const wchar_t *url, int isRadio)
+{
+    if (!p || !url || !url[0]) return -1;
+    if (p->th) return -1;
+    p->url = _wcsdup(url);
+    if (!p->url) return -1;
+    p->isRadio = isRadio ? 1 : 0;
+    if (p->prebufMs <= 0)
+        p->prebufMs = p->isRadio ? PB_PREBUF_RADIO_MS : PB_PREBUF_FILE_MS;
+    InterlockedIncrement(&p->refs);
+    p->th = CreateThread(NULL, 0, PumpThread, p, 0, NULL);
+    if (!p->th) {
+        InterlockedDecrement(&p->refs);
+        return -1;
+    }
+    return 0;
+}
+
+/* ================= 控制 ================= */
+void PbSetPaused(PbPlayer *p, int paused)
+{
+    LONG v;
+    if (!p) return;
+    v = paused ? 1 : 0;
+    if (InterlockedExchange(&p->paused, v) != v)
+        PbEmit(p, v ? PB_EV_PAUSED : PB_EV_PLAYING, 0, 0);
+}
+
+void PbSeekMs(PbPlayer *p, long long ms)
+{
+    if (!p || ms < 0) return;
+    if (ms > 0x7FFFFFFFLL) ms = 0x7FFFFFFFLL;
+    InterlockedExchange(&p->seekMs, (LONG)ms);
+    InterlockedExchange(&p->seekReq, 1);
+    ClearRing(p);
+}
+
+void PbSetRate(PbPlayer *p, int percent)
+{
+    if (!p) return;
+    if (percent < 50) percent = 50;
+    if (percent > 300) percent = 300;
+    InterlockedExchange(&p->rate, (LONG)percent);
+}
+
+void PbSetVolume(PbPlayer *p, int percent)
+{
+    if (!p) return;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    InterlockedExchange(&p->vol, (LONG)percent);
+}
+
+void PbSetMute(PbPlayer *p, int mute)
+{
+    if (!p) return;
+    InterlockedExchange(&p->mute, mute ? 1 : 0);
+}
+
+void PbSetPcmSink(PbPlayer *p, PbPcmFn fn, void *user)
+{
+    if (!p) return;
+    p->pcmSink = fn;
+    p->pcmUser = user;
+}
+
+void PbSetBufferMs(PbPlayer *p, int ms)
+{
+    if (!p) return;
+    if (ms > 0 && ms < 30000) p->prebufMs = ms;
+}
+
+void PbSetReconnect(PbPlayer *p, int delayMs, int maxTries)
+{
+    if (!p) return;
+    if (delayMs < 0) delayMs = 0;
+    if (delayMs > 60000) delayMs = 60000;
+    if (maxTries < 0) maxTries = 0;
+    p->reconnectDelayMs = delayMs;
+    p->maxTries = maxTries;
+}
+
+/* ================= 查询 ================= */
+long long PbGetPosMs(PbPlayer *p)
+{
+    return p ? (long long)p->posMs : 0;
+}
+
+long long PbGetDurMs(PbPlayer *p)
+{
+    return p ? (long long)p->durMs : 0;
+}
+
+int PbGetBuffering(PbPlayer *p)
+{
+    LONG v;
+    if (!p) return 0;
+    if (p->ready) return 100;
+    v = p->lastBufPct;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    return (int)v;
+}
+
+void PbGetFormat(PbPlayer *p, int *rate, int *ch, int *kbps,
+                 wchar_t *codec, int codecCap)
+{
+    if (!p) return;
+    if (rate) *rate = (int)p->srcRate;
+    if (ch) *ch = (int)p->srcCh;
+    if (kbps) *kbps = (int)p->kbps;
+    if (codec && codecCap > 0) {
+        EnterCriticalSection(&p->csMeta);
+        wcsncpy(codec, p->codec, (size_t)codecCap - 1);
+        codec[codecCap - 1] = 0;
+        LeaveCriticalSection(&p->csMeta);
+    }
+}
+
+int PbGetIcyTitle(PbPlayer *p, wchar_t *out, int cap)
+{
+    if (!p || !out || cap <= 0) return 0;
+    EnterCriticalSection(&p->csMeta);
+    wcsncpy(out, p->icyTitle, (size_t)cap - 1);
+    out[cap - 1] = 0;
+    LeaveCriticalSection(&p->csMeta);
+    return out[0] ? 1 : 0;
+}
+
+int PbGetIcyName(PbPlayer *p, wchar_t *out, int cap)
+{
+    if (!p || !out || cap <= 0) return 0;
+    EnterCriticalSection(&p->csMeta);
+    wcsncpy(out, p->icyName, (size_t)cap - 1);
+    out[cap - 1] = 0;
+    LeaveCriticalSection(&p->csMeta);
+    return out[0] ? 1 : 0;
+}
+
+void PbGetIcyInfo(PbPlayer *p, PbIcyInfo *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!p) return;
+    EnterCriticalSection(&p->csMeta);
+    wcsncpy(out->name, p->icyName, 127);
+    wcsncpy(out->desc, p->icyDesc, 255);
+    wcsncpy(out->genre, p->icyGenre, 63);
+    wcsncpy(out->home, p->icyHome, 255);
+    LeaveCriticalSection(&p->csMeta);
 }
 
