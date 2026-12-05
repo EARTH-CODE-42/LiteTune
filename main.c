@@ -519,7 +519,7 @@ static int  g_playPod = -1;         /* 正在播放的播客下标（哨兵 g_po
 static int  g_playEp  = -1;         /* 正在播放的剧集下标，独立于列表选中行 */
 static wchar_t *g_playUrl = NULL;   /* 当前请求播放的音频 URL */
 static long long g_dur100ns = 0;
-static int  g_posSec = 0, g_durSec = 0;  /* 500ms 定时器缓存的进度（秒），供手机 /status 读 */
+static int  g_posSec = 0, g_durSec = 0;  /* 100ms 定时器缓存的进度（秒），供手机 /status 读 */
 static int  g_pbHasPlayer = 0;      /* UI 侧：已投递播放且未 STOP */
 static PbPlayer * volatile g_pbPlayer = NULL;   /* 当前自建引擎实例；停止即置空 */
 
@@ -8938,7 +8938,7 @@ static void LoadSubForCurTab(void)
     }
 }
 
-static void ShowEpisodeDetail(int podIdx, int epIdx)
+static void ShowEpisodeDetailEx(int podIdx, int epIdx, int loadSub)
 {
     static wchar_t buf[32768];
     size_t pos = 0;
@@ -8966,9 +8966,52 @@ static void ShowEpisodeDetail(int podIdx, int epIdx)
                     e->localFile ? tr(TR_F_LOCALFILE) : tr(TR_F_LINK), e->url);
     SetWindowTextW(g_editDesc, buf);
 
-    /* 按当前 tab 加载该集字幕/章节（异步，简介 tab 不加载） */
-    LoadSubForCurTab();
-    SubRefreshUI();
+    /* 按当前 tab 加载该集字幕/章节（仅选中/切集时，时长刷新不重复下载） */
+    if (loadSub) {
+        LoadSubForCurTab();
+        SubRefreshUI();
+    }
+}
+
+static void ShowEpisodeDetail(int podIdx, int epIdx)
+{
+    ShowEpisodeDetailEx(podIdx, epIdx, 1);
+}
+
+/* 解码器得到实测时长后，播放条、简介和列表统一使用同一口径。 */
+static void SyncPlayingDuration(long long d100ns)
+{
+    Podcast *p;
+    Episode *e;
+    LVITEMW li;
+    wchar_t dur[16];
+    int sec, row;
+
+    if (d100ns <= 0) return;
+    g_dur100ns = d100ns;
+    if (g_playPod == g_podCount) p = &g_cachePod;
+    else if (g_playPod >= 0 && g_playPod < g_podCount) p = &g_pods[g_playPod];
+    else return;
+    if (g_playEp < 0 || g_playEp >= p->epCount) return;
+    e = &p->eps[g_playEp];
+    sec = (int)(d100ns / 10000000);
+    if (sec <= 0 || e->durationSec == sec) return;
+    e->durationSec = sec;
+
+    if ((g_viewCached && g_playPod == g_podCount) ||
+        (!g_viewCached && g_playPod == g_curPod)) {
+        row = RowOfEpIdx(g_playEp);
+        if (row >= 0) {
+            FmtTime(sec, dur, 16);
+            ZeroMemory(&li, sizeof(li));
+            li.iItem = row;
+            li.iSubItem = 2;
+            li.pszText = dur;
+            SendMessageW(g_listEp, LVM_SETITEMW, 0, (LPARAM)&li);
+        }
+    }
+    if (g_curPod == g_playPod && g_curEp == g_playEp)
+        ShowEpisodeDetailEx(g_playPod, g_playEp, 0);
 }
 
 /* “已缓存”虚拟行被选中：扫描缓存目录，换成 播客/标题/时长 列 */
@@ -12271,12 +12314,12 @@ static void SubRefreshUI(void)
     SubUpdateBar();
 }
 
-/* 播放进度联动：根据当前秒数更新高亮字幕（由 500ms 定时器调用） */
+/* 播放进度联动：根据当前秒数更新高亮字幕（由 100ms 定时器调用） */
 static void SubTick(double sec)
 {
     /* 刚手动跳到某条字幕时，播放器位置可能还是旧值（seek 异步生效），
      * 此时若按位置重算，会把 g_subCurIdx 拉回旧条目，导致下一次滚轮从错位置起算 */
-    if (GetTickCount() - g_subSeekTick < 700) return;
+    if (GetTickCount() - g_subSeekTick < 250) return;
     int idx = SubCueIndexAt(sec);
     if (idx != g_subCurIdx) {
         g_subCurIdx = idx;
@@ -15402,7 +15445,7 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
         g_playState = 1;
         InvalidateRect(g_btnPlay, NULL, TRUE);
         UpdateThumbbarPlayPause();
-        if (d > 0) g_dur100ns = d * 10000LL;
+        if (d > 0) SyncPlayingDuration(d * 10000LL);
         /* 续播记忆：开播后跳到上次退出的位置（一次性）；电台直播不 seek */
         if (g_radioPlayIdx < 0 && g_resumeSeek100ns > 0) {
             long long t = g_resumeSeek100ns;
@@ -15783,7 +15826,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SubclassForFontWheel(g_btnSubOn);
         SubclassForFontWheel(g_listSub);
 
-        SetTimer(hwnd, 1, 500, NULL);
+        SetTimer(hwnd, 1, 100, NULL);   /* 进度与字幕跟随：避免 500ms 的可见滞后 */
         SetTimer(hwnd, 5, 150, NULL);   /* 简介折叠按钮的悬停探测 */
 
         /* 媒体键（全局热键）：播放/暂停、停止、上一曲、下一曲。
@@ -18075,8 +18118,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
 
 /* ================= 可调参数 ================= */
 #define PB_PREBUF_RADIO_MS 2000   /* 电台预缓冲 */
-#define PB_PREBUF_FILE_MS  400    /* 本地文件预缓冲 */
-#define PB_RING_MS         5000   /* 环形缓冲容量 */
+#define PB_PREBUF_FILE_MS  120    /* 本地文件预缓冲 */
+#define PB_RING_RADIO_MS   5000   /* 电台环形缓冲容量 */
+#define PB_RING_FILE_MS    400    /* 本地文件只需短缓冲，控制操作延迟 */
+#define PB_MP3_SEEK_POINTS 2048   /* 本地 MP3 跳转索引，避免逐帧扫描 */
 #define PB_MP3_CHUNK       2048   /* 每次解码请求的帧数 */
 #define PB_FRAME_CAP       8192   /* 单个 ADTS 帧上限 */
 #define PB_SRC_RAW         65536  /* HTTP/文件原始读缓冲 */
@@ -18106,6 +18151,7 @@ struct PbPlayer {
     volatile LONG mute;
     volatile LONG seekReq;
     volatile LONG seekMs;
+    volatile LONG canSeek;       /* 本地且解码器支持随机定位 */
     int       isRadio;
     wchar_t  *url;
     int       prebufMs;
@@ -18272,6 +18318,8 @@ static int RingWrite(PbPlayer *p, const short *frames, int n)
     while (done < n) {
         int chunk = 0;
         if (p->stop || !p->ring || p->ringCap <= 0) return 0;
+        /* seek 会清空本次输出；先退出写入，暂停时也不能卡在满缓冲里 */
+        if (p->seekReq) return 1;
         EnterCriticalSection(&p->cs);
         chunk = n - done;
         if (chunk > p->ringCap - p->ringFill) chunk = p->ringCap - p->ringFill;
@@ -18361,7 +18409,7 @@ static int DeviceEnsure(PbPlayer *p, int rate)
     }
 
     {
-        int cap = rate * PB_RING_MS / 1000;
+        int cap = rate * (p->isRadio ? PB_RING_RADIO_MS : PB_RING_FILE_MS) / 1000;
         if (cap != p->ringCap) {
             short *nr = (short*)realloc(p->ring, (size_t)cap * 2 * sizeof(short));
             if (!nr) return 0;
@@ -18499,6 +18547,7 @@ static int WsolaProcess(PbPlayer *p, Wsola *w)
         int d = 0, off;
         const short *seg;
         if (p->stop) return 0;
+        if (p->seekReq) return 1;   /* 旧位置的 WSOLA 状态随 seek 一起重置 */
         if (w->bufAbs + w->inLen < w->posAbs + WS_N + WS_S) break;
         if (w->tailValid && rate != 100) d = WsolaBestOffset(w);
         off = (int)(w->posAbs + d - w->bufAbs);
@@ -18516,6 +18565,7 @@ static int WsolaProcess(PbPlayer *p, Wsola *w)
             w->acc[i * 2 + 1] = (short)r;
         }
         if (!RingWrite(p, w->acc, WS_O)) return 0;
+        if (p->seekReq) return 1;
         /* 必须在写入过程中推进预缓冲状态：否则缓冲满而设备尚未开闸会互相等待 */
         UpdateBuffer(p);
         memmove(w->acc, w->acc + WS_O * 2, (size_t)WS_O * 2 * sizeof(short));
@@ -18868,7 +18918,10 @@ static void SrcMarkContentStart(PbSrc *s)
     if (s->isHttp || !s->hFile) return;
     zero.QuadPart = 0;
     if (SetFilePointerEx(s->hFile, zero, &pos, FILE_CURRENT))
-        s->contentBase = pos.QuadPart - s->preLen;
+        /* 文件指针在原始读缓冲末尾；逻辑音频起点还要扣除尚未交付的
+         * raw 和探测回推 pre，否则 decoder 回起点会跳过最多 64 KB。 */
+        s->contentBase = pos.QuadPart - (s->rawLen - s->rawPos)
+                                      - (s->preLen - s->prePos);
     else
         s->contentBase = 0;
 }
@@ -19046,6 +19099,8 @@ static int PumpSession(PbPlayer *p)
         return SESS_FATAL;
     }
     SrcMarkContentStart(&s);
+    InterlockedExchange(&p->canSeek,
+        (!p->isRadio && codec != PB_CODEC_AAC && codec != PB_CODEC_OGG) ? 1 : 0);
 
     pcmIn = (short*)malloc(4096 * 8 * sizeof(short));
     stereo = (short*)malloc(4096 * 2 * sizeof(short));
@@ -19187,7 +19242,11 @@ static int PumpSession(PbPlayer *p)
         const wchar_t *cname = L"MP3";
 
         dcfg = ma_decoder_config_init(ma_format_s16, 0, 0);
-        if (codec == PB_CODEC_MP3) dcfg.encodingFormat = ma_encoding_format_mp3;
+        if (codec == PB_CODEC_MP3) {
+            dcfg.encodingFormat = ma_encoding_format_mp3;
+            /* dr_mp3 缺省会按 PCM 逐帧扫描，目标越靠后越慢。 */
+            if (!p->isRadio) dcfg.seekPointCount = PB_MP3_SEEK_POINTS;
+        }
         {
             /* 始终给 onSeek：miniaudio 在探测失败路径上会无条件调用它，
              * 传 NULL 会直接崩溃（其已知缺陷），直播用上面的兼容实现。 */
@@ -19425,19 +19484,28 @@ void PbSetPaused(PbPlayer *p, int paused)
 
 void PbSeekMs(PbPlayer *p, long long ms)
 {
-    if (!p || ms < 0) return;
+    if (!p || ms < 0 || !p->canSeek) return;
     if (ms > 0x7FFFFFFFLL) ms = 0x7FFFFFFFLL;
+    /* 立即停掉旧缓冲，UI/字幕也先跟随目标位置；解码线程随后精确落实。 */
+    InterlockedExchange(&p->ready, 0);
+    InterlockedExchange(&p->lastBufPct, -1);
     InterlockedExchange(&p->seekMs, (LONG)ms);
+    InterlockedExchange(&p->posMs, (LONG)ms);
     InterlockedExchange(&p->seekReq, 1);
     ClearRing(p);
 }
 
 void PbSetRate(PbPlayer *p, int percent)
 {
+    LONG old;
     if (!p) return;
     if (percent < 50) percent = 50;
     if (percent > 300) percent = 300;
-    InterlockedExchange(&p->rate, (LONG)percent);
+    old = InterlockedExchange(&p->rate, (LONG)percent);
+    /* 本地文件不能继续播放已经按旧速度生成的缓冲：回到当前内容位置，
+     * 用新速度重建短预缓冲，不跳过内容，也不等旧缓冲自然耗尽。 */
+    if (old != percent && p->canSeek)
+        PbSeekMs(p, PbGetPosMs(p));
 }
 
 void PbSetVolume(PbPlayer *p, int percent)
