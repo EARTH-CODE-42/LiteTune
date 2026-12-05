@@ -20,7 +20,7 @@
 - [x] `third_party/miniaudio/`（`miniaudio.h` v0.11.26；实现由 `main.c` 内 `MINIAUDIO_IMPLEMENTATION` 一次编译）入库
 - [x] `third_party/faad2/`（`libfaad` 源码 + `include` + `COPYING`，v2.11.4）入库
 - [x] 编译命令加入 third_party 源文件；确认 `-Os -s` 后体积
-      （实测 881,152 字节，较 1.9 的 296,960 增加约 571 KB）
+      （实测 916,480 字节，较 1.9 的 296,960 增加约 605 KB）
 - [x] 修复 `main.c` 多个 UTF-8 BOM（9 字节 → 3 字节），GCC 才能正常编译
 - [x] README 编译说明同步（中英双语：单 `main.c` + miniaudio 头 + `libfaad.a` + `-ldsound`）
 
@@ -34,7 +34,7 @@
 - [x] `PbPlayer`：Open（本地 / http / icecast）、Play / Pause / Stop / Seek / SetRate
 - [x] HTTP 拉流：WinHTTP 流式读取（支持 https）、超时、断线重连（播客播放本地缓存，暂不需要 Range）
 - [x] Icecast：ICY metaint、metadata 解析、曲目变化回调
-- [ ] 解码：MP3（miniaudio/内置 dr_mp3）+ AAC/HE-AAC（FAAD2）+ ADTS 切帧已完成；OGG 待编入 stb_vorbis
+- [ ] 解码：MP3（miniaudio/内置 dr_mp3）+ AAC/HE-AAC（FAAD2）+ ADTS 切帧已完成；OGG Vorbis 已接入 stb_vorbis v1.25，待用户用真实电台验证
 - [x] 输出：WASAPI 主，DirectSound / WinMM 兜底（miniaudio 自带）
 - [x] 环形缓冲 + 播放时钟 + underrun 处理
 - [x] PCM 旁路：真电平表、录制、静音裁剪的公共入口

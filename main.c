@@ -6,7 +6,7 @@
  *     由磁盘现状决定——有 feeds.ini 用外挂，否则用内嵌尾部，两者皆无的首启
  *     弹窗询问；设置菜单可随时切换，并支持导入/导出 OPML 订阅列表与配置 ini
  *   - 后台线程下载并解析 RSS 2.0（含 itunes 扩展）
- *   - 音频先下载到 cache\ 缓存，再由自建引擎播放（miniaudio + FAAD2），支持离线收听
+ *   - 音频先下载到 cache\ 缓存，再由自建引擎播放（miniaudio + stb_vorbis + FAAD2），支持离线收听
  *   - 显示码率 / 采样率 / 声道 / 格式 / 进度，支持 seek、暂停、音量、倍速
  *   - 亮色/暗色主题、中英文双语、定时关机、字号调节、任务栏缩略图按钮
  *
@@ -127,8 +127,12 @@ void PbSetPcmSink(PbPlayer *p, PbPcmFn fn, void *user);
 void PbSetBufferMs(PbPlayer *p, int ms);       /* 预缓冲秒数，0 = 默认 */
 void PbSetReconnect(PbPlayer *p, int delayMs, int maxTries);  /* maxTries 0 = 无限 */
 
-/* 第三方库：实现随本文件一次编译，仓库不再有独立的 .c 实现单元 */
+/* 第三方库：实现随本文件一次编译，仓库不再有独立的 .c 实现单元。
+ * stb_vorbis 必须先完整包含：它的 include guard 同时启用 miniaudio 的 Vorbis 后端。
+ * MA_NO_NULL 禁止无声 Null 设备兜底，否则真实输出设备失效时仍假装播放。 */
+#include "third_party/stb_vorbis/stb_vorbis.h"
 #define MINIAUDIO_IMPLEMENTATION
+#define MA_NO_NULL
 #define MA_NO_ENCODING
 #define MA_NO_GENERATION
 #define MA_NO_ENGINE
@@ -8938,7 +8942,7 @@ static void LoadSubForCurTab(void)
     }
 }
 
-static void ShowEpisodeDetailEx(int podIdx, int epIdx, int loadSub)
+static void ShowEpisodeDetail(int podIdx, int epIdx)
 {
     static wchar_t buf[32768];
     size_t pos = 0;
@@ -8966,52 +8970,9 @@ static void ShowEpisodeDetailEx(int podIdx, int epIdx, int loadSub)
                     e->localFile ? tr(TR_F_LOCALFILE) : tr(TR_F_LINK), e->url);
     SetWindowTextW(g_editDesc, buf);
 
-    /* 按当前 tab 加载该集字幕/章节（仅选中/切集时，时长刷新不重复下载） */
-    if (loadSub) {
-        LoadSubForCurTab();
-        SubRefreshUI();
-    }
-}
-
-static void ShowEpisodeDetail(int podIdx, int epIdx)
-{
-    ShowEpisodeDetailEx(podIdx, epIdx, 1);
-}
-
-/* 解码器得到实测时长后，播放条、简介和列表统一使用同一口径。 */
-static void SyncPlayingDuration(long long d100ns)
-{
-    Podcast *p;
-    Episode *e;
-    LVITEMW li;
-    wchar_t dur[16];
-    int sec, row;
-
-    if (d100ns <= 0) return;
-    g_dur100ns = d100ns;
-    if (g_playPod == g_podCount) p = &g_cachePod;
-    else if (g_playPod >= 0 && g_playPod < g_podCount) p = &g_pods[g_playPod];
-    else return;
-    if (g_playEp < 0 || g_playEp >= p->epCount) return;
-    e = &p->eps[g_playEp];
-    sec = (int)(d100ns / 10000000);
-    if (sec <= 0 || e->durationSec == sec) return;
-    e->durationSec = sec;
-
-    if ((g_viewCached && g_playPod == g_podCount) ||
-        (!g_viewCached && g_playPod == g_curPod)) {
-        row = RowOfEpIdx(g_playEp);
-        if (row >= 0) {
-            FmtTime(sec, dur, 16);
-            ZeroMemory(&li, sizeof(li));
-            li.iItem = row;
-            li.iSubItem = 2;
-            li.pszText = dur;
-            SendMessageW(g_listEp, LVM_SETITEMW, 0, (LPARAM)&li);
-        }
-    }
-    if (g_curPod == g_playPod && g_curEp == g_playEp)
-        ShowEpisodeDetailEx(g_playPod, g_playEp, 0);
+    /* 按当前 tab 加载该集字幕/章节（异步，简介 tab 不加载） */
+    LoadSubForCurTab();
+    SubRefreshUI();
 }
 
 /* “已缓存”虚拟行被选中：扫描缓存目录，换成 播客/标题/时长 列 */
@@ -15445,7 +15406,7 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
         g_playState = 1;
         InvalidateRect(g_btnPlay, NULL, TRUE);
         UpdateThumbbarPlayPause();
-        if (d > 0) SyncPlayingDuration(d * 10000LL);
+        if (d > 0) g_dur100ns = d * 10000LL;
         /* 续播记忆：开播后跳到上次退出的位置（一次性）；电台直播不 seek */
         if (g_radioPlayIdx < 0 && g_resumeSeek100ns > 0) {
             long long t = g_resumeSeek100ns;
@@ -19092,15 +19053,14 @@ static int PumpSession(PbPlayer *p)
     InterlockedExchangePointer(&p->abortReq, (PVOID)s.hReq);
 
     codec = DetectCodec(&s);
-    if (codec < 0 || codec == PB_CODEC_OGG) {
-        /* OGG 目前未编入 stb_vorbis，先按不支持处理 */
+    if (codec < 0) {
         SrcClose(&s);
         if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
         return SESS_FATAL;
     }
     SrcMarkContentStart(&s);
     InterlockedExchange(&p->canSeek,
-        (!p->isRadio && codec != PB_CODEC_AAC && codec != PB_CODEC_OGG) ? 1 : 0);
+        (!p->isRadio && codec != PB_CODEC_AAC) ? 1 : 0);
 
     pcmIn = (short*)malloc(4096 * 8 * sizeof(short));
     stereo = (short*)malloc(4096 * 2 * sizeof(short));
@@ -19246,6 +19206,8 @@ static int PumpSession(PbPlayer *p)
             dcfg.encodingFormat = ma_encoding_format_mp3;
             /* dr_mp3 缺省会按 PCM 逐帧扫描，目标越靠后越慢。 */
             if (!p->isRadio) dcfg.seekPointCount = PB_MP3_SEEK_POINTS;
+        } else if (codec == PB_CODEC_OGG) {
+            dcfg.encodingFormat = ma_encoding_format_vorbis;
         }
         {
             /* 始终给 onSeek：miniaudio 在探测失败路径上会无条件调用它，
@@ -19264,6 +19226,7 @@ static int PumpSession(PbPlayer *p)
         }
         if (codec == PB_CODEC_FLAC) cname = L"FLAC";
         else if (codec == PB_CODEC_WAV) cname = L"WAV";
+        else if (codec == PB_CODEC_OGG) cname = L"OGG";
 
         if (!p->isRadio) {
             ma_uint64 lenFrames = 0;

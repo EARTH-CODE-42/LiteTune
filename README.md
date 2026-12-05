@@ -195,7 +195,7 @@ After enabling "Phone playback / remote" in the Settings menu, the status bar sh
 
 The primary build is **32-bit** (one exe for Windows 7–11, 32/64-bit). The repo ships a portable toolchain `mingw32\` (winlibs i686-msvcrt gcc 15.2.0; the msvcrt runtime is built into Windows 7, no extra DLLs needed):
 
-The whole application is a single C file, `main.c` (the audio engine implementation is at the end of the same file). Third-party code lives in `third_party\`: miniaudio is header-only (`miniaudio.h`, compiled into `main.c`), and FAAD2 is a prebuilt static library (`build\faad\libfaad.a`).
+The whole application is a single C file, `main.c` (the audio engine implementation is at the end of the same file). Third-party code lives in `third_party\`: miniaudio and stb_vorbis are header-only (compiled into `main.c`), and FAAD2 is a prebuilt static library (`build\faad\libfaad.a`).
 
 ```powershell
 .\mingw32\bin\windres.exe resource.rc -O coff -o resource32.o

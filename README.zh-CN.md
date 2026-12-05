@@ -199,7 +199,7 @@ https://example.com/feed2.xml
 
 主力构建为 **32 位**（Win7–Win11 32/64 位通用）。项目自带便携工具链 `mingw32\`（winlibs i686-msvcrt gcc 15.2.0，msvcrt 运行时为 Win7 原生自带，无需额外 DLL）：
 
-整个程序只有一个自有源文件 `main.c`（播放引擎实现也在同一文件末尾）。第三方代码在 `third_party\`：miniaudio 为头文件形式（`miniaudio.h`，随 `main.c` 一起编译），FAAD2 为预编译静态库（`build\faad\libfaad.a`）。
+整个程序只有一个自有源文件 `main.c`（播放引擎实现也在同一文件末尾）。第三方代码在 `third_party\`：miniaudio 与 stb_vorbis 为头文件形式（随 `main.c` 一起编译），FAAD2 为预编译静态库（`build\faad\libfaad.a`）。
 
 ```powershell
 .\mingw32\bin\windres.exe resource.rc -O coff -o resource32.o
