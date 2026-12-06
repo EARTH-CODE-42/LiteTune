@@ -748,6 +748,9 @@ enum {
     TR_M_PLAYBACK, TR_PB_SEC_FMT, TR_RC_TIMES_FMT, TR_RC_INF, TR_PLAY_SET_FMT,
     TR_PS_CAP, TR_PS_PRE, TR_PS_DELAY, TR_PS_RETRY,
     TR_PS_PRE_VAL_FMT, TR_PS_SEC1_FMT, TR_PS_HINT,
+    TR_M_LISTENBRAINZ, TR_LB_TOKEN, TR_LB_LOGIN, TR_LB_LOGOUT,
+    TR_LB_NONE, TR_LB_OK_FMT, TR_LB_BAD, TR_LB_CONNECTING,
+    TR_LB_CHK_RADIO, TR_LB_CHK_POD, TR_LB_CHK_NOW, TR_LB_HINT,
     TR_N
 };
 
@@ -887,7 +890,11 @@ static const wchar_t *tr(int id)
         L"播放缓冲与重连", L"%d 秒", L"%d 次", L"无限", L"播放设置已更新",
         L"缓冲容量", L"预缓冲", L"重连延迟", L"重连次数",
         L"%d%%（%d.%d 秒）", L"%d.%d 秒",
-        L"预缓冲只在开播和卡顿后生效；播放中可一直缓存到容量上限"
+        L"预缓冲只在开播和卡顿后生效；播放中可一直缓存到容量上限",
+        L"ListenBrainz…", L"User Token", L"连接", L"注销",
+        L"未连接", L"已连接：%s", L"验证失败", L"验证中…",
+        L"上传电台曲目", L"上传播客剧集", L"上报“正在听”",
+        L"Token 在 listenbrainz.org 账号设置里生成，仅保存在本地配置"
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1046,7 +1053,11 @@ static const wchar_t *tr(int id)
         L"Playback settings updated",
         L"Buffer capacity", L"Prebuffer", L"Reconnect delay", L"Reconnect retries",
         L"%d%% (%d.%d s)", L"%d.%d s",
-        L"Prebuffer applies at start and after stalls; playback can fill up to capacity"
+        L"Prebuffer applies at start and after stalls; playback can fill up to capacity",
+        L"ListenBrainz...", L"User Token", L"Connect", L"Log out",
+        L"Not connected", L"Connected: %s", L"Validation failed", L"Validating...",
+        L"Scrobble radio tracks", L"Scrobble podcast episodes", L"Send Now Playing",
+        L"Create a token in your listenbrainz.org account settings; stored only in local config"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -3967,6 +3978,421 @@ static void DeleteRadioHistFile(void)
     DeleteFileW(path);
 }
 
+/* ================= ListenBrainz =================
+ * 免费、无需注册应用：用户在自己账号设置里生成 User Token，程序只保存该 Token。
+ * 电台：换曲目时上报 playing_now，累计听满 60 秒记一条 listen；
+ * 播客：开播上报 playing_now，听到半程或 4 分钟（先到为准，至少 30 秒）记一条。
+ * 所有网络请求都在独立线程里完成，UI 与播放线程不被阻塞。 */
+#define WM_APP_LB_VALIDATED (WM_APP + 60)
+
+static char    g_lbToken[160] = "";   /* User Token（配置 lbtoken，明文存本地） */
+static wchar_t g_lbUser[64] = L"";    /* 验证通过的账号名（配置 lbuser） */
+static int     g_lbRadio = 1, g_lbPod = 1, g_lbNow = 1;
+
+static int      g_lbPendActive = 0, g_lbPendRadio = 0, g_lbPendSent = 0;
+static long     g_lbPendMs = 0;       /* 累计实际播放毫秒，暂停不计 */
+static long long g_lbPendUnix = 0;    /* 该曲目/剧集开始收听的 Unix 秒 */
+static wchar_t  g_lbArtist[256], g_lbTrack[512], g_lbRelease[256];
+
+static HWND     g_lbDlg;
+static wchar_t  g_lbDlgUser[64];      /* 弹窗里刚验证通过的账号名 */
+static char     g_lbDlgToken[160];    /* 已验证通过的 Token，用于判断输入是否被改 */
+static int      g_lbDlgState = 0;     /* 0=未连接 1=已连接 2=验证失败 3=验证中 */
+
+typedef struct { char token[160]; char json[1]; } LbJob;
+typedef struct { int ok; wchar_t user[64]; } LbValResult;
+
+/* 统一 ListenBrainz 请求：verb/path/body，token 可空；resp 可空。返回 HTTP 状态码 */
+static int LbHttp(const wchar_t *verb, const wchar_t *path, const char *body,
+                  const char *token, char *resp, int respCap)
+{
+    HINTERNET ses = NULL, con = NULL, req = NULL;
+    int status = 0;
+    ses = WinHttpOpenUser();
+    if (!ses) return 0;
+    WinHttpSetTimeouts(ses, 8000, 8000, 8000, 10000);
+    con = WinHttpConnect(ses, L"api.listenbrainz.org", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (con)
+        req = WinHttpOpenRequest(con, verb, path, NULL, WINHTTP_NO_REFERER,
+                                 WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (req) {
+        wchar_t hdr[320];
+        DWORD blen = body ? (DWORD)strlen(body) : 0;
+        swprintf(hdr, 320,
+            L"Authorization: Token %hs\r\nContent-Type: application/json; charset=utf-8\r\n",
+            token ? token : "");
+        if (WinHttpSendRequest(req, hdr, (DWORD)-1, (LPVOID)body, blen, blen, 0) &&
+            WinHttpReceiveResponse(req, NULL)) {
+            DWORD st = 0, sz = sizeof(st);
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz, WINHTTP_NO_HEADER_INDEX);
+            status = (int)st;
+            if (resp && respCap > 1) {
+                DWORD total = 0, n = 0;
+                resp[0] = 0;
+                for (;;) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+                    if (total + avail >= (DWORD)respCap) avail = (DWORD)respCap - 1 - total;
+                    if (avail == 0) break;
+                    if (!WinHttpReadData(req, resp + total, avail, &n) || n == 0) break;
+                    total += n;
+                    resp[total] = 0;
+                }
+            }
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    return status;
+}
+
+/* 宽字符串 → JSON 字符串内容（UTF-8，转义引号/反斜杠，丢弃控制字符） */
+static void LbJsonEscape(char *dst, size_t cap, const wchar_t *src)
+{
+    char *u8 = WToU8(src ? src : L"");
+    const unsigned char *p = (const unsigned char*)(u8 ? u8 : "");
+    size_t n = 0;
+    if (cap == 0) { free(u8); return; }
+    while (*p && n + 2 < cap) {
+        unsigned char c = *p++;
+        if (c == '"' || c == '\\') { dst[n++] = '\\'; dst[n++] = (char)c; }
+        else if (c >= 32) dst[n++] = (char)c;
+    }
+    dst[n] = 0;
+    free(u8);
+}
+
+static DWORD WINAPI LbPostThread(LPVOID param)
+{
+    LbJob *job = (LbJob*)param;
+    if (job) {
+        LbHttp(L"POST", L"/1/submit-listens", job->json, job->token, NULL, 0);
+        free(job);
+    }
+    return 0;
+}
+
+/* nowPlaying=1 报“正在听”，=0 记一条 listen（带开始收听时间） */
+static void LbSend(int nowPlaying)
+{
+    char ar[768], trk[1536], rel[768];
+    LbJob *job;
+    size_t cap = 4096;
+    if (!g_lbToken[0]) return;
+    if (nowPlaying && !g_lbNow) return;
+    LbJsonEscape(ar, sizeof(ar), g_lbArtist);
+    LbJsonEscape(trk, sizeof(trk), g_lbTrack);
+    LbJsonEscape(rel, sizeof(rel), g_lbRelease);
+    if (!ar[0] || !trk[0]) return;
+    job = (LbJob*)malloc(sizeof(LbJob) + cap);
+    if (!job) return;
+    strcpy(job->token, g_lbToken);
+    if (nowPlaying) {
+        snprintf(job->json, cap,
+            "{\"listen_type\":\"playing_now\",\"payload\":[{\"track_metadata\":{"
+            "\"artist_name\":\"%s\",\"track_name\":\"%s\",\"release_name\":\"%s\","
+            "\"additional_info\":{\"media_player\":\"LiteTune\",\"submission_client\":\"LiteTune\"}}}]}",
+            ar, trk, rel);
+    } else {
+        snprintf(job->json, cap,
+            "{\"listen_type\":\"single\",\"payload\":[{\"listened_at\":%lld,\"track_metadata\":{"
+            "\"artist_name\":\"%s\",\"track_name\":\"%s\",\"release_name\":\"%s\","
+            "\"additional_info\":{\"media_player\":\"LiteTune\",\"submission_client\":\"LiteTune\"}}}]}",
+            g_lbPendUnix, ar, trk, rel);
+    }
+    if (!CreateThread(NULL, 0, LbPostThread, job, 0, NULL)) free(job);
+}
+
+static void LbBeginTrack(int isRadio, const wchar_t *artist, const wchar_t *track,
+                         const wchar_t *release)
+{
+    g_lbPendActive = 0;
+    if (!g_lbToken[0]) return;
+    if (isRadio ? !g_lbRadio : !g_lbPod) return;
+    if (!track || !track[0]) return;
+    wcsncpy(g_lbArtist, artist ? artist : L"", 255); g_lbArtist[255] = 0;
+    wcsncpy(g_lbTrack, track, 511); g_lbTrack[511] = 0;
+    wcsncpy(g_lbRelease, release ? release : L"", 255); g_lbRelease[255] = 0;
+    g_lbPendRadio = isRadio;
+    g_lbPendMs = 0;
+    g_lbPendSent = 0;
+    g_lbPendUnix = (long long)time(NULL);
+    g_lbPendActive = 1;
+    LbSend(1);
+}
+
+static void LbCancelTrack(void) { g_lbPendActive = 0; }
+
+/* 在 100ms 播放定时器里调用；只有播放中才被调用，所以暂停不会虚增收听时长 */
+static void LbTick(void)
+{
+    long need;
+    if (!g_lbPendActive || g_lbPendSent) return;
+    g_lbPendMs += 100;
+    if (g_lbPendRadio) {
+        need = 60000;                       /* 电台曲目时长未知：听满 60 秒 */
+    } else {
+        long dur = (long)(g_dur100ns / 10000000);
+        need = dur > 0 ? dur * 500 : 240000; /* 半程或 4 分钟，先到为准 */
+        if (need > 240000) need = 240000;
+        if (need < 30000) need = 30000;
+    }
+    if (g_lbPendMs >= need) {
+        g_lbPendSent = 1;
+        LbSend(0);
+    }
+}
+
+/* ---- Token 验证（后台线程，结果回投弹窗） ---- */
+static DWORD WINAPI LbValidateThread(LPVOID param)
+{
+    char *token = (char*)param;
+    char resp[1024];
+    LbValResult *r;
+    resp[0] = 0;
+    r = (LbValResult*)calloc(1, sizeof(LbValResult));
+    int st = LbHttp(L"GET", L"/1/validate-token", NULL, token, resp, (int)sizeof(resp));
+    if (r) {
+        r->ok = (st == 200 && strstr(resp, "\"valid\":true") != NULL);
+        if (r->ok) {
+            const char *p = strstr(resp, "\"user_name\"");
+            if (p && (p = strchr(p, ':')) != NULL && (p = strchr(p, '"')) != NULL) {
+                const char *e = strchr(++p, '"');
+                if (e) {
+                    char tmp[64];
+                    size_t n = (size_t)(e - p);
+                    wchar_t *w;
+                    if (n > 63) n = 63;
+                    memcpy(tmp, p, n); tmp[n] = 0;
+                    w = U8ToW(tmp);
+                    if (w) { wcsncpy(r->user, w, 63); r->user[63] = 0; free(w); }
+                }
+            }
+        }
+        if (g_lbDlg && IsWindow(g_lbDlg))
+            PostMessageW(g_lbDlg, WM_APP_LB_VALIDATED, 0, (LPARAM)r);
+        else free(r);
+    }
+    free(token);
+    return 0;
+}
+
+static void LbDrawCheck(const DRAWITEMSTRUCT *di)
+{
+    RECT rc = di->rcItem, trc;
+    wchar_t txt[128];
+    int on = (int)SendMessageW(di->hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    int cx = rc.left + 8, cy = (rc.top + rc.bottom) / 2;
+    HPEN pen, op;
+    HFONT of;
+    FillRectColor(di->hDC, &rc, ThPanel());
+    GetWindowTextW(di->hwndItem, txt, 128);
+    SetBkMode(di->hDC, TRANSPARENT);
+    SetTextColor(di->hDC, ThText());
+    trc = rc; trc.left = cx + 16;
+    of = (HFONT)SelectObject(di->hDC, g_font);
+    DrawTextW(di->hDC, txt, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(di->hDC, of);
+    pen = CreatePen(PS_SOLID, 1, on ? ThAccent() : ThDim());
+    op = (HPEN)SelectObject(di->hDC, pen);
+    Rectangle(di->hDC, cx - 6, cy - 6, cx + 6, cy + 6);
+    if (on) {
+        MoveToEx(di->hDC, cx - 3, cy, NULL);
+        LineTo(di->hDC, cx - 1, cy + 3);
+        LineTo(di->hDC, cx + 4, cy - 4);
+    }
+    SelectObject(di->hDC, op);
+    DeleteObject(pen);
+}
+
+enum { LB_EDIT = 1300, LB_LOGIN, LB_LOGOUT, LB_CHK_RADIO, LB_CHK_POD, LB_CHK_NOW };
+
+static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE:
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            20, 34, 340, 24, hwnd, (HMENU)(INT_PTR)LB_EDIT, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_LB_LOGIN),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
+            20, 74, 100, 26, hwnd, (HMENU)(INT_PTR)LB_LOGIN, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_LB_LOGOUT),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            130, 74, 100, 26, hwnd, (HMENU)(INT_PTR)LB_LOGOUT, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_RADIO),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_AUTOCHECKBOX,
+            16, 118, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_RADIO, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_POD),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_AUTOCHECKBOX,
+            16, 144, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_POD, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_NOW),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_AUTOCHECKBOX,
+            16, 170, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_NOW, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_OK),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            180, 250, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            270, 250, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
+        {
+            HWND c = GetWindow(hwnd, GW_CHILD);
+            while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
+            if (g_lbToken[0]) {
+                wchar_t *w = U8ToW(g_lbToken);
+                if (w) { SetDlgItemTextW(hwnd, LB_EDIT, w); free(w); }
+            }
+        }
+        SendDlgItemMessageW(hwnd, LB_CHK_RADIO, BM_SETCHECK, g_lbRadio ? BST_CHECKED : 0, 0);
+        SendDlgItemMessageW(hwnd, LB_CHK_POD, BM_SETCHECK, g_lbPod ? BST_CHECKED : 0, 0);
+        SendDlgItemMessageW(hwnd, LB_CHK_NOW, BM_SETCHECK, g_lbNow ? BST_CHECKED : 0, 0);
+        return 0;
+    case WM_CTLCOLOREDIT:
+        SetBkColor((HDC)wp, ThPanel());
+        SetTextColor((HDC)wp, ThText());
+        return (LRESULT)DlgPanelBrush();
+    case WM_COMMAND:
+        if (LOWORD(wp) == LB_LOGIN) {
+            wchar_t wtok[160];
+            char *tok;
+            GetDlgItemTextW(hwnd, LB_EDIT, wtok, 160);
+            tok = WToU8(wtok);
+            if (tok) {
+                size_t i = strlen(tok);
+                while (i > 0 && (tok[i-1] == ' ' || tok[i-1] == '\r' || tok[i-1] == '\n')) tok[--i] = 0;
+                if (tok[0]) {
+                    g_lbDlgUser[0] = 0;
+                    if (!CreateThread(NULL, 0, LbValidateThread, tok, 0, NULL)) free(tok);
+                    else { tok = NULL; g_lbDlgState = 3; }
+                }
+                free(tok);
+            }
+            InvalidateRect(hwnd, NULL, TRUE);
+        } else if (LOWORD(wp) == LB_LOGOUT) {
+            SetDlgItemTextW(hwnd, LB_EDIT, L"");
+            g_lbDlgUser[0] = 0;
+            g_lbDlgToken[0] = 0;
+            g_lbDlgState = 0;
+            InvalidateRect(hwnd, NULL, TRUE);
+        } else if (LOWORD(wp) == IDOK) {
+            wchar_t wtok[160];
+            char *tok;
+            GetDlgItemTextW(hwnd, LB_EDIT, wtok, 160);
+            tok = WToU8(wtok);
+            if (tok) {
+                size_t i = strlen(tok);
+                while (i > 0 && (tok[i-1] == ' ' || tok[i-1] == '\r' || tok[i-1] == '\n')) tok[--i] = 0;
+                strncpy(g_lbToken, tok, 159); g_lbToken[159] = 0;
+                if (strcmp(tok, g_lbDlgToken) == 0) {
+                    wcscpy_s(g_lbUser, 64, g_lbDlgUser);
+                } else {
+                    g_lbUser[0] = 0;
+                }
+                free(tok);
+            }
+            g_lbRadio = (int)SendDlgItemMessageW(hwnd, LB_CHK_RADIO, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_lbPod   = (int)SendDlgItemMessageW(hwnd, LB_CHK_POD, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_lbNow   = (int)SendDlgItemMessageW(hwnd, LB_CHK_NOW, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            DestroyWindow(hwnd);
+        } else if (LOWORD(wp) == IDCANCEL) {
+            DestroyWindow(hwnd);
+        } else {
+            InvalidateRect(hwnd, NULL, TRUE);   /* 勾选框自绘刷新 */
+        }
+        return 0;
+    case WM_APP_LB_VALIDATED: {
+        LbValResult *r = (LbValResult*)lp;
+        wchar_t wtok[160];
+        char *tok;
+        if (r) {
+            GetDlgItemTextW(hwnd, LB_EDIT, wtok, 160);
+            tok = WToU8(wtok);
+            g_lbDlgState = r->ok ? 1 : 2;
+            if (r->ok && tok) {
+                size_t i = strlen(tok);
+                while (i > 0 && (tok[i-1] == ' ' || tok[i-1] == '\r' || tok[i-1] == '\n')) tok[--i] = 0;
+                wcscpy_s(g_lbDlgUser, 64, r->user);
+                strncpy(g_lbDlgToken, tok, 159); g_lbDlgToken[159] = 0;
+            }
+            free(tok);
+            free(r);
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT *di = (const DRAWITEMSTRUCT*)lp;
+        if (di->CtlID == IDOK || di->CtlID == IDCANCEL ||
+            di->CtlID == LB_LOGIN || di->CtlID == LB_LOGOUT) DrawDarkBtn(di);
+        else LbDrawCheck(di);
+        return TRUE;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        HFONT of;
+        wchar_t st[128];
+        const wchar_t *s;
+        GetClientRect(hwnd, &rc);
+        FillRectColor(dc, &rc, ThPanel());
+        SetBkMode(dc, TRANSPARENT);
+        of = (HFONT)SelectObject(dc, g_font);
+        SetTextColor(dc, ThText());
+        s = tr(TR_LB_TOKEN);
+        TextOutW(dc, 20, 14, s, (int)wcslen(s));
+        if (g_lbDlgState == 1 && g_lbDlgUser[0]) swprintf(st, 128, tr(TR_LB_OK_FMT), g_lbDlgUser);
+        else if (g_lbDlgState == 2) wcscpy_s(st, 128, tr(TR_LB_BAD));
+        else if (g_lbDlgState == 3) wcscpy_s(st, 128, tr(TR_LB_CONNECTING));
+        else wcscpy_s(st, 128, tr(TR_LB_NONE));
+        SetTextColor(dc, g_lbDlgState == 1 ? ThAccent()
+                         : (g_lbDlgState == 2 ? ThWarn() : ThDim()));
+        {
+            RECT sr = { 240, 78, 360, 100 };
+            DrawTextW(dc, st, -1, &sr, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(dc, g_fontSmall ? g_fontSmall : g_font);
+        SetTextColor(dc, ThDim());
+        s = tr(TR_LB_HINT);
+        {
+            RECT hr = { 20, 206, 360, 240 };
+            DrawTextW(dc, s, -1, &hr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        }
+        SelectObject(dc, of);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_lbDlg = NULL;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowListenBrainz(void)
+{
+    if (g_lbDlg && IsWindow(g_lbDlg)) { SetForegroundWindow(g_lbDlg); return; }
+    RegDlgClass(L"LTListenBrainz", LbDlgProc);
+    g_lbDlgUser[0] = 0;
+    wcscpy_s(g_lbDlgUser, 64, g_lbUser);
+    strcpy(g_lbDlgToken, g_lbToken);
+    g_lbDlgState = g_lbUser[0] ? 1 : 0;
+    g_lbDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        L"LTListenBrainz", tr(TR_M_LISTENBRAINZ),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 400, 330, g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_lbDlg) return;
+    CenterDlg(g_lbDlg);
+    RunModalDlg(g_lbDlg, GetDlgItem(g_lbDlg, LB_EDIT), 0);
+}
+
 /* 从 radio hist 字符串（"秒\t曲目"）拿秒数 */
 static long long RadioHistSec(const wchar_t *line)
 {
@@ -5780,6 +6206,16 @@ static void ParseConfigLine(char *line)
             if (g_reconnectMax < -1) g_reconnectMax = -1;
             if (g_reconnectMax > 100) g_reconnectMax = 100;
         }
+        else if (strcmp(s, "lbtoken") == 0) {
+            strncpy(g_lbToken, val, 159); g_lbToken[159] = 0;
+        }
+        else if (strcmp(s, "lbuser") == 0) {
+            wchar_t *w = U8ToW(val);
+            if (w) { wcsncpy(g_lbUser, w, 63); g_lbUser[63] = 0; free(w); }
+        }
+        else if (strcmp(s, "lbradio") == 0) g_lbRadio = (atoi(val) != 0);
+        else if (strcmp(s, "lbpod") == 0)   g_lbPod = (atoi(val) != 0);
+        else if (strcmp(s, "lbnow") == 0)   g_lbNow = (atoi(val) != 0);
         else if (strcmp(s, "radio") == 0) {
             /* 格式 radio=<utf8台名>\t<utf8流地址> */
             char *tab = strchr(val, '\t');
@@ -5980,6 +6416,10 @@ static void LoadConfig(void)
     g_prebufPct = 40;
     g_reconnectDelayMs = 2000;
     g_reconnectMax = 3;
+    g_lbToken[0] = 0;
+    g_lbUser[0] = 0;
+    g_lbRadio = 1; g_lbPod = 1; g_lbNow = 1;
+    LbCancelTrack();
     free(g_resumeUrl); g_resumeUrl = NULL;
     g_resumeSec = 0;
     g_resumePaused = 0;
@@ -6108,6 +6548,15 @@ static char *BuildConfigText(DWORD *lenOut)
     if (g_prebufPct != 40) SbAddf(&sb, "prebufpct=%d\n", g_prebufPct);
     if (g_reconnectDelayMs != 2000) SbAddf(&sb, "recondelay=%d\n", g_reconnectDelayMs);
     if (g_reconnectMax != 3) SbAddf(&sb, "reconmax=%d\n", g_reconnectMax);
+    if (g_lbToken[0]) {
+        char *u8;
+        SbAddf(&sb, "lbtoken=%s\n", g_lbToken);
+        u8 = WToU8(g_lbUser);
+        if (u8) { SbAddf(&sb, "lbuser=%s\n", u8); free(u8); }
+        if (!g_lbRadio) SbAddf(&sb, "lbradio=0\n");
+        if (!g_lbPod)   SbAddf(&sb, "lbpod=0\n");
+        if (!g_lbNow)   SbAddf(&sb, "lbnow=0\n");
+    }
 
     SbAddf(&sb, "\n[lastplayed]\n");
     /* 续播记忆：明确记录最后在播的是播客(1)还是电台(2)，与退出时停在哪个页签无关。
@@ -7795,6 +8244,16 @@ static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
         SetStatus(tr(TR_CANT_OPEN));
         return;
     }
+    /* ListenBrainz：播客剧集开播（艺术家优先 itunes:author，退回播客名） */
+    if (!isRadio && g_playPod >= 0) {
+        Podcast *pp = (g_playPod == g_podCount) ? &g_cachePod : &g_pods[g_playPod];
+        if (g_playEp >= 0 && g_playEp < pp->epCount) {
+            Episode *e = &pp->eps[g_playEp];
+            const wchar_t *artist = pp->title;
+            if (e->author && e->author[0]) artist = e->author;
+            LbBeginTrack(0, artist, e->title, pp->title);
+        }
+    }
     UpdateWindowTitle();
 }
 
@@ -7813,6 +8272,7 @@ static void PlayerStop(void)
     g_playEp = -1;
     g_radioPlayIdx = -1;    /* 电台同样复位：蓝条/状态与播放器保持一致 */
     g_bufMs = 0;
+    LbCancelTrack();        /* 停止即放弃未达标的 listen */
     g_radioActiveCfg = 0;   /* 已停止：下次启动不再自动续播电台 */
     g_radioHdrValid = 0;
     EnterCriticalSection(&g_nowCs);
@@ -9382,6 +9842,9 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
             FillRadioHistory(g_radioPlayIdx);
         else RadioHistAddRow(line, g_radios[g_radioPlayIdx].histCount - 1);   /* 不在电台页就别动播客剧集列表 */
     }
+    /* ListenBrainz：电台换曲；artist 缺失时用台名，保证上报字段完整 */
+    LbBeginTrack(1, (artist && artist[0]) ? artist : r->name,
+                 (title && title[0]) ? title : L"?", r->name);
 }
 
 /* 多选批量删除电台（Ctrl 选中后按 Delete / 右键删除） */
@@ -10568,6 +11031,31 @@ static void PsValueText(int i, wchar_t *out, int cap)
     }
 }
 
+/* 弹窗滑块：接管 WM_PAINT 自绘，避免原生浅色通道。
+ * 与主窗口共用 DrawSliderTrack，合成一个 PREPAINT 的 NMCUSTOMDRAW。 */
+static LRESULT CALLBACK PsSliderProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                     UINT_PTR id, DWORD_PTR ref)
+{
+    (void)ref;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        NMCUSTOMDRAW cd;
+        ZeroMemory(&cd, sizeof(cd));
+        cd.hdr.hwndFrom = h;
+        cd.hdr.idFrom = (UINT_PTR)GetDlgCtrlID(h);
+        cd.hdc = dc;
+        GetClientRect(h, &cd.rc);
+        cd.dwDrawStage = CDDS_PREPAINT;
+        DrawSliderTrack(&cd);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, PsSliderProc, id);
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -10583,6 +11071,7 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_NOTICKS,
                 20, 30 + i * 52, 340, 22, hwnd,
                 (HMENU)(INT_PTR)(PS_SLD_CAP + i), NULL, NULL);
+            SetWindowSubclass(s, PsSliderProc, 0, 0);   /* 自绘，统一暗色 */
             SendMessageW(s, TBM_SETRANGEMIN, FALSE, mins[i]);
             SendMessageW(s, TBM_SETRANGEMAX, TRUE, maxs[i]);
             SendMessageW(s, TBM_SETPOS, TRUE, vals[i]);
@@ -10632,7 +11121,7 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         return 0;
     case WM_DRAWITEM:
-        ClDrawItem((const DRAWITEMSTRUCT*)lp);   /* 只用到其中 OK/Cancel 按钮绘制 */
+        DrawDarkBtn((const DRAWITEMSTRUCT*)lp);  /* 弹窗按钮统一走暗色自绘 */
         return TRUE;
     case WM_ERASEBKGND:
         return 1;
@@ -14482,6 +14971,7 @@ static void OnSettingsButton(void)
     }
     MenuAdd(menu, g_traySound ? MF_CHECKED : 0, 45, tr(TR_M_TRAY_SOUND));
     MenuAdd(menu, 0, 50, tr(TR_M_PLAYBACK));   /* 打开播放设置弹窗 */
+    MenuAdd(menu, 0, 51, tr(TR_M_LISTENBRAINZ));
     MenuAddSep(menu);
     MenuAdd(menu, 0, 22, tr(TR_M_IMPORT));
     MenuAdd(exp, 0, 23, tr(TR_M_EXP_OPML));
@@ -14562,6 +15052,10 @@ static void OnSettingsButton(void)
     }
     if (cmd == 50) {                /* 播放缓冲与重连弹窗 */
         ShowPlaybackSettings();
+        return;
+    }
+    if (cmd == 51) {                /* ListenBrainz 上传设置 */
+        ShowListenBrainz();
         return;
     }
     if (cmd == 4) {
@@ -17568,6 +18062,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     InvalidateRect(g_sldSeek, NULL, FALSE);
                 }
             }
+            LbTick();   /* ListenBrainz：累计真实播放时长，达标后上传 */
             if (pos >= 0) {
                 g_posSec = (int)(pos / 10000000);              /* 供手机 /status 读 */
                 g_durSec = g_dur100ns > 0 ? (int)(g_dur100ns / 10000000) : 0;

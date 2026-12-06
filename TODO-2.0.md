@@ -56,6 +56,9 @@
 - [x] 点击电台曲目 → 简介显示曲目名 + 完整本地时间（年月日 时:分），右键复制
 - [x] 重连去重：`RadioAppendCurrentTrack` 同曲目跳过
 - [x] `radio_hist.txt` 7 天自动淘汰
+- [x] ListenBrainz：设置菜单弹窗，User Token 连接 / 注销与状态显示，电台曲目、播客剧集、
+      正在听 三个开关；电台听满 60 秒记 listen，播客半程或 4 分钟（至少 30 秒）；
+      全部后台线程上传，配置键 lbtoken / lbuser / lbradio / lbpod / lbnow
 - [ ] 电台当前曲目异步查 iTunes，命中则简介显示封面 / 艺人
 - [x] 清理缓存窗口溢出（1.9 已修正）
 
