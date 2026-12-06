@@ -4133,6 +4133,42 @@ static void LbBeginTrack(int isRadio, const wchar_t *artist, const wchar_t *trac
 
 static void LbCancelTrack(void) { g_lbPendActive = 0; }
 
+/* 电台 StreamTitle 常常只有一整串 "Artist - Title"，拆不出艺术家就会被当成曲目名，
+ * 台名反而成了艺术家，ListenBrainz/MusicBrainz 匹配与封面都会落空。
+ * 只认两侧带空白（含不间断空格）的 - / – / —，避免误伤曲名里的连字符。 */
+static void LbSplitTitle(const wchar_t *raw, wchar_t *artist, int acap,
+                         wchar_t *track, int tcap)
+{
+    const wchar_t *p, *sep = NULL;
+    artist[0] = 0;
+    track[0] = 0;
+    if (!raw) return;
+    for (p = raw; *p; p++) {
+        if (*p == L'-' || *p == 0x2013 || *p == 0x2014) {
+            wchar_t before = p > raw ? p[-1] : L' ';
+            wchar_t after = p[1];
+            int bsp = (before == L' ' || before == L'\t' || before == 0x00A0);
+            int asp = (after == L' ' || after == L'\t' || after == 0x00A0 || after == 0);
+            if (bsp && asp) { sep = p; break; }
+        }
+    }
+    if (!sep) {
+        wcsncpy(track, raw, tcap - 1);
+        track[tcap - 1] = 0;
+        return;
+    }
+    {
+        int n = (int)(sep - raw);
+        while (n > 0 && (raw[n-1] == L' ' || raw[n-1] == L'\t' || raw[n-1] == 0x00A0)) n--;
+        if (n >= acap) n = acap - 1;
+        if (n > 0) { wcsncpy(artist, raw, n); artist[n] = 0; }
+    }
+    p = sep + 1;
+    while (*p == L' ' || *p == L'\t' || *p == 0x00A0) p++;
+    wcsncpy(track, p, tcap - 1);
+    track[tcap - 1] = 0;
+}
+
 /* 在 100ms 播放定时器里调用；只有播放中才被调用，所以暂停不会虚增收听时长 */
 static void LbTick(void)
 {
@@ -9865,9 +9901,15 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
             FillRadioHistory(g_radioPlayIdx);
         else RadioHistAddRow(line, g_radios[g_radioPlayIdx].histCount - 1);   /* 不在电台页就别动播客剧集列表 */
     }
-    /* ListenBrainz：电台换曲；artist 缺失时用台名，保证上报字段完整 */
-    LbBeginTrack(1, (artist && artist[0]) ? artist : r->name,
-                 (title && title[0]) ? title : L"?", r->name);
+    /* ListenBrainz：电台换曲。元数据只有一整串时先拆 "艺术家 - 曲目"，
+     * 实在拆不出来再用台名兜底，保证上报字段完整 */
+    if (artist && artist[0]) {
+        LbBeginTrack(1, artist, (title && title[0]) ? title : L"?", r->name);
+    } else {
+        wchar_t la[256], lt[512];
+        LbSplitTitle(title ? title : L"", la, 256, lt, 512);
+        LbBeginTrack(1, la[0] ? la : r->name, lt[0] ? lt : L"?", r->name);
+    }
 }
 
 /* 多选批量删除电台（Ctrl 选中后按 Delete / 右键删除） */
