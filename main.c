@@ -4213,8 +4213,8 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CREATE:
-        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
             20, 34, 340, 24, hwnd, (HMENU)(INT_PTR)LB_EDIT, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_LB_LOGIN),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
@@ -4248,6 +4248,7 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SendDlgItemMessageW(hwnd, LB_CHK_RADIO, BM_SETCHECK, g_lbRadio ? BST_CHECKED : 0, 0);
         SendDlgItemMessageW(hwnd, LB_CHK_POD, BM_SETCHECK, g_lbPod ? BST_CHECKED : 0, 0);
         SendDlgItemMessageW(hwnd, LB_CHK_NOW, BM_SETCHECK, g_lbNow ? BST_CHECKED : 0, 0);
+        ApplyDarkTitlebar(hwnd, g_darkMode);
         return 0;
     case WM_CTLCOLOREDIT:
         SetBkColor((HDC)wp, ThPanel());
@@ -4298,6 +4299,12 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             DestroyWindow(hwnd);
         } else if (LOWORD(wp) == IDCANCEL) {
             DestroyWindow(hwnd);
+        } else if (LOWORD(wp) >= LB_CHK_RADIO && LOWORD(wp) <= LB_CHK_NOW) {
+            /* BS_OWNERDRAW 不会自己维护勾选状态，点击时手动翻转 */
+            HWND b = (HWND)lp;
+            int on = (int)SendMessageW(b, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            SendMessageW(b, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+            InvalidateRect(hwnd, NULL, TRUE);
         } else {
             InvalidateRect(hwnd, NULL, TRUE);   /* 勾选框自绘刷新 */
         }
@@ -11086,6 +11093,7 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
         }
+        ApplyDarkTitlebar(hwnd, g_darkMode);
         return 0;
     }
     case WM_HSCROLL: {  /* 拖动任一滑块：更新编辑值并重画数值 */
