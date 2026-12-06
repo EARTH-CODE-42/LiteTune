@@ -454,6 +454,9 @@ static wchar_t  g_cacheDir[MAX_PATH] = L"";
 static int      g_cacheDays = 30;   /* 自动清理天数：0=关（配置 cachedays，默认 30） */
 static int      g_autoRefreshMin = 60; /* 自动刷新间隔（分钟）：0=关（配置 autorefresh，默认 60） */
 static int      g_traySound = 1;    /* 托盘新剧集提示音：1=开（配置 traysound，默认 1） */
+static int      g_prebufMs = 0;     /* 电台预缓冲毫秒：0=自动（配置 prebuf，默认自动） */
+static int      g_reconnectDelayMs = 2000; /* 断线重连延迟（配置 recondelay，默认 2000） */
+static int      g_reconnectMax = 3; /* 重连次数：-1=关 0=无限 >0=次数（配置 reconmax，默认 3） */
 
 /* 工具提示 */
 static HWND     g_hwndTip = NULL;        /* 系统 tooltip：按钮 */
@@ -737,6 +740,9 @@ enum {
     TR_COL_TRACK, TR_COL_TIME,
     TR_F_NOW, TR_F_BITRATE, TR_F_FORMAT, TR_F_GENRE,
     TR_F_SR, TR_F_CH, TR_CTX_REFRESH_N_FMT, TR_CTX_DEL_PODCACHE_N_FMT,
+    TR_M_PLAYBACK, TR_M_PREBUF, TR_PB_AUTO, TR_PB_SEC_FMT,
+    TR_M_RECONNECT, TR_RC_TIMES_FMT, TR_RC_INF, TR_M_RECONNECT_DELAY,
+    TR_PLAY_SET_FMT,
     TR_N
 };
 
@@ -872,7 +878,10 @@ static const wchar_t *tr(int id)
         L"电台数量已达上限", L"还没有电台，右键空白处添加",
         L"曲目", L"时间",
         L"正在播放", L"码率", L"格式", L"类型",
-        L"采样率", L"声道", L"刷新 %d 个播客", L"删除 %d 个播客的缓存文件"
+        L"采样率", L"声道", L"刷新 %d 个播客", L"删除 %d 个播客的缓存文件",
+        L"播放缓冲与重连", L"电台预缓冲", L"自动", L"%d 秒",
+        L"断线重连", L"%d 次", L"无限", L"重连延迟",
+        L"播放设置已更新"
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1026,7 +1035,10 @@ static const wchar_t *tr(int id)
         L"Track", L"Time",
         L"Now Playing", L"Bitrate", L"Format", L"Genre",
         L"Sample rate", L"Channels", L"Refresh %d podcasts",
-        L"Delete cache files of %d podcasts"
+        L"Delete cache files of %d podcasts",
+        L"Playback & Reconnect", L"Radio prebuffer", L"Auto", L"%d s",
+        L"Auto-reconnect", L"%d tries", L"Unlimited", L"Reconnect delay",
+        L"Playback settings updated"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -5688,6 +5700,22 @@ static void ParseConfigLine(char *line)
         else if (strcmp(s, "traysound") == 0) {
             g_traySound = (atoi(val) != 0);
         }
+        else if (strcmp(s, "prebuf") == 0) {
+            g_prebufMs = atoi(val);
+            if (g_prebufMs < 0) g_prebufMs = 0;
+            if (g_prebufMs > 0 && g_prebufMs < 300) g_prebufMs = 300;
+            if (g_prebufMs > 10000) g_prebufMs = 10000;
+        }
+        else if (strcmp(s, "recondelay") == 0) {
+            g_reconnectDelayMs = atoi(val);
+            if (g_reconnectDelayMs < 0) g_reconnectDelayMs = 2000;
+            if (g_reconnectDelayMs > 60000) g_reconnectDelayMs = 60000;
+        }
+        else if (strcmp(s, "reconmax") == 0) {
+            g_reconnectMax = atoi(val);
+            if (g_reconnectMax < -1) g_reconnectMax = -1;
+            if (g_reconnectMax > 100) g_reconnectMax = 100;
+        }
         else if (strcmp(s, "radio") == 0) {
             /* 格式 radio=<utf8台名>\t<utf8流地址> */
             char *tab = strchr(val, '\t');
@@ -5884,6 +5912,9 @@ static void LoadConfig(void)
     g_cfgExternal = 0;
     g_autoRefreshMin = 60;
     g_traySound = 1;
+    g_prebufMs = 0;
+    g_reconnectDelayMs = 2000;
+    g_reconnectMax = 3;
     free(g_resumeUrl); g_resumeUrl = NULL;
     g_resumeSec = 0;
     g_resumePaused = 0;
@@ -6008,6 +6039,9 @@ static char *BuildConfigText(DWORD *lenOut)
     if (g_autoRefreshMin != 60)   /* 默认 60 分钟不写入 */
         SbAddf(&sb, "autorefresh=%d\n", g_autoRefreshMin);
     if (!g_traySound) SbAddf(&sb, "traysound=0\n");   /* 默认开，仅关时记录 */
+    if (g_prebufMs > 0) SbAddf(&sb, "prebuf=%d\n", g_prebufMs);
+    if (g_reconnectDelayMs != 2000) SbAddf(&sb, "recondelay=%d\n", g_reconnectDelayMs);
+    if (g_reconnectMax != 3) SbAddf(&sb, "reconmax=%d\n", g_reconnectMax);
 
     SbAddf(&sb, "\n[lastplayed]\n");
     /* 续播记忆：明确记录最后在播的是播客(1)还是电台(2)，与退出时停在哪个页签无关。
@@ -7682,7 +7716,10 @@ static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
     PbSetVolume(p, (int)SendMessageW(g_sldVol, TBM_GETPOS, 0, 0));
     PbSetMute(p, g_muted ? 1 : 0);
     PbSetRate(p, g_speed);
-    if (isRadio) PbSetReconnect(p, 2000, 3);   /* 连续 3 次连不上才报错 */
+    if (isRadio) {
+        PbSetReconnect(p, g_reconnectDelayMs, g_reconnectMax);
+        if (g_prebufMs > 0) PbSetBufferMs(p, g_prebufMs);
+    }
     g_pbPlayer = p;   /* 先挂上再 Open：首个事件不会因身份比对被丢 */
     if (PbOpen(p, path ? path : L"", isRadio) != 0) {
         g_pbPlayer = NULL;
@@ -14154,6 +14191,13 @@ static void TogglePhoneServer(void)
     }
 }
 
+/* 设置里改重连参数：当前会话立即生效；预缓冲只在下次开台时应用 */
+static void ApplyPlaybackSettings(void)
+{
+    PbPlayer *p = (PbPlayer*)g_pbPlayer;
+    if (p) PbSetReconnect(p, g_reconnectDelayMs, g_reconnectMax);
+}
+
 static void OnSettingsButton(void)
 {
     HMENU menu = CreatePopupMenu();
@@ -14204,6 +14248,38 @@ static void OnSettingsButton(void)
         MenuAddPopup(menu, ar, tr(TR_M_AUTOREFRESH), 0);
     }
     MenuAdd(menu, g_traySound ? MF_CHECKED : 0, 45, tr(TR_M_TRAY_SOUND));
+    {
+        /* 播放缓冲与重连：预缓冲 / 重连次数 / 重连延迟 */
+        HMENU pb = CreatePopupMenu();
+        HMENU pbs = CreatePopupMenu();
+        HMENU rcs = CreatePopupMenu();
+        HMENU rds = CreatePopupMenu();
+        static const int pvals[] = { 0, 1000, 2000, 4000 };
+        static const int dvals[] = { 1000, 2000, 5000 };
+        wchar_t t[32];
+        int pi;
+        MenuAdd(pbs, g_prebufMs == 0 ? MF_CHECKED : 0, 50, tr(TR_PB_AUTO));
+        for (pi = 1; pi < 4; pi++) {
+            swprintf(t, 32, tr(TR_PB_SEC_FMT), pvals[pi] / 1000);
+            MenuAdd(pbs, g_prebufMs == pvals[pi] ? MF_CHECKED : 0, 50 + pi, t);
+        }
+        MenuAddPopup(pb, pbs, tr(TR_M_PREBUF), 0);
+
+        MenuAdd(rcs, g_reconnectMax < 0 ? MF_CHECKED : 0, 60, tr(TR_CC_OFF));
+        swprintf(t, 32, tr(TR_RC_TIMES_FMT), 1);
+        MenuAdd(rcs, g_reconnectMax == 1 ? MF_CHECKED : 0, 61, t);
+        swprintf(t, 32, tr(TR_RC_TIMES_FMT), 3);
+        MenuAdd(rcs, g_reconnectMax == 3 ? MF_CHECKED : 0, 62, t);
+        MenuAdd(rcs, g_reconnectMax == 0 ? MF_CHECKED : 0, 63, tr(TR_RC_INF));
+        MenuAddPopup(pb, rcs, tr(TR_M_RECONNECT), 0);
+
+        for (pi = 0; pi < 3; pi++) {
+            swprintf(t, 32, tr(TR_PB_SEC_FMT), dvals[pi] / 1000);
+            MenuAdd(rds, g_reconnectDelayMs == dvals[pi] ? MF_CHECKED : 0, 70 + pi, t);
+        }
+        MenuAddPopup(pb, rds, tr(TR_M_RECONNECT_DELAY), 0);
+        MenuAddPopup(menu, pb, tr(TR_M_PLAYBACK), 0);
+    }
     MenuAddSep(menu);
     MenuAdd(menu, 0, 22, tr(TR_M_IMPORT));
     MenuAdd(exp, 0, 23, tr(TR_M_EXP_OPML));
@@ -14280,6 +14356,26 @@ static void OnSettingsButton(void)
     if (cmd == 45) {
         g_traySound = !g_traySound;
         SetStatusTemp(g_traySound ? tr(TR_SOUND_ON) : tr(TR_SOUND_OFF));
+        return;
+    }
+    if (cmd >= 50 && cmd <= 53) {   /* 电台预缓冲：自动/1/2/4 秒 */
+        static const int vals[] = { 0, 1000, 2000, 4000 };
+        g_prebufMs = vals[cmd - 50];
+        SetStatusTemp(tr(TR_PLAY_SET_FMT));
+        return;
+    }
+    if (cmd >= 60 && cmd <= 63) {   /* 重连次数：关/1/3/无限 */
+        static const int vals[] = { -1, 1, 3, 0 };
+        g_reconnectMax = vals[cmd - 60];
+        ApplyPlaybackSettings();
+        SetStatusTemp(tr(TR_PLAY_SET_FMT));
+        return;
+    }
+    if (cmd >= 70 && cmd <= 72) {   /* 重连延迟：1/2/5 秒 */
+        static const int vals[] = { 1000, 2000, 5000 };
+        g_reconnectDelayMs = vals[cmd - 70];
+        ApplyPlaybackSettings();
+        SetStatusTemp(tr(TR_PLAY_SET_FMT));
         return;
     }
     if (cmd == 4) {
@@ -19336,7 +19432,7 @@ static DWORD WINAPI PumpThread(LPVOID param)
         if (r == SESS_END) { DrainAndEnd(p); break; }
         if (r != SESS_RETRY || p->stop) break;
         attempt++;
-        if (p->maxTries > 0 && attempt > p->maxTries) {
+        if (p->maxTries < 0 || (p->maxTries > 0 && attempt > p->maxTries)) {
             if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_OPEN, 0);
             break;
         }
@@ -19502,7 +19598,7 @@ void PbSetReconnect(PbPlayer *p, int delayMs, int maxTries)
     if (!p) return;
     if (delayMs < 0) delayMs = 0;
     if (delayMs > 60000) delayMs = 60000;
-    if (maxTries < 0) maxTries = 0;
+    if (maxTries < -1) maxTries = -1;   /* -1 = 不重连 */
     p->reconnectDelayMs = delayMs;
     p->maxTries = maxTries;
 }
