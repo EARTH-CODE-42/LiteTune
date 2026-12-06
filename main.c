@@ -10537,6 +10537,169 @@ static void ShowCleanCacheDialog(int scope, int types)
     }
 }
 
+/* ================= 播放设置弹窗 =================
+ * 容量（秒）/ 预缓冲（占容量百分比）/ 重连延迟（0.5 秒步进）/ 重连次数。
+ * 只作用于电台；本地播客仍用短缓冲保证 seek、倍速响应。
+ * 重连参数确定后立即生效，容量与预缓冲在下次开台时生效。 */
+static void ApplyPlaybackSettings(void);
+static HWND g_psDlg;
+static int  g_psCap, g_psPct, g_psDelay, g_psRetry;
+enum { PS_SLD_CAP = 1200, PS_SLD_PRE, PS_SLD_DELAY, PS_SLD_RETRY };
+
+static void PsValueText(int i, wchar_t *out, int cap)
+{
+    switch (i) {
+    case 0:
+        swprintf(out, cap, tr(TR_PB_SEC_FMT), g_psCap);
+        break;
+    case 1: {
+        int ms = g_psCap * 1000 * g_psPct / 100;
+        swprintf(out, cap, tr(TR_PS_PRE_VAL_FMT), g_psPct, ms / 1000, (ms % 1000) / 100);
+        break;
+    }
+    case 2:
+        swprintf(out, cap, tr(TR_PS_SEC1_FMT), g_psDelay / 2, (g_psDelay % 2) * 5);
+        break;
+    default:
+        if (g_psRetry == 0) wcscpy_s(out, cap, tr(TR_CC_OFF));
+        else if (g_psRetry >= 11) wcscpy_s(out, cap, tr(TR_RC_INF));
+        else swprintf(out, cap, tr(TR_RC_TIMES_FMT), g_psRetry);
+        break;
+    }
+}
+
+static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        static const int mins[4] = { 1, 5, 0, 0 };
+        static const int maxs[4] = { 30, 95, 20, 11 };
+        int vals[4];
+        int i;
+        vals[0] = g_psCap; vals[1] = g_psPct;
+        vals[2] = g_psDelay; vals[3] = g_psRetry;
+        for (i = 0; i < 4; i++) {
+            HWND s = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_NOTICKS,
+                20, 30 + i * 52, 340, 22, hwnd,
+                (HMENU)(INT_PTR)(PS_SLD_CAP + i), NULL, NULL);
+            SendMessageW(s, TBM_SETRANGEMIN, FALSE, mins[i]);
+            SendMessageW(s, TBM_SETRANGEMAX, TRUE, maxs[i]);
+            SendMessageW(s, TBM_SETPOS, TRUE, vals[i]);
+        }
+        CreateWindowExW(0, L"BUTTON", tr(TR_OK),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
+            180, 248, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            270, 248, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
+        {   /* 统一字体 */
+            HWND c = GetWindow(hwnd, GW_CHILD);
+            while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
+        }
+        return 0;
+    }
+    case WM_HSCROLL: {  /* 拖动任一滑块：更新编辑值并重画数值 */
+        int id = (int)GetDlgCtrlID((HWND)lp);
+        int pos = (int)SendMessageW((HWND)lp, TBM_GETPOS, 0, 0);
+        if (id == PS_SLD_CAP) g_psCap = pos;
+        else if (id == PS_SLD_PRE) g_psPct = pos;
+        else if (id == PS_SLD_DELAY) g_psDelay = pos;
+        else if (id == PS_SLD_RETRY) g_psRetry = pos;
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    }
+    case WM_NOTIFY: {   /* 滑块暗色自绘，与主窗口同一套 */
+        NMHDR *nm = (NMHDR*)lp;
+        if (nm->code == NM_CUSTOMDRAW) {
+            NMCUSTOMDRAW *cd = (NMCUSTOMDRAW*)lp;
+            if (cd->dwDrawStage == CDDS_PREPAINT)
+                return DrawSliderTrack(cd) ? CDRF_SKIPDEFAULT : CDRF_DODEFAULT;
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            g_radioBufMs = g_psCap * 1000;
+            g_prebufPct = g_psPct;
+            g_reconnectDelayMs = g_psDelay * 500;
+            g_reconnectMax = g_psRetry == 0 ? -1 : (g_psRetry >= 11 ? 0 : g_psRetry);
+            ApplyPlaybackSettings();
+            SetStatusTemp(tr(TR_PLAY_SET_FMT));
+            DestroyWindow(hwnd);
+        } else if (LOWORD(wp) == IDCANCEL) {
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    case WM_DRAWITEM:
+        ClDrawItem((const DRAWITEMSTRUCT*)lp);   /* 只用到其中 OK/Cancel 按钮绘制 */
+        return TRUE;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        static const int labels[4] = { TR_PS_CAP, TR_PS_PRE, TR_PS_DELAY, TR_PS_RETRY };
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        HFONT of;
+        RECT rc;
+        int i;
+        GetClientRect(hwnd, &rc);
+        FillRectColor(dc, &rc, ThPanel());
+        SetBkMode(dc, TRANSPARENT);
+        of = (HFONT)SelectObject(dc, g_font);
+        for (i = 0; i < 4; i++) {
+            const wchar_t *name = tr(labels[i]);
+            wchar_t val[64];
+            RECT vr;
+            SetTextColor(dc, ThText());
+            TextOutW(dc, 20, 10 + i * 52, name, (int)wcslen(name));
+            PsValueText(i, val, 64);
+            vr.left = 160; vr.right = 360;
+            vr.top = 10 + i * 52; vr.bottom = vr.top + 18;
+            SetTextColor(dc, ThDim());
+            DrawTextW(dc, val, -1, &vr, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(dc, g_fontSmall ? g_fontSmall : g_font);
+        {
+            const wchar_t *hint = tr(TR_PS_HINT);
+            RECT hr = { 20, 218, 360, 240 };
+            DrawTextW(dc, hint, -1, &hr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(dc, of);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_psDlg = NULL;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowPlaybackSettings(void)
+{
+    if (g_psDlg && IsWindow(g_psDlg)) { SetForegroundWindow(g_psDlg); return; }
+    RegDlgClass(L"LTPlaySettings", PlaySetDlgProc);
+    g_psCap = g_radioBufMs / 1000;
+    if (g_psCap < 1) g_psCap = 1;
+    if (g_psCap > 30) g_psCap = 30;
+    g_psPct = g_prebufPct;
+    g_psDelay = g_reconnectDelayMs / 500;
+    if (g_psDelay > 20) g_psDelay = 20;
+    g_psRetry = g_reconnectMax < 0 ? 0 : (g_reconnectMax == 0 ? 11 : g_reconnectMax);
+    if (g_psRetry > 11) g_psRetry = 11;
+    g_psDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        L"LTPlaySettings", tr(TR_M_PLAYBACK),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 400, 320, g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_psDlg) return;
+    CenterDlg(g_psDlg);
+    RunModalDlg(g_psDlg, g_psDlg, 0);
+}
+
 /* 下载单集到缓存：选中该行后走批量缓存队列（StartBatchCache 读列表选中） */
 static void DownloadSingleEpisode(int pod, int ep)
 {
@@ -14318,38 +14481,7 @@ static void OnSettingsButton(void)
         MenuAddPopup(menu, ar, tr(TR_M_AUTOREFRESH), 0);
     }
     MenuAdd(menu, g_traySound ? MF_CHECKED : 0, 45, tr(TR_M_TRAY_SOUND));
-    {
-        /* 播放缓冲与重连：预缓冲 / 重连次数 / 重连延迟 */
-        HMENU pb = CreatePopupMenu();
-        HMENU pbs = CreatePopupMenu();
-        HMENU rcs = CreatePopupMenu();
-        HMENU rds = CreatePopupMenu();
-        static const int pvals[] = { 0, 1000, 2000, 4000 };
-        static const int dvals[] = { 1000, 2000, 5000 };
-        wchar_t t[32];
-        int pi;
-        MenuAdd(pbs, g_prebufMs == 0 ? MF_CHECKED : 0, 50, tr(TR_PB_AUTO));
-        for (pi = 1; pi < 4; pi++) {
-            swprintf(t, 32, tr(TR_PB_SEC_FMT), pvals[pi] / 1000);
-            MenuAdd(pbs, g_prebufMs == pvals[pi] ? MF_CHECKED : 0, 50 + pi, t);
-        }
-        MenuAddPopup(pb, pbs, tr(TR_M_PREBUF), 0);
-
-        MenuAdd(rcs, g_reconnectMax < 0 ? MF_CHECKED : 0, 60, tr(TR_CC_OFF));
-        swprintf(t, 32, tr(TR_RC_TIMES_FMT), 1);
-        MenuAdd(rcs, g_reconnectMax == 1 ? MF_CHECKED : 0, 61, t);
-        swprintf(t, 32, tr(TR_RC_TIMES_FMT), 3);
-        MenuAdd(rcs, g_reconnectMax == 3 ? MF_CHECKED : 0, 62, t);
-        MenuAdd(rcs, g_reconnectMax == 0 ? MF_CHECKED : 0, 63, tr(TR_RC_INF));
-        MenuAddPopup(pb, rcs, tr(TR_M_RECONNECT), 0);
-
-        for (pi = 0; pi < 3; pi++) {
-            swprintf(t, 32, tr(TR_PB_SEC_FMT), dvals[pi] / 1000);
-            MenuAdd(rds, g_reconnectDelayMs == dvals[pi] ? MF_CHECKED : 0, 70 + pi, t);
-        }
-        MenuAddPopup(pb, rds, tr(TR_M_RECONNECT_DELAY), 0);
-        MenuAddPopup(menu, pb, tr(TR_M_PLAYBACK), 0);
-    }
+    MenuAdd(menu, 0, 50, tr(TR_M_PLAYBACK));   /* 打开播放设置弹窗 */
     MenuAddSep(menu);
     MenuAdd(menu, 0, 22, tr(TR_M_IMPORT));
     MenuAdd(exp, 0, 23, tr(TR_M_EXP_OPML));
@@ -14428,24 +14560,8 @@ static void OnSettingsButton(void)
         SetStatusTemp(g_traySound ? tr(TR_SOUND_ON) : tr(TR_SOUND_OFF));
         return;
     }
-    if (cmd >= 50 && cmd <= 53) {   /* 电台预缓冲：自动/1/2/4 秒 */
-        static const int vals[] = { 0, 1000, 2000, 4000 };
-        g_prebufMs = vals[cmd - 50];
-        SetStatusTemp(tr(TR_PLAY_SET_FMT));
-        return;
-    }
-    if (cmd >= 60 && cmd <= 63) {   /* 重连次数：关/1/3/无限 */
-        static const int vals[] = { -1, 1, 3, 0 };
-        g_reconnectMax = vals[cmd - 60];
-        ApplyPlaybackSettings();
-        SetStatusTemp(tr(TR_PLAY_SET_FMT));
-        return;
-    }
-    if (cmd >= 70 && cmd <= 72) {   /* 重连延迟：1/2/5 秒 */
-        static const int vals[] = { 1000, 2000, 5000 };
-        g_reconnectDelayMs = vals[cmd - 70];
-        ApplyPlaybackSettings();
-        SetStatusTemp(tr(TR_PLAY_SET_FMT));
+    if (cmd == 50) {                /* 播放缓冲与重连弹窗 */
+        ShowPlaybackSettings();
         return;
     }
     if (cmd == 4) {
