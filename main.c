@@ -3996,6 +3996,7 @@ static int      g_lbPendActive = 0, g_lbPendRadio = 0, g_lbPendSent = 0;
 static long     g_lbPendMs = 0;       /* 累计实际播放毫秒，暂停不计 */
 static long long g_lbPendUnix = 0;    /* 该曲目/剧集开始收听的 Unix 秒 */
 static wchar_t  g_lbArtist[256], g_lbTrack[512], g_lbRelease[256];
+static long     g_lbDurMs = 0;        /* 剧集真实时长，帮助 MusicBrainz 匹配；电台为 0 */
 
 static HWND     g_lbDlg;
 static wchar_t  g_lbDlgUser[64];      /* 弹窗里刚验证通过的账号名 */
@@ -4085,7 +4086,7 @@ static DWORD WINAPI LbPostThread(LPVOID param)
 /* nowPlaying=1 报“正在听”，=0 记一条 listen（带开始收听时间） */
 static void LbSend(int nowPlaying)
 {
-    char ar[768], trk[1536], rel[768];
+    char ar[768], trk[1536], rel[768], extra[96];
     LbJob *job;
     size_t cap = 4096;
     if (!g_lbToken[0]) return;
@@ -4094,6 +4095,8 @@ static void LbSend(int nowPlaying)
     LbJsonEscape(trk, sizeof(trk), g_lbTrack);
     LbJsonEscape(rel, sizeof(rel), g_lbRelease);
     if (!ar[0] || !trk[0]) return;
+    extra[0] = 0;
+    if (g_lbDurMs > 0) snprintf(extra, sizeof(extra), ",\"duration_ms\":%ld", g_lbDurMs);
     job = (LbJob*)malloc(sizeof(LbJob) + cap);
     if (!job) return;
     strcpy(job->token, g_lbToken);
@@ -4101,14 +4104,14 @@ static void LbSend(int nowPlaying)
         snprintf(job->json, cap,
             "{\"listen_type\":\"playing_now\",\"payload\":[{\"track_metadata\":{"
             "\"artist_name\":\"%s\",\"track_name\":\"%s\",\"release_name\":\"%s\","
-            "\"additional_info\":{\"media_player\":\"LiteTune\",\"submission_client\":\"LiteTune\"}}}]}",
-            ar, trk, rel);
+            "\"additional_info\":{\"media_player\":\"LiteTune\",\"submission_client\":\"LiteTune\"%s}}}]}",
+            ar, trk, rel, extra);
     } else {
         snprintf(job->json, cap,
             "{\"listen_type\":\"single\",\"payload\":[{\"listened_at\":%lld,\"track_metadata\":{"
             "\"artist_name\":\"%s\",\"track_name\":\"%s\",\"release_name\":\"%s\","
-            "\"additional_info\":{\"media_player\":\"LiteTune\",\"submission_client\":\"LiteTune\"}}}]}",
-            g_lbPendUnix, ar, trk, rel);
+            "\"additional_info\":{\"media_player\":\"LiteTune\",\"submission_client\":\"LiteTune\"%s}}}]}",
+            g_lbPendUnix, ar, trk, rel, extra);
     }
     if (!CreateThread(NULL, 0, LbPostThread, job, 0, NULL)) free(job);
 }
@@ -4123,6 +4126,7 @@ static void LbBeginTrack(int isRadio, const wchar_t *artist, const wchar_t *trac
     wcsncpy(g_lbArtist, artist ? artist : L"", 255); g_lbArtist[255] = 0;
     wcsncpy(g_lbTrack, track, 511); g_lbTrack[511] = 0;
     wcsncpy(g_lbRelease, release ? release : L"", 255); g_lbRelease[255] = 0;
+    g_lbDurMs = isRadio ? 0 : (long)(g_dur100ns / 10000);
     g_lbPendRadio = isRadio;
     g_lbPendMs = 0;
     g_lbPendSent = 0;
@@ -9902,13 +9906,13 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
         else RadioHistAddRow(line, g_radios[g_radioPlayIdx].histCount - 1);   /* 不在电台页就别动播客剧集列表 */
     }
     /* ListenBrainz：电台换曲。元数据只有一整串时先拆 "艺术家 - 曲目"，
-     * 实在拆不出来再用台名兜底，保证上报字段完整 */
+     * 实在拆不出来再用台名兜底；专辑一律留空——台名不是专辑，乱填会干扰匹配 */
     if (artist && artist[0]) {
-        LbBeginTrack(1, artist, (title && title[0]) ? title : L"?", r->name);
+        LbBeginTrack(1, artist, (title && title[0]) ? title : L"?", L"");
     } else {
         wchar_t la[256], lt[512];
         LbSplitTitle(title ? title : L"", la, 256, lt, 512);
-        LbBeginTrack(1, la[0] ? la : r->name, lt[0] ? lt : L"?", r->name);
+        LbBeginTrack(1, la[0] ? la : r->name, lt[0] ? lt : L"?", L"");
     }
 }
 
