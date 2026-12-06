@@ -750,7 +750,7 @@ enum {
     TR_PS_PRE_VAL_FMT, TR_PS_SEC1_FMT, TR_PS_HINT,
     TR_M_LISTENBRAINZ, TR_LB_TOKEN, TR_LB_LOGIN, TR_LB_LOGOUT,
     TR_LB_NONE, TR_LB_OK_FMT, TR_LB_BAD, TR_LB_CONNECTING,
-    TR_LB_CHK_RADIO, TR_LB_CHK_POD, TR_LB_CHK_NOW, TR_LB_HINT,
+    TR_LB_CHK_RADIO, TR_LB_CHK_POD, TR_LB_CHK_NOW, TR_LB_HINT, TR_LB_FAIL_FMT,
     TR_N
 };
 
@@ -894,7 +894,8 @@ static const wchar_t *tr(int id)
         L"ListenBrainz…", L"User Token", L"连接", L"注销",
         L"未连接", L"已连接：%s", L"验证失败", L"验证中…",
         L"上传电台曲目", L"上传播客剧集", L"上报“正在听”",
-        L"Token 在 listenbrainz.org 账号设置里生成，仅保存在本地配置"
+        L"Token 在 listenbrainz.org 账号设置里生成，仅保存在本地配置",
+        L"ListenBrainz 上传失败：HTTP %d"
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1057,7 +1058,8 @@ static const wchar_t *tr(int id)
         L"ListenBrainz...", L"User Token", L"Connect", L"Log out",
         L"Not connected", L"Connected: %s", L"Validation failed", L"Validating...",
         L"Scrobble radio tracks", L"Scrobble podcast episodes", L"Send Now Playing",
-        L"Create a token in your listenbrainz.org account settings; stored only in local config"
+        L"Create a token in your listenbrainz.org account settings; stored only in local config",
+        L"ListenBrainz upload failed: HTTP %d"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -3984,6 +3986,7 @@ static void DeleteRadioHistFile(void)
  * 播客：开播上报 playing_now，听到半程或 4 分钟（先到为准，至少 30 秒）记一条。
  * 所有网络请求都在独立线程里完成，UI 与播放线程不被阻塞。 */
 #define WM_APP_LB_VALIDATED (WM_APP + 60)
+#define WM_APP_LB_RESULT    (WM_APP + 61)   /* wParam = 上传 HTTP 状态码（仅失败时发） */
 
 static char    g_lbToken[160] = "";   /* User Token（配置 lbtoken，明文存本地） */
 static wchar_t g_lbUser[64] = L"";    /* 验证通过的账号名（配置 lbuser） */
@@ -4070,7 +4073,10 @@ static DWORD WINAPI LbPostThread(LPVOID param)
 {
     LbJob *job = (LbJob*)param;
     if (job) {
-        LbHttp(L"POST", L"/1/submit-listens", job->json, job->token, NULL, 0);
+        int st = LbHttp(L"POST", L"/1/submit-listens", job->json, job->token, NULL, 0);
+        /* 上传失败要能被看见，否则“已连接但没记录”无从排查；成功不打扰状态栏 */
+        if (st != 200 && g_hwnd && IsWindow(g_hwnd))
+            PostMessageW(g_hwnd, WM_APP_LB_RESULT, (WPARAM)st, 0);
         free(job);
     }
     return 0;
@@ -4189,6 +4195,8 @@ static void LbDrawCheck(const DRAWITEMSTRUCT *di)
            : di->CtlID == LB_CHK_POD ? g_lbDlgPod : g_lbDlgNow;
     int cx = rc.left + 8, cy = (rc.top + rc.bottom) / 2;
     HPEN pen, op;
+    HBRUSH fill;
+    HGDIOBJ ob;
     HFONT of;
     FillRectColor(di->hDC, &rc, ThPanel());
     GetWindowTextW(di->hwndItem, txt, 128);
@@ -4198,15 +4206,24 @@ static void LbDrawCheck(const DRAWITEMSTRUCT *di)
     of = (HFONT)SelectObject(di->hDC, g_font);
     DrawTextW(di->hDC, txt, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     SelectObject(di->hDC, of);
+    /* 圆角小方块：选中=主色实心+深色勾，未选中=面板底色+灰边，与缓冲槽同配色 */
+    fill = CreateSolidBrush(on ? ThAccent() : ThPanel());
     pen = CreatePen(PS_SOLID, 1, on ? ThAccent() : ThDim());
     op = (HPEN)SelectObject(di->hDC, pen);
-    Rectangle(di->hDC, cx - 6, cy - 6, cx + 6, cy + 6);
+    ob = SelectObject(di->hDC, fill);
+    RoundRect(di->hDC, cx - 7, cy - 7, cx + 7, cy + 7, 5, 5);
     if (on) {
+        HPEN cp = CreatePen(PS_SOLID, 2, ThWinBg());
+        HPEN cop = (HPEN)SelectObject(di->hDC, cp);
         MoveToEx(di->hDC, cx - 3, cy, NULL);
         LineTo(di->hDC, cx - 1, cy + 3);
         LineTo(di->hDC, cx + 4, cy - 4);
+        SelectObject(di->hDC, cop);
+        DeleteObject(cp);
     }
+    SelectObject(di->hDC, ob);
     SelectObject(di->hDC, op);
+    DeleteObject(fill);
     DeleteObject(pen);
 }
 
@@ -18098,6 +18115,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
         return 0;
+
+    case WM_APP_LB_RESULT: {   /* ListenBrainz 上传失败，把 HTTP 状态码亮出来 */
+        wchar_t t[96];
+        swprintf(t, 96, tr(TR_LB_FAIL_FMT), (int)wParam);
+        SetStatusTemp(t);
+        return 0;
+    }
 
     /* 手机遥控：±15 秒快退/快进 */
     case WM_APP_REMOTE_SEEK: {
