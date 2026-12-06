@@ -17790,11 +17790,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 int sel;
                 if (g_lbQuiet) return 0;    /* 程序式选行：忽略 */
                 sel = (int)SendMessageW(g_listPod, LB_GETCURSEL, 0, 0);
+                /* 多选列表点空白只会移动焦点、不发真实选中：焦点行未选中就忽略，
+                 * 否则点列表尾部空白会跳到最后一个电台/播客 */
+                if (sel < 0 ||
+                    SendMessageW(g_listPod, LB_GETSEL, sel, 0) <= 0) return 0;
                 if (g_activeTab == 1) {
+                    if (sel >= g_radioCount) return 0;
                     g_radioSel = sel;
                     FillRadioHistory(sel);
                     ShowRadioDetail(sel);
                 } else {
+                    if (sel > g_podCount) return 0;
                     /* 用户点选 = 已看：清掉该播客的新剧集角标
                      *（程序式 LB_SETCURSEL 不触发 LBN_SELCHANGE，角标保留） */
                     if (sel >= 0 && sel < g_podCount && g_pods[sel].newCount > 0 &&
@@ -17818,6 +17824,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             /* 双击播客：播橙色（上次听到）剧集，无记录则从第 1 集开始 */
             if (LOWORD(wParam) == IDC_LIST_POD) {
                 int sel = (int)SendMessageW(g_listPod, LB_GETCURSEL, 0, 0);
+                /* 空白处双击同样只动焦点，不应播放焦点行 */
+                if (sel < 0 ||
+                    SendMessageW(g_listPod, LB_GETSEL, sel, 0) <= 0) return 0;
                 if (g_activeTab == 1) PlayRadioStation(sel);
                 else PlayPodcastDefault(sel);
             }
