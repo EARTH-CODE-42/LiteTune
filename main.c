@@ -3998,6 +3998,8 @@ static HWND     g_lbDlg;
 static wchar_t  g_lbDlgUser[64];      /* 弹窗里刚验证通过的账号名 */
 static char     g_lbDlgToken[160];    /* 已验证通过的 Token，用于判断输入是否被改 */
 static int      g_lbDlgState = 0;     /* 0=未连接 1=已连接 2=验证失败 3=验证中 */
+static int      g_lbDlgRadio, g_lbDlgPod, g_lbDlgNow;   /* 勾选状态由弹窗自己保存 */
+enum { LB_EDIT = 1300, LB_LOGIN, LB_LOGOUT, LB_CHK_RADIO, LB_CHK_POD, LB_CHK_NOW };
 
 typedef struct { char token[160]; char json[1]; } LbJob;
 typedef struct { int ok; wchar_t user[64]; } LbValResult;
@@ -4183,7 +4185,8 @@ static void LbDrawCheck(const DRAWITEMSTRUCT *di)
 {
     RECT rc = di->rcItem, trc;
     wchar_t txt[128];
-    int on = (int)SendMessageW(di->hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    int on = di->CtlID == LB_CHK_RADIO ? g_lbDlgRadio
+           : di->CtlID == LB_CHK_POD ? g_lbDlgPod : g_lbDlgNow;
     int cx = rc.left + 8, cy = (rc.top + rc.bottom) / 2;
     HPEN pen, op;
     HFONT of;
@@ -4207,8 +4210,6 @@ static void LbDrawCheck(const DRAWITEMSTRUCT *di)
     DeleteObject(pen);
 }
 
-enum { LB_EDIT = 1300, LB_LOGIN, LB_LOGOUT, LB_CHK_RADIO, LB_CHK_POD, LB_CHK_NOW };
-
 static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -4223,13 +4224,13 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             130, 74, 100, 26, hwnd, (HMENU)(INT_PTR)LB_LOGOUT, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_RADIO),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             16, 118, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_RADIO, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_POD),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             16, 144, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_POD, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_NOW),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             16, 170, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_NOW, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
@@ -4245,9 +4246,6 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (w) { SetDlgItemTextW(hwnd, LB_EDIT, w); free(w); }
             }
         }
-        SendDlgItemMessageW(hwnd, LB_CHK_RADIO, BM_SETCHECK, g_lbRadio ? BST_CHECKED : 0, 0);
-        SendDlgItemMessageW(hwnd, LB_CHK_POD, BM_SETCHECK, g_lbPod ? BST_CHECKED : 0, 0);
-        SendDlgItemMessageW(hwnd, LB_CHK_NOW, BM_SETCHECK, g_lbNow ? BST_CHECKED : 0, 0);
         ApplyDarkTitlebar(hwnd, g_darkMode);
         return 0;
     case WM_CTLCOLOREDIT:
@@ -4293,17 +4291,17 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 free(tok);
             }
-            g_lbRadio = (int)SendDlgItemMessageW(hwnd, LB_CHK_RADIO, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            g_lbPod   = (int)SendDlgItemMessageW(hwnd, LB_CHK_POD, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            g_lbNow   = (int)SendDlgItemMessageW(hwnd, LB_CHK_NOW, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_lbRadio = g_lbDlgRadio;
+            g_lbPod   = g_lbDlgPod;
+            g_lbNow   = g_lbDlgNow;
             DestroyWindow(hwnd);
         } else if (LOWORD(wp) == IDCANCEL) {
             DestroyWindow(hwnd);
         } else if (LOWORD(wp) >= LB_CHK_RADIO && LOWORD(wp) <= LB_CHK_NOW) {
-            /* BS_OWNERDRAW 不会自己维护勾选状态，点击时手动翻转 */
-            HWND b = (HWND)lp;
-            int on = (int)SendMessageW(b, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            SendMessageW(b, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+            /* 与清理缓存弹窗同款：状态自己保存，点击翻转后整窗重绘 */
+            if (LOWORD(wp) == LB_CHK_RADIO) g_lbDlgRadio = !g_lbDlgRadio;
+            else if (LOWORD(wp) == LB_CHK_POD) g_lbDlgPod = !g_lbDlgPod;
+            else g_lbDlgNow = !g_lbDlgNow;
             InvalidateRect(hwnd, NULL, TRUE);
         } else {
             InvalidateRect(hwnd, NULL, TRUE);   /* 勾选框自绘刷新 */
@@ -4391,6 +4389,7 @@ static void ShowListenBrainz(void)
     wcscpy_s(g_lbDlgUser, 64, g_lbUser);
     strcpy(g_lbDlgToken, g_lbToken);
     g_lbDlgState = g_lbUser[0] ? 1 : 0;
+    g_lbDlgRadio = g_lbRadio; g_lbDlgPod = g_lbPod; g_lbDlgNow = g_lbNow;
     g_lbDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         L"LTListenBrainz", tr(TR_M_LISTENBRAINZ),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
@@ -18089,6 +18088,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     SubTick((double)pos / 10000000.0);
             }
         }
+        /* 电台暂停：引擎仍在攒缓冲到容量上限，缓冲槽与余量秒数继续刷新 */
+        if (g_playState == 2 && g_radioPlayIdx >= 0 && g_pbHasPlayer) {
+            int bms = PbGetBufferedMs((PbPlayer*)g_pbPlayer);
+            if (bms != g_bufMs) {
+                g_bufMs = bms;
+                InvalidateRect(g_sldSeek, NULL, FALSE);
+                ShowTimeLabel(g_posSec, 0);
+            }
+        }
         return 0;
 
     /* 手机遥控：±15 秒快退/快进 */
@@ -19961,7 +19969,7 @@ static int PumpSession(PbPlayer *p)
                 int fl2;
 
                 if (p->stop) { sess = SESS_FATAL; break; }
-                if (p->paused) { Sleep(20); continue; }
+                if (p->paused && !p->isRadio) { Sleep(20); continue; }
 
                 fl2 = AacFrame(&s, ab, frame, PB_FRAME_CAP);
                 if (fl2 == -2) { sess = SESS_FATAL; break; }
@@ -20084,7 +20092,9 @@ static int PumpSession(PbPlayer *p)
                 }
             }
 
-            if (p->paused) { Sleep(20); continue; }
+            /* 电台暂停也继续缓存：RingWrite 满了会自己等，恢复即可出声；
+             * 本地文件暂停即停解码，保持短缓冲与操作响应 */
+            if (p->paused && !p->isRadio) { Sleep(20); continue; }
 
             mr = ma_decoder_read_pcm_frames(&dec, pcmIn, PB_MP3_CHUNK, &got);
             if (got > 0) {
