@@ -117,6 +117,7 @@ void PbSetMute(PbPlayer *p, int mute);
 long long PbGetPosMs(PbPlayer *p);
 long long PbGetDurMs(PbPlayer *p);
 int  PbGetBuffering(PbPlayer *p);              /* 0..100 */
+int  PbGetBufferedMs(PbPlayer *p);             /* 当前环形缓冲余量（毫秒） */
 void PbGetFormat(PbPlayer *p, int *rate, int *ch, int *kbps,
                  wchar_t *codec, int codecCap);
 int  PbGetIcyTitle(PbPlayer *p, wchar_t *out, int cap);
@@ -124,7 +125,8 @@ int  PbGetIcyName(PbPlayer *p, wchar_t *out, int cap);
 void PbGetIcyInfo(PbPlayer *p, PbIcyInfo *out);
 
 void PbSetPcmSink(PbPlayer *p, PbPcmFn fn, void *user);
-void PbSetBufferMs(PbPlayer *p, int ms);       /* 预缓冲秒数，0 = 默认 */
+void PbSetBufferMs(PbPlayer *p, int ms);       /* 预缓冲毫秒，0 = 默认 */
+void PbSetRingMs(PbPlayer *p, int ms);         /* 电台环形缓冲容量（毫秒），开播前设置 */
 void PbSetReconnect(PbPlayer *p, int delayMs, int maxTries);  /* maxTries 0 = 无限 */
 
 /* 第三方库：实现随本文件一次编译，仓库不再有独立的 .c 实现单元。
@@ -454,9 +456,12 @@ static wchar_t  g_cacheDir[MAX_PATH] = L"";
 static int      g_cacheDays = 30;   /* 自动清理天数：0=关（配置 cachedays，默认 30） */
 static int      g_autoRefreshMin = 60; /* 自动刷新间隔（分钟）：0=关（配置 autorefresh，默认 60） */
 static int      g_traySound = 1;    /* 托盘新剧集提示音：1=开（配置 traysound，默认 1） */
-static int      g_prebufMs = 0;     /* 电台预缓冲毫秒：0=自动（配置 prebuf，默认自动） */
+static int      g_radioBufMs = 5000; /* 电台环形缓冲容量毫秒（配置 radiobuf，默认 5000） */
+static int      g_prebufPct = 40;   /* 预缓冲占容量百分比（配置 prebufpct，默认 40 = 2 秒） */
 static int      g_reconnectDelayMs = 2000; /* 断线重连延迟（配置 recondelay，默认 2000） */
 static int      g_reconnectMax = 3; /* 重连次数：-1=关 0=无限 >0=次数（配置 reconmax，默认 3） */
+static int      g_bufMs = 0;        /* 电台当前缓冲余量（毫秒），100ms 定时器刷新 */
+#define RADIO_BUF_DEFAULT_MS 5000   /* 电台缓冲槽默认容量 */
 
 /* 工具提示 */
 static HWND     g_hwndTip = NULL;        /* 系统 tooltip：按钮 */
@@ -740,9 +745,9 @@ enum {
     TR_COL_TRACK, TR_COL_TIME,
     TR_F_NOW, TR_F_BITRATE, TR_F_FORMAT, TR_F_GENRE,
     TR_F_SR, TR_F_CH, TR_CTX_REFRESH_N_FMT, TR_CTX_DEL_PODCACHE_N_FMT,
-    TR_M_PLAYBACK, TR_M_PREBUF, TR_PB_AUTO, TR_PB_SEC_FMT,
-    TR_M_RECONNECT, TR_RC_TIMES_FMT, TR_RC_INF, TR_M_RECONNECT_DELAY,
-    TR_PLAY_SET_FMT,
+    TR_M_PLAYBACK, TR_PB_SEC_FMT, TR_RC_TIMES_FMT, TR_RC_INF, TR_PLAY_SET_FMT,
+    TR_PS_CAP, TR_PS_PRE, TR_PS_DELAY, TR_PS_RETRY,
+    TR_PS_PRE_VAL_FMT, TR_PS_SEC1_FMT, TR_PS_HINT,
     TR_N
 };
 
@@ -879,9 +884,10 @@ static const wchar_t *tr(int id)
         L"曲目", L"时间",
         L"正在播放", L"码率", L"格式", L"类型",
         L"采样率", L"声道", L"刷新 %d 个播客", L"删除 %d 个播客的缓存文件",
-        L"播放缓冲与重连", L"电台预缓冲", L"自动", L"%d 秒",
-        L"断线重连", L"%d 次", L"无限", L"重连延迟",
-        L"播放设置已更新"
+        L"播放缓冲与重连", L"%d 秒", L"%d 次", L"无限", L"播放设置已更新",
+        L"缓冲容量", L"预缓冲", L"重连延迟", L"重连次数",
+        L"%d%%（%d.%d 秒）", L"%d.%d 秒",
+        L"预缓冲只在开播和卡顿后生效；播放中可一直缓存到容量上限"
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1036,9 +1042,11 @@ static const wchar_t *tr(int id)
         L"Now Playing", L"Bitrate", L"Format", L"Genre",
         L"Sample rate", L"Channels", L"Refresh %d podcasts",
         L"Delete cache files of %d podcasts",
-        L"Playback & Reconnect", L"Radio prebuffer", L"Auto", L"%d s",
-        L"Auto-reconnect", L"%d tries", L"Unlimited", L"Reconnect delay",
-        L"Playback settings updated"
+        L"Playback & Reconnect", L"%d s", L"%d tries", L"Unlimited",
+        L"Playback settings updated",
+        L"Buffer capacity", L"Prebuffer", L"Reconnect delay", L"Reconnect retries",
+        L"%d%% (%d.%d s)", L"%d.%d s",
+        L"Prebuffer applies at start and after stalls; playback can fill up to capacity"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -1840,6 +1848,44 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
     tr.left = ch.left; tr.right = ch.right;
     tr.top = cy - 2; tr.bottom = cy + 2;
 
+    /* 电台：进度条没有时间线含义，改成缓冲槽——蓝色填充=余量，
+     * 细刻度=预缓冲阈值；余量数值由 ShowTimeLabel 在时间标签里显示。
+     * 本地播客仍走下面的时间线绘制 */
+    if (sld == g_sldSeek && g_radioPlayIdx >= 0) {
+        int fillW, x;
+        int capMs = g_radioBufMs > 0 ? g_radioBufMs : RADIO_BUF_DEFAULT_MS;
+        int thrMs = capMs * g_prebufPct / 100;
+        COLORREF col = g_bufMs < 300 ? ThWarn() : ThBlue();
+        HBRUSH fb;
+
+        oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        tb = CreateSolidBrush(ThTrack());
+        oldBr = SelectObject(hdc, tb);
+        RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 4, 4);
+
+        fillW = (int)((long long)(tr.right - tr.left) *
+                      (g_bufMs < capMs ? g_bufMs : capMs) / capMs);
+        if (fillW > 2) {
+            fb = CreateSolidBrush(col);
+            SelectObject(hdc, fb);
+            RoundRect(hdc, tr.left, tr.top, tr.left + fillW, tr.bottom, 4, 4);
+            DeleteObject(fb);
+        }
+        if (thrMs > 0 && thrMs < capMs) {
+            HPEN tp = CreatePen(PS_SOLID, 1, ThDim());
+            HPEN op = SelectObject(hdc, tp);
+            x = tr.left + (int)((long long)(tr.right - tr.left) * thrMs / capMs);
+            MoveToEx(hdc, x, tr.top - 2, NULL);
+            LineTo(hdc, x, tr.bottom + 2);
+            SelectObject(hdc, op);
+            DeleteObject(tp);
+        }
+        SelectObject(hdc, oldBr);
+        DeleteObject(tb);
+        SelectObject(hdc, oldPen);
+        return 1;
+    }
+
     oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
     tb = CreateSolidBrush(ThTrack());
     oldBr = SelectObject(hdc, tb);
@@ -2443,7 +2489,12 @@ static void ShowTimeLabel(int posSec, int durSec)
     FmtTime(posSec, a, 16);
     if (durSec > 0) FmtTime(durSec, b, 16);
     else wcscpy_s(b, 16, L"--:--");
-    swprintf(buf, 64, L"%s / %s", a, b);
+    if (g_radioPlayIdx >= 0) {
+        /* 电台没有总时长，右侧 --:-- 的位置改显缓冲余量：00:23  +1.3s */
+        swprintf(buf, 64, L"%s  +%d.%ds", a, g_bufMs / 1000, (g_bufMs % 1000) / 100);
+    } else {
+        swprintf(buf, 64, L"%s / %s", a, b);
+    }
     SetWindowTextW(g_stTime, buf);
 }
 
@@ -5700,11 +5751,24 @@ static void ParseConfigLine(char *line)
         else if (strcmp(s, "traysound") == 0) {
             g_traySound = (atoi(val) != 0);
         }
+        else if (strcmp(s, "radiobuf") == 0) {
+            g_radioBufMs = atoi(val);
+            if (g_radioBufMs < 1000) g_radioBufMs = 1000;
+            if (g_radioBufMs > 30000) g_radioBufMs = 30000;
+        }
+        else if (strcmp(s, "prebufpct") == 0) {
+            g_prebufPct = atoi(val);
+            if (g_prebufPct < 5) g_prebufPct = 5;
+            if (g_prebufPct > 95) g_prebufPct = 95;
+        }
         else if (strcmp(s, "prebuf") == 0) {
-            g_prebufMs = atoi(val);
-            if (g_prebufMs < 0) g_prebufMs = 0;
-            if (g_prebufMs > 0 && g_prebufMs < 300) g_prebufMs = 300;
-            if (g_prebufMs > 10000) g_prebufMs = 10000;
+            /* 旧版配置是绝对毫秒：按默认 5 秒容量折算成百分比 */
+            int ms = atoi(val);
+            if (ms > 0) {
+                g_prebufPct = ms * 100 / RADIO_BUF_DEFAULT_MS;
+                if (g_prebufPct < 5) g_prebufPct = 5;
+                if (g_prebufPct > 95) g_prebufPct = 95;
+            }
         }
         else if (strcmp(s, "recondelay") == 0) {
             g_reconnectDelayMs = atoi(val);
@@ -5912,7 +5976,8 @@ static void LoadConfig(void)
     g_cfgExternal = 0;
     g_autoRefreshMin = 60;
     g_traySound = 1;
-    g_prebufMs = 0;
+    g_radioBufMs = RADIO_BUF_DEFAULT_MS;
+    g_prebufPct = 40;
     g_reconnectDelayMs = 2000;
     g_reconnectMax = 3;
     free(g_resumeUrl); g_resumeUrl = NULL;
@@ -6039,7 +6104,8 @@ static char *BuildConfigText(DWORD *lenOut)
     if (g_autoRefreshMin != 60)   /* 默认 60 分钟不写入 */
         SbAddf(&sb, "autorefresh=%d\n", g_autoRefreshMin);
     if (!g_traySound) SbAddf(&sb, "traysound=0\n");   /* 默认开，仅关时记录 */
-    if (g_prebufMs > 0) SbAddf(&sb, "prebuf=%d\n", g_prebufMs);
+    if (g_radioBufMs != RADIO_BUF_DEFAULT_MS) SbAddf(&sb, "radiobuf=%d\n", g_radioBufMs);
+    if (g_prebufPct != 40) SbAddf(&sb, "prebufpct=%d\n", g_prebufPct);
     if (g_reconnectDelayMs != 2000) SbAddf(&sb, "recondelay=%d\n", g_reconnectDelayMs);
     if (g_reconnectMax != 3) SbAddf(&sb, "reconmax=%d\n", g_reconnectMax);
 
@@ -7718,7 +7784,8 @@ static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
     PbSetRate(p, g_speed);
     if (isRadio) {
         PbSetReconnect(p, g_reconnectDelayMs, g_reconnectMax);
-        if (g_prebufMs > 0) PbSetBufferMs(p, g_prebufMs);
+        PbSetRingMs(p, g_radioBufMs);
+        PbSetBufferMs(p, g_radioBufMs * g_prebufPct / 100);
     }
     g_pbPlayer = p;   /* 先挂上再 Open：首个事件不会因身份比对被丢 */
     if (PbOpen(p, path ? path : L"", isRadio) != 0) {
@@ -7745,6 +7812,7 @@ static void PlayerStop(void)
     g_playPod = -1;         /* 清空“正在播放”标记，避免和后续列表选中混淆 */
     g_playEp = -1;
     g_radioPlayIdx = -1;    /* 电台同样复位：蓝条/状态与播放器保持一致 */
+    g_bufMs = 0;
     g_radioActiveCfg = 0;   /* 已停止：下次启动不再自动续播电台 */
     g_radioHdrValid = 0;
     EnterCriticalSection(&g_nowCs);
@@ -9347,6 +9415,8 @@ static void PlayRadioStation(int idx)
     FreeSubCues();
     SubRefreshUI();
     g_radioPlayIdx = idx;
+    g_bufMs = 0;
+    if (g_sldSeek) InvalidateRect(g_sldSeek, NULL, FALSE);
     g_radioSel = idx;
     g_radioHdrValid = 0;
     g_radioAfValid = 0;
@@ -15578,8 +15648,10 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
         if (g_radioPlayIdx >= 0) {
             /* 电台直播流断开：只复位 UI */
             g_radioPlayIdx = -1;
+            g_bufMs = 0;
             g_radioHdrValid = 0;
             g_radioActiveCfg = 0;
+            if (g_sldSeek) InvalidateRect(g_sldSeek, NULL, FALSE);
             if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
             if (g_btnPlay) InvalidateRect(g_btnPlay, NULL, TRUE);
             SetStatus(tr(TR_STOPPED));
@@ -15620,7 +15692,9 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
         UpdateThumbbarPlayPause();
         if (g_radioPlayIdx >= 0) {
             g_radioPlayIdx = -1;
+            g_bufMs = 0;
             g_radioHdrValid = 0;
+            if (g_sldSeek) InvalidateRect(g_sldSeek, NULL, FALSE);
             if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
         }
         break;
@@ -17370,6 +17444,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             long long pos = PlayerGet100ns(0);
             long long dur = PlayerGet100ns(1);
             if (dur > 0) g_dur100ns = dur;
+            /* 电台：刷新缓冲余量；进度条此时是缓冲槽，不是时间线 */
+            if (g_radioPlayIdx >= 0) {
+                int bms = PbGetBufferedMs((PbPlayer*)g_pbPlayer);
+                if (bms != g_bufMs) {
+                    g_bufMs = bms;
+                    InvalidateRect(g_sldSeek, NULL, FALSE);
+                }
+            }
             if (pos >= 0) {
                 g_posSec = (int)(pos / 10000000);              /* 供手机 /status 读 */
                 g_durSec = g_dur100ns > 0 ? (int)(g_dur100ns / 10000000) : 0;
@@ -18211,6 +18293,7 @@ struct PbPlayer {
     int       isRadio;
     wchar_t  *url;
     int       prebufMs;
+    int       ringMs;              /* 电台环形容量毫秒，0 = 默认 */
     int       reconnectDelayMs;
     int       maxTries;
 
@@ -18465,7 +18548,9 @@ static int DeviceEnsure(PbPlayer *p, int rate)
     }
 
     {
-        int cap = rate * (p->isRadio ? PB_RING_RADIO_MS : PB_RING_FILE_MS) / 1000;
+        int cap = rate * (p->isRadio
+                          ? (p->ringMs > 0 ? p->ringMs : PB_RING_RADIO_MS)
+                          : PB_RING_FILE_MS) / 1000;
         if (cap != p->ringCap) {
             short *nr = (short*)realloc(p->ring, (size_t)cap * 2 * sizeof(short));
             if (!nr) return 0;
@@ -18489,6 +18574,7 @@ static int DeviceEnsure(PbPlayer *p, int rate)
     p->devRate = rate;
     p->prebufFrames = (LONG)((long long)rate * p->prebufMs / 1000);
     if (p->prebufFrames < 1) p->prebufFrames = 1;
+    if (p->prebufFrames > p->ringCap) p->prebufFrames = p->ringCap;
     InterlockedExchange(&p->lastBufPct, -1);
     if (ma_device_start(&p->dev) != MA_SUCCESS) {
         ma_device_uninit(&p->dev);
@@ -19593,6 +19679,15 @@ void PbSetBufferMs(PbPlayer *p, int ms)
     if (ms > 0 && ms < 30000) p->prebufMs = ms;
 }
 
+/* 电台环形容量：DeviceEnsure 建缓冲时读取，需在开播前设置 */
+void PbSetRingMs(PbPlayer *p, int ms)
+{
+    if (!p) return;
+    if (ms < 1000) ms = 1000;
+    if (ms > 30000) ms = 30000;
+    p->ringMs = ms;
+}
+
 void PbSetReconnect(PbPlayer *p, int delayMs, int maxTries)
 {
     if (!p) return;
@@ -19623,6 +19718,20 @@ int PbGetBuffering(PbPlayer *p)
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     return (int)v;
+}
+
+/* 环形缓冲里还有多少毫秒可播（按时钟）。倍速下按实际消耗速度计时。 */
+int PbGetBufferedMs(PbPlayer *p)
+{
+    int frames, rate;
+    if (!p) return 0;
+    rate = (int)p->srcRate;
+    if (rate <= 0) return 0;
+    EnterCriticalSection(&p->cs);
+    frames = p->ringFill;
+    LeaveCriticalSection(&p->cs);
+    if (frames < 0) frames = 0;
+    return (int)((long long)frames * 1000 / rate);
 }
 
 void PbGetFormat(PbPlayer *p, int *rate, int *ch, int *kbps,
