@@ -1868,7 +1868,7 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
         int fillW, x;
         int capMs = g_radioBufMs > 0 ? g_radioBufMs : RADIO_BUF_DEFAULT_MS;
         int thrMs = capMs * g_prebufPct / 100;
-        COLORREF col = g_bufMs < 300 ? ThWarn() : ThBlue();
+        COLORREF col = g_bufMs < 500 ? ThWarn() : ThBlue();
         HBRUSH fb;
 
         oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
@@ -4119,9 +4119,13 @@ static void LbSend(int nowPlaying)
 static void LbBeginTrack(int isRadio, const wchar_t *artist, const wchar_t *track,
                          const wchar_t *release)
 {
+    int wantListen;
     g_lbPendActive = 0;
     if (!g_lbToken[0]) return;
-    if (isRadio ? !g_lbRadio : !g_lbPod) return;
+    /* 只勾"正在听"也要上报 playing_now：只有正在听和 listen 都不需要时才跳过。
+     * LbTick 里会再判一次 wantListen，避免只勾正在听却误记一条 listen。 */
+    wantListen = isRadio ? g_lbRadio : g_lbPod;
+    if (!g_lbNow && !wantListen) return;
     if (!track || !track[0]) return;
     wcsncpy(g_lbArtist, artist ? artist : L"", 255); g_lbArtist[255] = 0;
     wcsncpy(g_lbTrack, track, 511); g_lbTrack[511] = 0;
@@ -4178,6 +4182,7 @@ static void LbTick(void)
 {
     long need;
     if (!g_lbPendActive || g_lbPendSent) return;
+    if (!(g_lbPendRadio ? g_lbRadio : g_lbPod)) return;  /* 只勾正在听：不累计、不记 listen */
     g_lbPendMs += 100;
     if (g_lbPendRadio) {
         need = 60000;                       /* 电台曲目时长未知：听满 60 秒 */
