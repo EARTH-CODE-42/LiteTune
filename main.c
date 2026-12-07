@@ -751,6 +751,8 @@ enum {
     TR_M_LISTENBRAINZ, TR_LB_TOKEN, TR_LB_LOGIN, TR_LB_LOGOUT,
     TR_LB_NONE, TR_LB_OK_FMT, TR_LB_BAD, TR_LB_CONNECTING,
     TR_LB_CHK_RADIO, TR_LB_CHK_POD, TR_LB_CHK_NOW, TR_LB_HINT, TR_LB_FAIL_FMT,
+    TR_LB_WL_ON, TR_LB_WL_ALLOW_N_FMT, TR_LB_WL_DISALLOW_N_FMT,
+    TR_LB_WL_STAT_FMT, TR_LB_WL_CLEAR, TR_LB_WL_CLEARED,
     TR_N
 };
 
@@ -895,7 +897,13 @@ static const wchar_t *tr(int id)
         L"未连接", L"已连接：%s", L"验证失败", L"验证中…",
         L"上传电台曲目", L"上传播客剧集", L"上报“正在听”",
         L"Token 在 listenbrainz.org 账号设置里生成，仅保存在本地配置",
-        L"ListenBrainz 上传失败：HTTP %d"
+        L"ListenBrainz 上传失败：HTTP %d",
+        L"上传到 ListenBrainz",
+        L"允许 %d 个上传到 ListenBrainz",
+        L"取消 %d 个上传到 ListenBrainz",
+        L"已允许 %d 个电台 / %d 个播客",
+        L"清空上传名单",
+        L"已清空上传名单"
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1059,7 +1067,13 @@ static const wchar_t *tr(int id)
         L"Not connected", L"Connected: %s", L"Validation failed", L"Validating...",
         L"Scrobble radio tracks", L"Scrobble podcast episodes", L"Send Now Playing",
         L"Create a token in your listenbrainz.org account settings; stored only in local config",
-        L"ListenBrainz upload failed: HTTP %d"
+        L"ListenBrainz upload failed: HTTP %d",
+        L"Upload to ListenBrainz",
+        L"Allow %d to upload to ListenBrainz",
+        L"Stop %d uploading to ListenBrainz",
+        L"Allowed: %d radio / %d podcast",
+        L"Clear upload list",
+        L"Upload list cleared"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -3990,7 +4004,12 @@ static void DeleteRadioHistFile(void)
 
 static char    g_lbToken[160] = "";   /* User Token（配置 lbtoken，明文存本地） */
 static wchar_t g_lbUser[64] = L"";    /* 验证通过的账号名（配置 lbuser） */
-static int     g_lbRadio = 1, g_lbPod = 1, g_lbNow = 1;
+/* 上传白名单：只上传勾选的电台/播客；空名单=完全不上传。
+ * 电台按 url 哈希、播客按 feed 哈希，两套名单独立，互不干扰。 */
+static unsigned int *g_lbWlRadio = NULL;
+static int      g_lbWlRadioN = 0, g_lbWlRadioCap = 0;
+static unsigned int *g_lbWlPod = NULL;
+static int      g_lbWlPodN = 0, g_lbWlPodCap = 0;
 
 static int      g_lbPendActive = 0, g_lbPendRadio = 0, g_lbPendSent = 0;
 static long     g_lbPendMs = 0;       /* 累计实际播放毫秒，暂停不计 */
@@ -4002,8 +4021,7 @@ static HWND     g_lbDlg;
 static wchar_t  g_lbDlgUser[64];      /* 弹窗里刚验证通过的账号名 */
 static char     g_lbDlgToken[160];    /* 已验证通过的 Token，用于判断输入是否被改 */
 static int      g_lbDlgState = 0;     /* 0=未连接 1=已连接 2=验证失败 3=验证中 */
-static int      g_lbDlgRadio, g_lbDlgPod, g_lbDlgNow;   /* 勾选状态由弹窗自己保存 */
-enum { LB_EDIT = 1300, LB_LOGIN, LB_LOGOUT, LB_CHK_RADIO, LB_CHK_POD, LB_CHK_NOW };
+enum { LB_EDIT = 1300, LB_LOGIN, LB_LOGOUT, LB_CLEAR };
 
 typedef struct { char token[160]; char json[1]; } LbJob;
 typedef struct { int ok; wchar_t user[64]; } LbValResult;
@@ -4070,6 +4088,37 @@ static void LbJsonEscape(char *dst, size_t cap, const wchar_t *src)
     free(u8);
 }
 
+/* 白名单查询/增删：哈希 0 视为无效 */
+static int LbWlHas(const unsigned int *list, int n, unsigned int h)
+{
+    int i;
+    if (h == 0) return 0;
+    for (i = 0; i < n; i++) if (list[i] == h) return 1;
+    return 0;
+}
+
+static void LbWlSet(unsigned int **plist, int *pn, int *pcap, unsigned int h, int on)
+{
+    int i;
+    if (h == 0) return;
+    for (i = 0; i < *pn; i++) {
+        if ((*plist)[i] == h) {
+            if (on) return;
+            (*plist)[i] = (*plist)[--(*pn)];   /* 删除：与末项交换 */
+            return;
+        }
+    }
+    if (!on) return;
+    if (*pn >= *pcap) {
+        int nc = *pcap ? *pcap * 2 : 8;
+        unsigned int *nl = (unsigned int*)realloc(*plist,
+                                (size_t)nc * sizeof(unsigned int));
+        if (!nl) return;
+        *plist = nl; *pcap = nc;
+    }
+    (*plist)[(*pn)++] = h;
+}
+
 static DWORD WINAPI LbPostThread(LPVOID param)
 {
     LbJob *job = (LbJob*)param;
@@ -4090,7 +4139,6 @@ static void LbSend(int nowPlaying)
     LbJob *job;
     size_t cap = 4096;
     if (!g_lbToken[0]) return;
-    if (nowPlaying && !g_lbNow) return;
     LbJsonEscape(ar, sizeof(ar), g_lbArtist);
     LbJsonEscape(trk, sizeof(trk), g_lbTrack);
     LbJsonEscape(rel, sizeof(rel), g_lbRelease);
@@ -4116,16 +4164,14 @@ static void LbSend(int nowPlaying)
     if (!CreateThread(NULL, 0, LbPostThread, job, 0, NULL)) free(job);
 }
 
-static void LbBeginTrack(int isRadio, const wchar_t *artist, const wchar_t *track,
-                         const wchar_t *release)
+static void LbBeginTrack(int isRadio, unsigned int hash, const wchar_t *artist,
+                         const wchar_t *track, const wchar_t *release)
 {
-    int wantListen;
     g_lbPendActive = 0;
     if (!g_lbToken[0]) return;
-    /* 只勾"正在听"也要上报 playing_now：只有正在听和 listen 都不需要时才跳过。
-     * LbTick 里会再判一次 wantListen，避免只勾正在听却误记一条 listen。 */
-    wantListen = isRadio ? g_lbRadio : g_lbPod;
-    if (!g_lbNow && !wantListen) return;
+    /* 白名单：不在名单里的电台/播客，listen 与 playing_now 都不发 */
+    if (!LbWlHas(isRadio ? g_lbWlRadio : g_lbWlPod,
+                 isRadio ? g_lbWlRadioN : g_lbWlPodN, hash)) return;
     if (!track || !track[0]) return;
     wcsncpy(g_lbArtist, artist ? artist : L"", 255); g_lbArtist[255] = 0;
     wcsncpy(g_lbTrack, track, 511); g_lbTrack[511] = 0;
@@ -4182,7 +4228,6 @@ static void LbTick(void)
 {
     long need;
     if (!g_lbPendActive || g_lbPendSent) return;
-    if (!(g_lbPendRadio ? g_lbRadio : g_lbPod)) return;  /* 只勾正在听：不累计、不记 listen */
     g_lbPendMs += 100;
     if (g_lbPendRadio) {
         need = 60000;                       /* 电台曲目时长未知：听满 60 秒 */
@@ -4232,46 +4277,6 @@ static DWORD WINAPI LbValidateThread(LPVOID param)
     return 0;
 }
 
-static void LbDrawCheck(const DRAWITEMSTRUCT *di)
-{
-    RECT rc = di->rcItem, trc;
-    wchar_t txt[128];
-    int on = di->CtlID == LB_CHK_RADIO ? g_lbDlgRadio
-           : di->CtlID == LB_CHK_POD ? g_lbDlgPod : g_lbDlgNow;
-    int cx = rc.left + 8, cy = (rc.top + rc.bottom) / 2;
-    HPEN pen, op;
-    HBRUSH fill;
-    HGDIOBJ ob;
-    HFONT of;
-    FillRectColor(di->hDC, &rc, ThPanel());
-    GetWindowTextW(di->hwndItem, txt, 128);
-    SetBkMode(di->hDC, TRANSPARENT);
-    SetTextColor(di->hDC, ThText());
-    trc = rc; trc.left = cx + 16;
-    of = (HFONT)SelectObject(di->hDC, g_font);
-    DrawTextW(di->hDC, txt, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(di->hDC, of);
-    /* 圆角小方块：选中=主色实心+深色勾，未选中=面板底色+灰边，与缓冲槽同配色 */
-    fill = CreateSolidBrush(on ? ThAccent() : ThPanel());
-    pen = CreatePen(PS_SOLID, 1, on ? ThAccent() : ThDim());
-    op = (HPEN)SelectObject(di->hDC, pen);
-    ob = SelectObject(di->hDC, fill);
-    RoundRect(di->hDC, cx - 7, cy - 7, cx + 7, cy + 7, 5, 5);
-    if (on) {
-        HPEN cp = CreatePen(PS_SOLID, 2, ThWinBg());
-        HPEN cop = (HPEN)SelectObject(di->hDC, cp);
-        MoveToEx(di->hDC, cx - 3, cy, NULL);
-        LineTo(di->hDC, cx - 1, cy + 3);
-        LineTo(di->hDC, cx + 4, cy - 4);
-        SelectObject(di->hDC, cop);
-        DeleteObject(cp);
-    }
-    SelectObject(di->hDC, ob);
-    SelectObject(di->hDC, op);
-    DeleteObject(fill);
-    DeleteObject(pen);
-}
-
 static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -4285,15 +4290,9 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CreateWindowExW(0, L"BUTTON", tr(TR_LB_LOGOUT),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             130, 74, 100, 26, hwnd, (HMENU)(INT_PTR)LB_LOGOUT, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_RADIO),
+        CreateWindowExW(0, L"BUTTON", tr(TR_LB_WL_CLEAR),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            16, 118, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_RADIO, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_POD),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            16, 144, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_POD, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", tr(TR_LB_CHK_NOW),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            16, 170, 344, 22, hwnd, (HMENU)(INT_PTR)LB_CHK_NOW, NULL, NULL);
+            20, 172, 150, 26, hwnd, (HMENU)(INT_PTR)LB_CLEAR, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             180, 250, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
@@ -4353,17 +4352,12 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 free(tok);
             }
-            g_lbRadio = g_lbDlgRadio;
-            g_lbPod   = g_lbDlgPod;
-            g_lbNow   = g_lbDlgNow;
             DestroyWindow(hwnd);
         } else if (LOWORD(wp) == IDCANCEL) {
             DestroyWindow(hwnd);
-        } else if (LOWORD(wp) >= LB_CHK_RADIO && LOWORD(wp) <= LB_CHK_NOW) {
-            /* 与清理缓存弹窗同款：状态自己保存，点击翻转后整窗重绘 */
-            if (LOWORD(wp) == LB_CHK_RADIO) g_lbDlgRadio = !g_lbDlgRadio;
-            else if (LOWORD(wp) == LB_CHK_POD) g_lbDlgPod = !g_lbDlgPod;
-            else g_lbDlgNow = !g_lbDlgNow;
+        } else if (LOWORD(wp) == LB_CLEAR) {
+            g_lbWlRadioN = 0;
+            g_lbWlPodN = 0;
             InvalidateRect(hwnd, NULL, TRUE);
         } else {
             InvalidateRect(hwnd, NULL, TRUE);   /* 勾选框自绘刷新 */
@@ -4391,9 +4385,7 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_DRAWITEM: {
         const DRAWITEMSTRUCT *di = (const DRAWITEMSTRUCT*)lp;
-        if (di->CtlID == IDOK || di->CtlID == IDCANCEL ||
-            di->CtlID == LB_LOGIN || di->CtlID == LB_LOGOUT) DrawDarkBtn(di);
-        else LbDrawCheck(di);
+        DrawDarkBtn(di);
         return TRUE;
     }
     case WM_ERASEBKGND:
@@ -4421,6 +4413,13 @@ static LRESULT CALLBACK LbDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             RECT sr = { 240, 78, 360, 100 };
             DrawTextW(dc, st, -1, &sr, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        /* 白名单统计：已允许多少电台 / 播客 */
+        SetTextColor(dc, ThText());
+        swprintf(st, 128, tr(TR_LB_WL_STAT_FMT), g_lbWlRadioN, g_lbWlPodN);
+        {
+            RECT wr = { 20, 140, 360, 162 };
+            DrawTextW(dc, st, -1, &wr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         }
         SelectObject(dc, g_fontSmall ? g_fontSmall : g_font);
         SetTextColor(dc, ThDim());
@@ -4451,7 +4450,6 @@ static void ShowListenBrainz(void)
     wcscpy_s(g_lbDlgUser, 64, g_lbUser);
     strcpy(g_lbDlgToken, g_lbToken);
     g_lbDlgState = g_lbUser[0] ? 1 : 0;
-    g_lbDlgRadio = g_lbRadio; g_lbDlgPod = g_lbPod; g_lbDlgNow = g_lbNow;
     g_lbDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         L"LTListenBrainz", tr(TR_M_LISTENBRAINZ),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
@@ -6281,9 +6279,12 @@ static void ParseConfigLine(char *line)
             wchar_t *w = U8ToW(val);
             if (w) { wcsncpy(g_lbUser, w, 63); g_lbUser[63] = 0; free(w); }
         }
-        else if (strcmp(s, "lbradio") == 0) g_lbRadio = (atoi(val) != 0);
-        else if (strcmp(s, "lbpod") == 0)   g_lbPod = (atoi(val) != 0);
-        else if (strcmp(s, "lbnow") == 0)   g_lbNow = (atoi(val) != 0);
+        else if (strcmp(s, "lbwradio") == 0)
+            LbWlSet(&g_lbWlRadio, &g_lbWlRadioN, &g_lbWlRadioCap,
+                    (unsigned int)strtoul(val, NULL, 16), 1);
+        else if (strcmp(s, "lbwpod") == 0)
+            LbWlSet(&g_lbWlPod, &g_lbWlPodN, &g_lbWlPodCap,
+                    (unsigned int)strtoul(val, NULL, 16), 1);
         else if (strcmp(s, "radio") == 0) {
             /* 格式 radio=<utf8台名>\t<utf8流地址> */
             char *tab = strchr(val, '\t');
@@ -6486,7 +6487,7 @@ static void LoadConfig(void)
     g_reconnectMax = 3;
     g_lbToken[0] = 0;
     g_lbUser[0] = 0;
-    g_lbRadio = 1; g_lbPod = 1; g_lbNow = 1;
+    g_lbWlRadioN = 0; g_lbWlPodN = 0;
     LbCancelTrack();
     free(g_resumeUrl); g_resumeUrl = NULL;
     g_resumeSec = 0;
@@ -6617,13 +6618,13 @@ static char *BuildConfigText(DWORD *lenOut)
     if (g_reconnectDelayMs != 2000) SbAddf(&sb, "recondelay=%d\n", g_reconnectDelayMs);
     if (g_reconnectMax != 3) SbAddf(&sb, "reconmax=%d\n", g_reconnectMax);
     if (g_lbToken[0]) {
+        int i;
         char *u8;
         SbAddf(&sb, "lbtoken=%s\n", g_lbToken);
         u8 = WToU8(g_lbUser);
         if (u8) { SbAddf(&sb, "lbuser=%s\n", u8); free(u8); }
-        if (!g_lbRadio) SbAddf(&sb, "lbradio=0\n");
-        if (!g_lbPod)   SbAddf(&sb, "lbpod=0\n");
-        if (!g_lbNow)   SbAddf(&sb, "lbnow=0\n");
+        for (i = 0; i < g_lbWlRadioN; i++) SbAddf(&sb, "lbwradio=%x\n", g_lbWlRadio[i]);
+        for (i = 0; i < g_lbWlPodN; i++)   SbAddf(&sb, "lbwpod=%x\n", g_lbWlPod[i]);
     }
 
     SbAddf(&sb, "\n[lastplayed]\n");
@@ -8319,7 +8320,8 @@ static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
             Episode *e = &pp->eps[g_playEp];
             const wchar_t *artist = pp->title;
             if (e->author && e->author[0]) artist = e->author;
-            LbBeginTrack(0, artist, e->title, pp->title);
+            LbBeginTrack(0, pp->feedUrl ? LastEpHash(pp->feedUrl) : 0,
+                         artist, e->title, pp->title);
         }
     }
     UpdateWindowTitle();
@@ -9912,12 +9914,15 @@ static void RadioAppendCurrentTrack(const wchar_t *artist, const wchar_t *title)
     }
     /* ListenBrainz：电台换曲。元数据只有一整串时先拆 "艺术家 - 曲目"，
      * 实在拆不出来再用台名兜底；专辑一律留空——台名不是专辑，乱填会干扰匹配 */
-    if (artist && artist[0]) {
-        LbBeginTrack(1, artist, (title && title[0]) ? title : L"?", L"");
-    } else {
-        wchar_t la[256], lt[512];
-        LbSplitTitle(title ? title : L"", la, 256, lt, 512);
-        LbBeginTrack(1, la[0] ? la : r->name, lt[0] ? lt : L"?", L"");
+    {
+        unsigned int rh = RadioUrlHash(r->url);
+        if (artist && artist[0]) {
+            LbBeginTrack(1, rh, artist, (title && title[0]) ? title : L"?", L"");
+        } else {
+            wchar_t la[256], lt[512];
+            LbSplitTitle(title ? title : L"", la, 256, lt, 512);
+            LbBeginTrack(1, rh, la[0] ? la : r->name, lt[0] ? lt : L"?", L"");
+        }
     }
 }
 
@@ -16939,10 +16944,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (di->CtlID != IDC_LIST_POD || di->itemID == (UINT)-1) break;
         if (g_activeTab == 1) {
-            /* 电台 tab：无封面，只画标题；正在播放的加主色竖条与主色文字 */
+            /* 电台 tab：无封面，只画标题；正在播放加主色竖条与主色文字；
+             * 允许上传 ListenBrainz 的台在右侧画一个小蓝点 */
             int idx = (int)di->itemID;
             int isSel = (di->itemState & ODS_SELECTED) != 0;
             int isPlaying = (idx == g_radioPlayIdx);
+            int isUp = (idx >= 0 && idx < g_radioCount) &&
+                       LbWlHas(g_lbWlRadio, g_lbWlRadioN, RadioUrlHash(g_radios[idx].url));
             RECT rc = di->rcItem;
             const wchar_t *t = (idx >= 0 && idx < g_radioCount)
                              ? g_radios[idx].name : NULL;
@@ -16950,12 +16958,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             FillRectColor(di->hDC, &rc, isSel ? ThSel() : ThPanel());
             if (isPlaying) {
                 RECT bar = { rc.left + 2, rc.top + 5, rc.left + 5, rc.bottom - 5 };
-                FillRectColor(di->hDC, &bar, ThAccent());
+                FillRectColor(di->hDC, &bar, ThGreen());
+            }
+            if (isUp) {
+                int cy = (rc.top + rc.bottom) / 2;
+                RECT dot = { rc.right - 11, cy - 3, rc.right - 5, cy + 3 };
+                HBRUSH db = CreateSolidBrush(ThAccent());
+                HGDIOBJ ob = SelectObject(di->hDC, db);
+                HGDIOBJ op = SelectObject(di->hDC, GetStockObject(NULL_PEN));
+                Ellipse(di->hDC, dot.left, dot.top, dot.right, dot.bottom);
+                SelectObject(di->hDC, ob);
+                SelectObject(di->hDC, op);
+                DeleteObject(db);
             }
             SetBkMode(di->hDC, TRANSPARENT);
-            SetTextColor(di->hDC, isPlaying ? ThAccent() : ThText());
+            SetTextColor(di->hDC, isPlaying ? ThGreen() : ThText());
             rc.left += 10;
-            rc.right -= 6;
+            rc.right -= isUp ? 15 : 6;
             oldf = (HFONT)SelectObject(di->hDC, g_font);
             DrawTextW(di->hDC, t ? t : L"?", -1, &rc,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -17151,6 +17170,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SelectObject(di->hDC, g_fontSmall);
                 DrawTextW(di->hDC, nb, -1, &rb,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            /* 允许上传：右下角（剧集数下方）小蓝点 */
+            if (p->feedUrl && LbWlHas(g_lbWlPod, g_lbWlPodN, LastEpHash(p->feedUrl))) {
+                int cx = di->rcItem.right - 15;
+                int cy = rc.top + 41;
+                RECT dot = { cx - 3, cy - 3, cx + 3, cy + 3 };
+                HBRUSH db = CreateSolidBrush(ThAccent());
+                HGDIOBJ ob = SelectObject(di->hDC, db);
+                HGDIOBJ op = SelectObject(di->hDC, GetStockObject(NULL_PEN));
+                Ellipse(di->hDC, dot.left, dot.top, dot.right, dot.bottom);
+                SelectObject(di->hDC, ob);
+                SelectObject(di->hDC, op);
+                DeleteObject(db);
             }
 
             /* 焦点虚线框 */
@@ -17449,6 +17482,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             m = CreatePopupMenu();
             if (selCount > 1 && isSel) {
                 wchar_t t[64];
+                int nUp = 0, nDown = 0, k, *ids;
+                ids = (int*)malloc(selCount * sizeof(int));
+                if (ids) {
+                    SendMessageW(g_listPod, LB_GETSELITEMS, selCount, (LPARAM)ids);
+                    for (k = 0; k < selCount; k++)
+                        if (ids[k] >= 0 && ids[k] < g_radioCount) {
+                            if (LbWlHas(g_lbWlRadio, g_lbWlRadioN,
+                                        RadioUrlHash(g_radios[ids[k]].url))) nUp++;
+                            else nDown++;
+                        }
+                    free(ids);
+                }
+                if (nDown > 0) { swprintf(t, 64, tr(TR_LB_WL_ALLOW_N_FMT), nDown); MenuAdd(m, 0, 204, t); }
+                if (nUp > 0)   { swprintf(t, 64, tr(TR_LB_WL_DISALLOW_N_FMT), nUp); MenuAdd(m, 0, 205, t); }
                 swprintf(t, 64, tr(TR_CTX_DEL_RADIO_N_FMT), selCount);
                 MenuAdd(m, 0, 202, t);
             } else {
@@ -17457,6 +17504,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 MenuAdd(m, 0, 201, (isCur && g_playState == 1)
                                     ? tr(TR_TB_PAUSE) : tr(TR_CTX_RADIO_PLAY));
                 MenuAdd(m, 0, 203, tr(TR_CTX_RADIO_RENAME));
+                MenuAdd(m,
+                    LbWlHas(g_lbWlRadio, g_lbWlRadioN, RadioUrlHash(g_radios[item].url))
+                        ? MF_CHECKED : 0,
+                    204, tr(TR_LB_WL_ON));
                 MenuAddSep(m);
                 MenuAdd(m, 0, 202, tr(TR_CTX_DEL_RADIO));
             }
@@ -17476,6 +17527,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (selCount > 1 && isSel) DeleteSelectedRadios();
                 else { RemoveRadio(item); FillRadioList(); }
             } else if (cmd == 203) AskRenameRadio(item);
+            else if (cmd == 204 || cmd == 205) {
+                int on = (cmd == 204), k;
+                if (selCount > 1 && isSel) {
+                    int *idx = (int*)malloc(selCount * sizeof(int));
+                    if (idx) {
+                        SendMessageW(g_listPod, LB_GETSELITEMS, selCount, (LPARAM)idx);
+                        for (k = 0; k < selCount; k++)
+                            if (idx[k] >= 0 && idx[k] < g_radioCount)
+                                LbWlSet(&g_lbWlRadio, &g_lbWlRadioN, &g_lbWlRadioCap,
+                                        RadioUrlHash(g_radios[idx[k]].url), on);
+                        free(idx);
+                    }
+                } else {
+                    unsigned int h = RadioUrlHash(g_radios[item].url);
+                    LbWlSet(&g_lbWlRadio, &g_lbWlRadioN, &g_lbWlRadioCap, h,
+                            !LbWlHas(g_lbWlRadio, g_lbWlRadioN, h));   /* 单选：切换 */
+                }
+                InvalidateRect(g_listPod, NULL, TRUE);   /* 立刻刷新右侧小蓝点 */
+            }
             break;
         }
         if (src == g_listPod) {
@@ -17512,16 +17582,34 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (selCount > 1 && isSel && item < g_podCount) {
                     /* 多选：菜单直接就是批量命令，不再混入单条操作 */
                     wchar_t t[64];
+                    int nUp = 0, nDown = 0, k, *ids;
+                    ids = (int*)malloc(selCount * sizeof(int));
+                    if (ids) {
+                        SendMessageW(g_listPod, LB_GETSELITEMS, selCount, (LPARAM)ids);
+                        for (k = 0; k < selCount; k++)
+                            if (ids[k] >= 0 && ids[k] < g_podCount && g_pods[ids[k]].feedUrl) {
+                                if (LbWlHas(g_lbWlPod, g_lbWlPodN,
+                                            LastEpHash(g_pods[ids[k]].feedUrl))) nUp++;
+                                else nDown++;
+                            }
+                        free(ids);
+                    }
                     swprintf(t, 64, tr(TR_CTX_REFRESH_N_FMT), selCount);
                     MenuAdd(m, 0, 8, t);
                     swprintf(t, 64, tr(TR_CTX_DEL_POD_N_FMT), selCount);
                     MenuAdd(m, 0, 7, t);
                     swprintf(t, 64, tr(TR_CTX_DEL_PODCACHE_N_FMT), selCount);
                     MenuAdd(m, 0, 3, t);
+                    if (nDown > 0) { swprintf(t, 64, tr(TR_LB_WL_ALLOW_N_FMT), nDown); MenuAdd(m, 0, 204, t); }
+                    if (nUp > 0)   { swprintf(t, 64, tr(TR_LB_WL_DISALLOW_N_FMT), nUp); MenuAdd(m, 0, 205, t); }
                 } else if (item < g_podCount) {
                     MenuAdd(m, 0, 1, tr(TR_CTX_REFRESH));
                     MenuAdd(m, 0, 2, tr(TR_CTX_DELETE_POD));
                     MenuAdd(m, 0, 3, tr(TR_CTX_DEL_POD_CACHE));
+                    MenuAdd(m,
+                        (g_pods[item].feedUrl && LbWlHas(g_lbWlPod, g_lbWlPodN,
+                            LastEpHash(g_pods[item].feedUrl))) ? MF_CHECKED : 0,
+                        204, tr(TR_LB_WL_ON));
                     {
                         /* 每播客刷新间隔：跟随全局 / 关 / 固定分钟 */
                         HMENU ri = CreatePopupMenu();
@@ -17575,6 +17663,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         else SetStatusTemp(tr(TR_CLIP_FAIL));
                         free(fu);
                     }
+                } else if (cmd == 204 || cmd == 205) {
+                    int on = (cmd == 204), k;
+                    int cnt2 = (int)SendMessageW(g_listPod, LB_GETSELCOUNT, 0, 0);
+                    if (cnt2 > 1) {
+                        int *idx = (int*)malloc(cnt2 * sizeof(int));
+                        if (idx) {
+                            SendMessageW(g_listPod, LB_GETSELITEMS, cnt2, (LPARAM)idx);
+                            for (k = 0; k < cnt2; k++)
+                                if (idx[k] >= 0 && idx[k] < g_podCount &&
+                                    g_pods[idx[k]].feedUrl)
+                                    LbWlSet(&g_lbWlPod, &g_lbWlPodN, &g_lbWlPodCap,
+                                            LastEpHash(g_pods[idx[k]].feedUrl), on);
+                            free(idx);
+                        }
+                    } else if (g_pods[item].feedUrl) {
+                        unsigned int h = LastEpHash(g_pods[item].feedUrl);
+                        LbWlSet(&g_lbWlPod, &g_lbWlPodN, &g_lbWlPodCap, h,
+                                !LbWlHas(g_lbWlPod, g_lbWlPodN, h));   /* 单选：切换 */
+                    }
+                    InvalidateRect(g_listPod, NULL, TRUE);   /* 立刻刷新右下角小蓝点 */
                 }
             } else {
                 if (cmd == 4) ShowCleanCacheDialog(2, CL_AUDIO | CL_SUB | CL_CHAP);

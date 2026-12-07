@@ -61,6 +61,13 @@
       全部后台线程上传，配置键 lbtoken / lbuser / lbradio / lbpod / lbnow
 - [ ] 电台当前曲目异步查 iTunes，命中则简介显示封面 / 艺人
 - [x] 清理缓存窗口溢出（1.9 已修正）
+- [x] ListenBrainz 上传白名单（已拍板）：仅勾选的电台 / 播客上传，listen 与 playing_now
+      都遵循；**空名单 = 完全不上传**（无需兼容 1.9，1.9 无上传功能）；播客按 feed、电台按 url；
+      列表多选右键批量切换（仿"收藏选中的 N 集"，如"取消 N 个播客上传到 ListenBrainz"）；
+      弹窗只显示统计（已允许 N 个电台 / M 个播客）+ 清空白名单；取代原 lbradio/lbpod/lbnow 三开关语义
+      （实现：配置键 `lbwradio`/`lbwpod`，多行十六进制哈希；判定在 `LbBeginTrack`）
+- [x] 白名单列表视觉标记：电台右侧小蓝点、播客封面右侧下方（剧集数下方）小蓝点；
+      电台正在播放保持原蓝条+蓝名不变；切换后立即重绘
 
 ## P3 功能（原 1.11 / 1.12 候选）
 
@@ -79,6 +86,7 @@
 - ListenBrainz 上传前查 MusicBrainz / ListenBrainz 是否有条目，有才传：倾向**不做**。
   冷门/新音乐没条目会丢掉真实记录；解析错误应靠 `LbSplitTitle` 校准而非查询过滤；
   MB search 有速率限制。更可控的替代是本地"忽略曲目名单"（不上报匹配某关键词的曲目）。
+- （已拍板，转入 P2：ListenBrainz 上传白名单）
 
 ## 风险与提醒
 
