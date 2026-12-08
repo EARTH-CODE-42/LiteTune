@@ -753,6 +753,7 @@ enum {
     TR_LB_CHK_RADIO, TR_LB_CHK_POD, TR_LB_CHK_NOW, TR_LB_HINT, TR_LB_FAIL_FMT,
     TR_LB_WL_ON, TR_LB_WL_ALLOW_N_FMT, TR_LB_WL_DISALLOW_N_FMT,
     TR_LB_WL_STAT_FMT, TR_LB_WL_CLEAR, TR_LB_WL_CLEARED,
+    TR_RADIO_SEARCH_TITLE, TR_RADIO_SEARCH_HINT, TR_COL_COUNTRY,
     TR_N
 };
 
@@ -903,7 +904,8 @@ static const wchar_t *tr(int id)
         L"取消 %d 个上传到 ListenBrainz",
         L"已允许 %d 个电台 / %d 个播客",
         L"清空上传名单",
-        L"已清空上传名单"
+        L"已清空上传名单",
+        L"搜索电台", L"输入电台名称搜索（或直接粘流地址）：", L"国家/标签"
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1073,7 +1075,9 @@ static const wchar_t *tr(int id)
         L"Stop %d uploading to ListenBrainz",
         L"Allowed: %d radio / %d podcast",
         L"Clear upload list",
-        L"Upload list cleared"
+        L"Upload list cleared",
+        L"Search Radio", L"Enter a radio name to search (or paste a stream URL):",
+        L"Country/Tags"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -1579,6 +1583,22 @@ static void ThemeTipSubclass(HWND tip)
     if (tip) SetWindowSubclass(tip, TipSubProc, 1, 0);
 }
 
+/* 把当前界面字体同步到全部 tooltip。g_font 重建（改字号）后必须调用：
+ * tooltip 仍持已删除的旧句柄，系统按旧/默认字体算窗口宽度，而自绘用的是新字体，
+ * 文字就会被裁掉——表现为必须重启程序才正常。 */
+static void ApplyFontsToTooltips(void)
+{
+    HWND tips[] = { g_hwndTip, g_hwndEpTip, g_hwndSubTip, g_hwndCapTip };
+    /* 单行按钮提示关折行（-1）；剧集 / 字幕多行限宽 */
+    static const int maxw[] = { -1, 400, 520, -1 };
+    int k;
+    for (k = 0; k < 4; k++) {
+        if (!tips[k]) continue;
+        if (g_font) SendMessageW(tips[k], WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(tips[k], TTM_SETMAXTIPWIDTH, 0, maxw[k]);
+    }
+}
+
 /* 收起字幕列表的悬停提示（列表滚动/切换条目时调用，避免停在旧文本上） */
 static void HideSubTip(void)
 {
@@ -1829,11 +1849,12 @@ static void ApplyTheme(void)
     /* ApplyMenuTheme 在 TrackPopupMenu 调用点才应用（需要具体 HMENU） */
     /* 系统 tooltip 统一主题色（g_ibTip 在 InputBox 初始化处设置，因为定义在本函数之后） */
     {
-        HWND tips[] = { g_hwndTip, g_hwndEpTip, g_hwndSubTip };
+        HWND tips[] = { g_hwndTip, g_hwndEpTip, g_hwndSubTip, g_hwndCapTip };
         int k;
-        for (k = 0; k < 3; k++)
-            ThemeTipSubclass(tips[k]);
+        for (k = 0; k < 4; k++)
+            if (tips[k]) ThemeTipSubclass(tips[k]);
     }
+    ApplyFontsToTooltips();
     if (g_hwnd) {
         /* DWM 暗色标题栏属性运行期切换后，需重算非客户区并模拟一次
          * 激活同步，标题栏才会立即按新属性重绘 */
@@ -2475,6 +2496,7 @@ static void ApplyFontsToControls(void)
         if (ctrls[i]) SendMessageW(ctrls[i], WM_SETFONT, (WPARAM)g_font, TRUE);
     if (g_stFormat) SendMessageW(g_stFormat, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
     if (g_btnFavOnly) SendMessageW(g_btnFavOnly, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+    ApplyFontsToTooltips();
 }
 
 /* 直接设定字号级别 0/1/2 并重建三套字体、刷新界面 */
@@ -11477,7 +11499,7 @@ static char *JsonStrVal(const char *buf, const char *key)
 }
 
 /* iTunes 搜索后台线程：抓 JSON → 解析 → Post 给调用者 */
-typedef struct { HWND hwnd; wchar_t kw[2048]; } SearchParam;
+typedef struct { HWND hwnd; wchar_t kw[2048]; int isRadio; } SearchParam;
 
 static DWORD WINAPI ItunesSearchThread(LPVOID param)
 {
@@ -11535,6 +11557,77 @@ static DWORD WINAPI ItunesSearchThread(LPVOID param)
         } else {
             /* 解析失败，释放 JsonStrVal 已分配的 */
             free(title); free(author); free(url2);
+        }
+    }
+    free(json);
+    PostMessageW(dst, WM_APP_SEARCH_DONE, 0, (LPARAM)res);
+    return 0;
+}
+
+/* Radio-Browser 电台搜索后台线程：GET 返回顶层 JSON 数组，
+ * 每个电台取 name / url_resolved(空则 url) / country(空则 tags) 三个字段 */
+static DWORD WINAPI RadioSearchThread(LPVOID param)
+{
+    SearchParam *sp = (SearchParam *)param;
+    HWND dst = sp->hwnd;
+    wchar_t url[2048];
+    char *enc, *json;
+    DWORD len;
+    SearchResult *res;
+    char *p;
+
+    enc = UrlEncode(sp->kw);
+    free(sp);
+    if (!enc) { PostMessageW(dst, WM_APP_SEARCH_DONE, 0, 0); return 1; }
+    /* 用 search?name= 查询形式（空格编码成 + 才符合语义；byname 是路径段） */
+    swprintf(url, 2048,
+        L"https://de1.api.radio-browser.info/json/stations/search?name=%hs"
+        L"&limit=30&hidebroken=true&order=clickcount&reverse=true", enc);
+    free(enc);
+
+    json = HttpFetch(url, &len, 0, NULL, NULL);
+    if (!json) { PostMessageW(dst, WM_APP_SEARCH_DONE, 0, 0); return 1; }
+
+    res = (SearchResult *)calloc(1, sizeof(SearchResult));
+    if (!res) { free(json); PostMessageW(dst, WM_APP_SEARCH_DONE, 0, 0); return 1; }
+
+    p = strchr(json, '[');   /* 顶层就是数组，不像 iTunes 有 "results" 前缀 */
+    if (p) for (p++; *p && res->count < MAX_SEARCH_RES; ) {
+        char *ob, *cb, save;
+        int depth;
+        char *title, *u1, *u2, *country, *tags;
+        while (*p && *p != '{') p++;
+        if (*p != '{') break;
+        ob = p++;
+        depth = 1;
+        while (*p && depth > 0) {
+            if (*p == '{') depth++;
+            else if (*p == '}') depth--;
+            if (depth > 0) p++;
+        }
+        cb = p;
+        save = *cb;
+        *cb = 0;
+        title   = JsonStrVal(ob, "name");
+        u1      = JsonStrVal(ob, "url_resolved");
+        u2      = JsonStrVal(ob, "url");
+        country = JsonStrVal(ob, "country");
+        tags    = JsonStrVal(ob, "tags");
+        *cb = save;
+        p++;
+        if (u1 && !u1[0]) { free(u1); u1 = NULL; }
+        if (!u1) { u1 = u2; u2 = NULL; }
+        free(u2);
+        if (country && !country[0]) { free(country); country = NULL; }
+        if (!country) { country = tags; tags = NULL; }
+        free(tags);
+        if (title && u1) {
+            res->title[res->count] = title;
+            res->author[res->count] = country ? country : strdup("");
+            res->feedUrl[res->count] = u1;
+            res->count++;
+        } else {
+            free(title); free(u1); free(country);
         }
     }
     free(json);
@@ -11604,6 +11697,19 @@ static void IbFillFromSelected(HWND h)
     if (SendMessageW(lv, LVM_GETITEMW, 0, (LPARAM)&li)) {
         wchar_t *url = (wchar_t *)li.lParam;
         if (url && *url) SetDlgItemTextW(h, ID_IB_EDIT, url);
+        if (g_ibMode == 5) {
+            /* 电台搜索结果把台名一并带出，添加时直接用，不再自动取名 */
+            wchar_t name[256] = {0};
+            LVITEMW ti;
+            ZeroMemory(&ti, sizeof(ti));
+            ti.iSubItem = 0;
+            ti.pszText = name;
+            ti.cchTextMax = 256;
+            if (SendMessageW(lv, LVM_GETITEMTEXTW, (WPARAM)sel, (LPARAM)&ti)) {
+                wcsncpy(g_ibName, name, 255);
+                g_ibName[255] = 0;
+            }
+        }
     }
 }
 
@@ -11682,7 +11788,8 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             g_ibMode == 1 ? tr(TR_CUSTOM_LABEL)
                           : (g_ibMode == 2 ? tr(TR_SUB_LABEL)
                                            : (g_ibMode == 4 ? tr(TR_RADIO_RENAME_LABEL)
-                                                            : tr(TR_SEARCH_HINT))),
+                                                            : (g_ibMode == 5 ? tr(TR_RADIO_SEARCH_HINT)
+                                                                             : tr(TR_SEARCH_HINT)))),
             WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 12, 408, 18, h, NULL, NULL, NULL);
         if (g_darkMode) btnStyle |= BS_OWNERDRAW;
         if (g_ibMode == 2 || g_ibMode == 4) {
@@ -11693,12 +11800,14 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     384, 36, 36, 24, h, (HMENU)(INT_PTR)ID_IB_BROWSE, NULL, NULL);
             }
             IbOkCancelButtons(h, btnStyle);
-        } else if (g_ibMode == 0) {
+        } else if (g_ibMode == 0 || g_ibMode == 5) {
             /* 客户区 432px，margin 12px 两边 → 可用 408px
-             * OPML 160 靠左，确定/取消靠右成对：OK 88 + gap 8 + Cancel 88 */
-            CreateWindowExW(0, L"BUTTON", tr(TR_IB_OPML),
-                btnStyle | BS_PUSHBUTTON,
-                12, 70, 160, 24, h, (HMENU)(INT_PTR)ID_IB_OPML, NULL, NULL);
+             * OPML 160 靠左（仅订阅模式），确定/取消靠右成对 */
+            if (g_ibMode == 0) {
+                CreateWindowExW(0, L"BUTTON", tr(TR_IB_OPML),
+                    btnStyle | BS_PUSHBUTTON,
+                    12, 70, 160, 24, h, (HMENU)(INT_PTR)ID_IB_OPML, NULL, NULL);
+            }
             IbOkCancelButtons(h, btnStyle);
             /* ListView：两列标题+作者；初始隐藏，仅在真正搜索后显示；
              * 原生滚动条由 PanelProc 的 WM_NCCALCSIZE 并回客户区，
@@ -11719,7 +11828,7 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     col.pszText = (wchar_t *)tr(TR_COL_TITLE);
                     SendMessageW(lv, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
                     col.cx = 140; col.iSubItem = 1;
-                    col.pszText = (wchar_t *)tr(TR_F_AUTHOR);
+                    col.pszText = (wchar_t *)tr(g_ibMode == 5 ? TR_COL_COUNTRY : TR_F_AUTHOR);
                     SendMessageW(lv, LVM_INSERTCOLUMNW, 1, (LPARAM)&col);
                 }
                 ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -11762,6 +11871,7 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                         WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
                         0, 0, 0, 0, h, NULL, GetModuleHandleW(NULL), NULL);
                     if (g_ibTip) {
+                        if (g_font) SendMessageW(g_ibTip, WM_SETFONT, (WPARAM)g_font, TRUE);
                         SendMessageW(g_ibTip, TTM_SETMAXTIPWIDTH, 0, 400);
                         ThemeTipSubclass(g_ibTip);
                         ZeroMemory(&ti, sizeof(ti));
@@ -11869,6 +11979,48 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyWindow(h);
                 return 0;
             }
+            if (g_ibMode == 5) {
+                if (!wcsstr(s, L"://")) {
+                    /* 关键词：Radio-Browser 搜索，复用订阅搜索的列表 UI */
+                    HWND lb = GetDlgItem(h, ID_IB_LIST);
+                    SendMessageW(lb, LVM_DELETEALLITEMS, 0, 0);
+                    ShowWindow(lb, SW_SHOW);
+                    { RECT rc; GetWindowRect(h, &rc);
+                      MoveWindow(h, rc.left, rc.top,
+                                 432 + g_ibBorderDeltaX, 356 + g_ibBorderDeltaY, TRUE); }
+                    if (g_ibSb) SyncScrollBar(g_ibSb);
+                    if (g_ibSbH) SyncScrollBar(g_ibSbH);
+                    {
+                        SearchParam *sp = (SearchParam *)malloc(sizeof(SearchParam));
+                        if (sp) {
+                            sp->hwnd = h;
+                            sp->isRadio = 1;
+                            wcsncpy(sp->kw, s, 2047);
+                            sp->kw[2047] = 0;
+                            CreateThread(NULL, 0, RadioSearchThread, sp, 0, NULL);
+                        }
+                    }
+                    return 0;
+                }
+                /* 直接粘流地址：校验后添加 */
+                if (wcsncmp(s, L"http://", 7) != 0 && wcsncmp(s, L"https://", 8) != 0) {
+                    MessageBoxTh(h, tr(TR_RADIO_BAD_URL), L"LiteTune", MB_ICONWARNING);
+                    return 0;
+                }
+                if (RadioFindByUrl(s) >= 0) {
+                    MessageBoxTh(h, tr(TR_RADIO_DUP), L"LiteTune", MB_ICONINFORMATION);
+                    return 0;
+                }
+                if (g_radioCount >= MAX_RADIOS) {
+                    MessageBoxTh(h, tr(TR_RADIO_MAX), L"LiteTune", MB_ICONWARNING);
+                    return 0;
+                }
+                wcsncpy(g_ibBuf, s, 2047);
+                g_ibBuf[2047] = 0;
+                g_ibResult = 1;
+                DestroyWindow(h);
+                return 0;
+            }
 
             if (g_ibMode == 2) {
                 /* 字幕：留空=清除覆盖；非空须是 http(s) 地址或存在的本地文件 */
@@ -11916,6 +12068,7 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     SearchParam *sp = (SearchParam *)malloc(sizeof(SearchParam));
                     if (sp) {
                         sp->hwnd = h;
+                        sp->isRadio = 0;
                         wcsncpy(sp->kw, s, 2047);
                         sp->kw[2047] = 0;
                         CreateThread(NULL, 0, ItunesSearchThread, sp, 0, NULL);
@@ -12052,7 +12205,7 @@ static int AskInputBox(const wchar_t *title, int mode)
     g_ibMode = mode;
     g_ibResult = 0;
     if (mode != 2 && mode != 4) g_ibBuf[0] = 0;   /* 2/4 由调用方预填当前值 */
-    if (mode == 3) g_ibName[0] = 0;
+    if (mode == 3 || mode == 5) g_ibName[0] = 0;
     /* 按目标客户区 432x112 反算含边框标题栏的外尺寸（四边留出间距） */
     {
         RECT wr = { 0, 0, 432, mode == 3 ? 160 : 112 };
@@ -12089,16 +12242,17 @@ static void AskAddFeed(void)
     }
 }
 
-/* 添加电台：名称可空（自动取主机名），确认后立即写入列表 */
-static void AskAddRadio(void)
+/* 搜索电台：仿订阅搜索，输入名称搜出结果列表；也可直接粘流地址。
+ * 选中结果时台名随 URL 一起带出，添加后无需再自动取名 */
+static void AskSearchRadio(void)
 {
     int idx;
-    if (!AskInputBox(tr(TR_RADIO_ADD_TITLE), 3)) return;
+    if (!AskInputBox(tr(TR_RADIO_SEARCH_TITLE), 5)) return;
     idx = AddRadio(g_ibName, g_ibBuf);
     if (idx < 0) return;
     g_radioSel = idx;
     FillRadioList();
-    /* 名字是自动取的：立刻后台问电台要 icy-name，拿到后更新列表 */
+    /* 直接粘地址（没有台名）时后台问 icy-name */
     if (g_radios[idx].autoName) RadioAutoNameStart(g_radios[idx].url);
 }
 
@@ -14305,6 +14459,9 @@ static void UpdateTipText(HWND btn, const wchar_t *text)
     ti.uId = (UINT_PTR)btn;
     ti.lpszText = (LPWSTR)text;
     SendMessageW(g_hwndTip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+    /* 文字换了（如切语言变长）要让 tooltip 按新文字重算宽度，否则被裁，
+     * 之前必须重启程序才恢复 */
+    SendMessageW(g_hwndTip, TTM_SETMAXTIPWIDTH, 0, -1);
 }
 
 /* 只换任务栏 4 个按钮的 tooltip，图标复用 */
@@ -16685,6 +16842,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SetWindowPos(g_hwndTip, HWND_TOPMOST, 0,0,0,0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             ThemeTipSubclass(g_hwndTip);
+            if (g_font) SendMessageW(g_hwndTip, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(g_hwndTip, TTM_SETMAXTIPWIDTH, 0, -1);   /* 按界面字体算宽、不折行，避免裁字 */
             AddButtonTip(g_btnPrev,   tr(TR_TIP_PREV));
             AddButtonTip(g_btnPlay,   tr(TR_TIP_PLAYPAUSE));
             AddButtonTip(g_btnNext,   tr(TR_TIP_NEXT));
@@ -16707,6 +16866,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 0, 0, 0, 0, hwnd, NULL, GetModuleHandleW(NULL), NULL);
             if (g_hwndCapTip) {
                 ThemeTipSubclass(g_hwndCapTip);
+                if (g_font) SendMessageW(g_hwndCapTip, WM_SETFONT, (WPARAM)g_font, TRUE);
+                SendMessageW(g_hwndCapTip, TTM_SETMAXTIPWIDTH, 0, -1);
                 ZeroMemory(&ti, sizeof(ti));
                 ti.cbSize = sizeof(ti);
                 ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
@@ -16989,6 +17150,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int isPlaying = (g_playPod == (int)di->itemID && g_playState != 0);   /* 暂停也保持绿色 */
             RECT rc = di->rcItem;
             int textLeft;
+            int countW = 22;   /* 右侧剧集数区域宽度，按实测文字宽预留 */
 
             FillRectColor(di->hDC, &rc, isSel ? ThSel() : ThPanel());
 
@@ -17093,13 +17255,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             SetBkMode(di->hDC, TRANSPARENT);
 
+            /* 剧集数宽度按实测文字宽预留：字号变大后数字更宽，
+             * 固定 22px 会把 "1150" 左端的数字裁掉 */
+            {
+                wchar_t cb[16];
+                SIZE cs;
+                HGDIOBJ of;
+                swprintf(cb, 16, L"%d", isCache ? g_cacheFileCount : p->epCount);
+                of = SelectObject(di->hDC, g_fontSmall);
+                if (GetTextExtentPoint32W(di->hDC, cb, (int)wcslen(cb), &cs) &&
+                    cs.cx > 0)
+                    countW = cs.cx + 2;
+                SelectObject(di->hDC, of);
+            }
+
             /* 标题：加粗，播放中绿色；加载失败占位用固定文案+置灰 */
             {
                 wchar_t title[64];
                 const wchar_t *tp;
                 RECT rct = rc;
                 rct.left = textLeft;
-                rct.right = rc.right - 28;
+                rct.right = rc.right - countW - 10;
                 rct.top += 3;
                 rct.bottom = rct.top + 22;
                 if (isCache) {
@@ -17129,7 +17305,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (sub && *sub) {
                     RECT rcs = rc;
                     rcs.left = textLeft;
-                    rcs.right = rc.right - 28;
+                    rcs.right = rc.right - countW - 10;
                     rcs.top += 26;
                     rcs.bottom = rcs.top + 24;
                     SetTextColor(di->hDC, ThDim());
@@ -17147,7 +17323,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 swprintf(cnt, 16, L"%d", n);
                 SetTextColor(di->hDC, isSel ? ThText() : ThDim());
                 SelectObject(di->hDC, g_fontSmall);
-                rc2.left = rc2.right - 26;
+                rc2.left = rc2.right - countW - 4;
                 rc2.right -= 4;
                 DrawTextW(di->hDC, cnt, -1, &rc2,
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -17466,7 +17642,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 MenuAdd(m, 0, 200, tr(TR_CTX_ADD_RADIO));
                 cmd = PopupMenu(m, hwnd, pt);
                 DestroyMenu(m);
-                if (cmd == 200) AskAddRadio();
+                if (cmd == 200) AskSearchRadio();
                 break;
             }
             item = (int)LOWORD(v);
@@ -17956,7 +18132,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             else if (id == IDC_BTN_MUTE) ToggleMute();
             else if (id == IDC_BTN_ADD) {
-                if (g_activeTab == 1) AskAddRadio();   /* 电台页：加电台 */
+                if (g_activeTab == 1) AskSearchRadio();   /* 电台页：搜索/加电台 */
                 else AskAddFeed();                     /* 播客页：加订阅 */
             }
             else if (id == IDC_BTN_PLAYMODE) CyclePlayMode();
