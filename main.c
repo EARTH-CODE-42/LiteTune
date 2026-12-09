@@ -92,6 +92,10 @@ typedef void (*PbEventCb)(void *user, int ev, long long a, long long b);
  * 电平表 / 录制等共用；回调内不要做阻塞操作。 */
 typedef void (*PbPcmFn)(void *user, const short *pcm, int frames, int channels, int rate);
 
+/* 原始压缩流旁路（电台录制用）：data 为已剥离 ICY 元数据的编码字节。
+ * 回调在解码线程触发，只做写文件这类轻量操作。 */
+typedef void (*PbRawFn)(void *user, const void *data, int bytes);
+
 /* 电台响应头（icy-*）：播放开始后可从任意线程查询，返回值已加锁复制。 */
 typedef struct {
     wchar_t name[128];
@@ -125,6 +129,7 @@ int  PbGetIcyName(PbPlayer *p, wchar_t *out, int cap);
 void PbGetIcyInfo(PbPlayer *p, PbIcyInfo *out);
 
 void PbSetPcmSink(PbPlayer *p, PbPcmFn fn, void *user);
+void PbSetRawSink(PbPlayer *p, PbRawFn fn, void *user);
 void PbSetBufferMs(PbPlayer *p, int ms);       /* 预缓冲毫秒，0 = 默认 */
 void PbSetRingMs(PbPlayer *p, int ms);         /* 电台环形缓冲容量（毫秒），开播前设置 */
 void PbSetReconnect(PbPlayer *p, int delayMs, int maxTries);  /* maxTries 0 = 无限 */
@@ -534,6 +539,7 @@ static long long g_dur100ns = 0;
 static int  g_posSec = 0, g_durSec = 0;  /* 100ms 定时器缓存的进度（秒），供手机 /status 读 */
 static int  g_pbHasPlayer = 0;      /* UI 侧：已投递播放且未 STOP */
 static PbPlayer * volatile g_pbPlayer = NULL;   /* 当前自建引擎实例；停止即置空 */
+static void RadioRecStop(void);
 
 /* ================= 字幕 ================= */
 static SubCue *g_subCues = NULL;     /* 当前剧集的字幕条目 */
@@ -754,6 +760,7 @@ enum {
     TR_LB_WL_ON, TR_LB_WL_ALLOW_N_FMT, TR_LB_WL_DISALLOW_N_FMT,
     TR_LB_WL_STAT_FMT, TR_LB_WL_CLEAR, TR_LB_WL_CLEARED,
     TR_RADIO_SEARCH_TITLE, TR_RADIO_SEARCH_HINT, TR_COL_COUNTRY,
+    TR_RADIO_REC_START, TR_RADIO_REC_STOP, TR_RADIO_REC_SAVED, TR_RADIO_REC_FAIL,
     TR_N
 };
 
@@ -905,7 +912,8 @@ static const wchar_t *tr(int id)
         L"已允许 %d 个电台 / %d 个播客",
         L"清空上传名单",
         L"已清空上传名单",
-        L"搜索电台", L"输入电台名称搜索（或直接粘流地址）：", L"国家/标签"
+        L"搜索电台", L"输入电台名称搜索（或直接粘流地址）：", L"国家/标签",
+        L"录制当前电台", L"停止录制", L"录制已保存", L"录制失败：请在电台播放时操作"
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1077,7 +1085,9 @@ static const wchar_t *tr(int id)
         L"Clear upload list",
         L"Upload list cleared",
         L"Search Radio", L"Enter a radio name to search (or paste a stream URL):",
-        L"Country/Tags"
+        L"Country/Tags",
+        L"Record this station", L"Stop recording", L"Recording saved",
+        L"Recording failed: start playing a station first"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -8365,6 +8375,7 @@ static void PlayerStop(void)
     g_radioPlayIdx = -1;    /* 电台同样复位：蓝条/状态与播放器保持一致 */
     g_bufMs = 0;
     LbCancelTrack();        /* 停止即放弃未达标的 listen */
+    RadioRecStop();         /* 切台/停止时结束录制并落盘 */
     g_radioActiveCfg = 0;   /* 已停止：下次启动不再自动续播电台 */
     g_radioHdrValid = 0;
     EnterCriticalSection(&g_nowCs);
@@ -9968,6 +9979,86 @@ static int DeleteSelectedRadios(void)
     swprintf(msg, 128, tr(TR_CTX_DEL_RADIO_N_FMT), cnt);
     SetStatusTemp(msg);
     return cnt;
+}
+
+/* ================= 电台录制 =================
+ * 整段写原始压缩流（ICY 元数据已由引擎剥离），按编码给 .aac/.mp3/.ogg 后缀，
+ * 不转码、不写 WAV。文件落在 cache\radio_rec\，台名+时间戳命名。 */
+static CRITICAL_SECTION g_recCs;
+static int     g_recCsInit = 0;
+static HANDLE  g_recFile = NULL;
+static int     g_recActive = 0;
+static wchar_t g_recPath[MAX_PATH] = L"";
+
+static void RadioRecSink(void *user, const void *data, int bytes)
+{
+    DWORD w;
+    (void)user;
+    if (!g_recCsInit) return;
+    EnterCriticalSection(&g_recCs);
+    if (g_recFile && g_recActive)
+        WriteFile(g_recFile, data, (DWORD)bytes, &w, NULL);
+    LeaveCriticalSection(&g_recCs);
+}
+
+static int RadioRecStart(int idx)
+{
+    wchar_t dir[MAX_PATH], name[104], path[MAX_PATH];
+    wchar_t codec[16] = L"";
+    const wchar_t *ext = L"aac";
+    SYSTEMTIME st;
+    int i, rate = 0, ch = 0, kbps = 0;
+
+    if (g_recActive || idx < 0 || idx >= g_radioCount) return 0;
+    if (idx != g_radioPlayIdx || g_playState == 0) return 0;
+    if (!g_pbHasPlayer || !g_pbPlayer) return 0;
+    if (!EnsureCacheDir()) return 0;
+
+    CacheDir(dir, MAX_PATH);   /* 末尾带反斜杠 */
+    swprintf(path, MAX_PATH, L"%sradio_rec", dir);
+    CreateDirectoryW(path, NULL);
+
+    PbGetFormat((PbPlayer *)g_pbPlayer, &rate, &ch, &kbps, codec, 16);
+    if (wcsstr(codec, L"MP3")) ext = L"mp3";
+    else if (wcsstr(codec, L"OGG")) ext = L"ogg";
+
+    wcsncpy(name, g_radios[idx].name, 100);
+    name[100] = 0;
+    for (i = 0; name[i]; i++)
+        if (wcschr(L"\\/:*?\"<>|", name[i])) name[i] = L'_';
+    if (!name[0]) wcscpy(name, L"radio");
+
+    GetLocalTime(&st);
+    swprintf(path, MAX_PATH, L"%sradio_rec\\%s_%04d%02d%02d_%02d%02d%02d.%s",
+             dir, name, st.wYear, st.wMonth, st.wDay,
+             st.wHour, st.wMinute, st.wSecond, ext);
+
+    if (!g_recCsInit) { InitializeCriticalSection(&g_recCs); g_recCsInit = 1; }
+    EnterCriticalSection(&g_recCs);
+    g_recFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_recFile == INVALID_HANDLE_VALUE) {
+        g_recFile = NULL;
+        LeaveCriticalSection(&g_recCs);
+        return 0;
+    }
+    wcsncpy(g_recPath, path, MAX_PATH - 1);
+    g_recPath[MAX_PATH - 1] = 0;
+    g_recActive = 1;
+    LeaveCriticalSection(&g_recCs);
+
+    PbSetRawSink((PbPlayer *)g_pbPlayer, RadioRecSink, NULL);
+    return 1;
+}
+
+static void RadioRecStop(void)
+{
+    if (!g_recCsInit) return;
+    if (g_pbPlayer) PbSetRawSink((PbPlayer *)g_pbPlayer, NULL, NULL);
+    EnterCriticalSection(&g_recCs);
+    g_recActive = 0;
+    if (g_recFile) { CloseHandle(g_recFile); g_recFile = NULL; }
+    LeaveCriticalSection(&g_recCs);
 }
 
 static void PlayRadioStation(int idx)
@@ -17680,6 +17771,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 MenuAdd(m, 0, 201, (isCur && g_playState == 1)
                                     ? tr(TR_TB_PAUSE) : tr(TR_CTX_RADIO_PLAY));
                 MenuAdd(m, 0, 203, tr(TR_CTX_RADIO_RENAME));
+                if (isCur)   /* 只有正在播的台能录 */
+                    MenuAdd(m, g_recActive ? MF_CHECKED : 0, 206,
+                            g_recActive ? tr(TR_RADIO_REC_STOP) : tr(TR_RADIO_REC_START));
                 MenuAdd(m,
                     LbWlHas(g_lbWlRadio, g_lbWlRadioN, RadioUrlHash(g_radios[item].url))
                         ? MF_CHECKED : 0,
@@ -17703,6 +17797,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (selCount > 1 && isSel) DeleteSelectedRadios();
                 else { RemoveRadio(item); FillRadioList(); }
             } else if (cmd == 203) AskRenameRadio(item);
+            else if (cmd == 206) {
+                if (g_recActive) {
+                    RadioRecStop();
+                    if (g_recPath[0])
+                        MessageBoxTh(hwnd, g_recPath, tr(TR_RADIO_REC_SAVED),
+                                     MB_ICONINFORMATION);
+                } else if (!RadioRecStart(item)) {
+                    MessageBoxTh(hwnd, tr(TR_RADIO_REC_FAIL), L"LiteTune", MB_ICONWARNING);
+                }
+            }
             else if (cmd == 204 || cmd == 205) {
                 int on = (cmd == 204), k;
                 if (selCount > 1 && isSel) {
@@ -19268,6 +19372,8 @@ struct PbPlayer {
     void     *user;
     PbPcmFn   pcmSink;
     void     *pcmUser;
+    PbRawFn   rawSink;
+    void     *rawUser;
 
     /* 生命周期 */
     LONG      refs;
@@ -19798,7 +19904,7 @@ static int SrcFillRaw(PbSrc *s)
 }
 
 /* 返回 >0 字节数，0=EOF，<0=错误/中止 */
-static int SrcRead(PbSrc *s, void *buf, int n)
+static int SrcReadInner(PbSrc *s, void *buf, int n)
 {
     unsigned char *out = (unsigned char*)buf;
     int produced = 0;
@@ -19865,6 +19971,14 @@ static int SrcRead(PbSrc *s, void *buf, int n)
         }
     }
     return produced;
+}
+
+static int SrcRead(PbSrc *s, void *buf, int n)
+{
+    int r = SrcReadInner(s, buf, n);
+    if (r > 0 && s->owner && s->owner->rawSink)
+        s->owner->rawSink(s->owner->rawUser, buf, r);
+    return r;
 }
 
 static int SrcReadFull(PbSrc *s, void *buf, int n)
@@ -20668,6 +20782,13 @@ void PbSetPcmSink(PbPlayer *p, PbPcmFn fn, void *user)
     if (!p) return;
     p->pcmSink = fn;
     p->pcmUser = user;
+}
+
+void PbSetRawSink(PbPlayer *p, PbRawFn fn, void *user)
+{
+    if (!p) return;
+    p->rawSink = fn;
+    p->rawUser = user;
 }
 
 void PbSetBufferMs(PbPlayer *p, int ms)

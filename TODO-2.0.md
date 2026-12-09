@@ -76,7 +76,10 @@
 
 ## P3 功能（原 1.11 / 1.12 候选）
 
-- 电台录制到 `cache\radio_rec\`，整段一个文件
+- [x] 电台录制到 `cache\radio_rec\`，整段一个文件：电台列表右键正在播放的台 →
+      「录制当前电台 / 停止录制」；引擎新增原始压缩流旁路 `PbSetRawSink`，
+      直接写 AAC/MP3/OGG 原流（已剥离 ICY 元数据），按编码给后缀，台名+时间戳命名；
+      切台/停止自动结束录制，手动停止弹出保存路径
 - 手机遥控加电台：`/radios` + `/radio?i=N`，`/audio` 改 chunked
 - 桌面字幕 → 迷你播放器（`g_subBarKind=3`），±15 换成音量 / 收藏
 - Last.fm scrobble（只存 `session_key`，听满 50% 才提交）
