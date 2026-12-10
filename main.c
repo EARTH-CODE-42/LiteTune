@@ -539,7 +539,9 @@ static long long g_dur100ns = 0;
 static int  g_posSec = 0, g_durSec = 0;  /* 100ms 定时器缓存的进度（秒），供手机 /status 读 */
 static int  g_pbHasPlayer = 0;      /* UI 侧：已投递播放且未 STOP */
 static PbPlayer * volatile g_pbPlayer = NULL;   /* 当前自建引擎实例；停止即置空 */
-static void RadioRecStop(void);
+static int g_recActive;                         /* 电台录制中（定义在后面录制段） */
+static wchar_t g_recPath[MAX_PATH];             /* 录制文件路径（同上） */
+static int RadioRecStop(void);
 
 /* ================= 字幕 ================= */
 static SubCue *g_subCues = NULL;     /* 当前剧集的字幕条目 */
@@ -761,6 +763,7 @@ enum {
     TR_LB_WL_STAT_FMT, TR_LB_WL_CLEAR, TR_LB_WL_CLEARED,
     TR_RADIO_SEARCH_TITLE, TR_RADIO_SEARCH_HINT, TR_COL_COUNTRY,
     TR_RADIO_REC_START, TR_RADIO_REC_STOP, TR_RADIO_REC_SAVED, TR_RADIO_REC_FAIL,
+    TR_RADIO_REC_ON_FMT, TR_RADIO_REC_SAVED_FMT,
     TR_N
 };
 
@@ -913,7 +916,8 @@ static const wchar_t *tr(int id)
         L"清空上传名单",
         L"已清空上传名单",
         L"搜索电台", L"输入电台名称搜索（或直接粘流地址）：", L"国家/标签",
-        L"录制当前电台", L"停止录制", L"录制已保存", L"录制失败：请在电台播放时操作"
+        L"录制当前电台", L"停止录制", L"录制已保存", L"录制失败：请在电台播放时操作",
+        L"正在录制：%s", L"录制已保存：%s"
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1087,7 +1091,8 @@ static const wchar_t *tr(int id)
         L"Search Radio", L"Enter a radio name to search (or paste a stream URL):",
         L"Country/Tags",
         L"Record this station", L"Stop recording", L"Recording saved",
-        L"Recording failed: start playing a station first"
+        L"Recording failed: start playing a station first",
+        L"Recording: %s", L"Recording saved: %s"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -1509,6 +1514,10 @@ static void UpdateWindowTitle(void)
         int left = (int)(g_shutdownAt - (long long)time(NULL));
         if (left < 0) left = 0;
         swprintf(t, 160, tr(TR_SHUTDOWN_TITLE), left / 60, left % 60);
+    } else if (g_recActive && g_playState != 0 && g_nowTitle[0]) {
+        swprintf(t, 160, L"● REC - %s", g_nowTitle);
+    } else if (g_recActive) {
+        wcscpy_s(t, 160, L"● REC - LiteTune");
     } else if (g_playState != 0 && g_nowTitle[0]) {
         swprintf(t, 160, L"LiteTune - %s", g_nowTitle);
     } else {
@@ -8375,7 +8384,11 @@ static void PlayerStop(void)
     g_radioPlayIdx = -1;    /* 电台同样复位：蓝条/状态与播放器保持一致 */
     g_bufMs = 0;
     LbCancelTrack();        /* 停止即放弃未达标的 listen */
-    RadioRecStop();         /* 切台/停止时结束录制并落盘 */
+    if (RadioRecStop()) {   /* 切台/停止：结束录制并在状态栏提示已保存 */
+        wchar_t rmsg[320];
+        swprintf(rmsg, 320, tr(TR_RADIO_REC_SAVED_FMT), g_recPath);
+        SetStatusTemp(rmsg);
+    }
     g_radioActiveCfg = 0;   /* 已停止：下次启动不再自动续播电台 */
     g_radioHdrValid = 0;
     EnterCriticalSection(&g_nowCs);
@@ -10048,17 +10061,31 @@ static int RadioRecStart(int idx)
     LeaveCriticalSection(&g_recCs);
 
     PbSetRawSink((PbPlayer *)g_pbPlayer, RadioRecSink, NULL);
+    {
+        wchar_t msg[320];
+        swprintf(msg, 320, tr(TR_RADIO_REC_ON_FMT), g_radios[idx].name);
+        SetStatusTemp(msg);
+    }
+    UpdateWindowTitle();
+    if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
     return 1;
 }
 
-static void RadioRecStop(void)
+static int RadioRecStop(void)
 {
-    if (!g_recCsInit) return;
+    int was;
+    if (!g_recCsInit) return 0;
     if (g_pbPlayer) PbSetRawSink((PbPlayer *)g_pbPlayer, NULL, NULL);
     EnterCriticalSection(&g_recCs);
+    was = g_recActive;
     g_recActive = 0;
     if (g_recFile) { CloseHandle(g_recFile); g_recFile = NULL; }
     LeaveCriticalSection(&g_recCs);
+    if (was) {
+        UpdateWindowTitle();
+        if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
+    }
+    return was;
 }
 
 static void PlayRadioStation(int idx)
@@ -16585,6 +16612,8 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
         if (old) PbDestroy(old);
         if (g_radioPlayIdx >= 0) {
             /* 电台直播流断开：只复位 UI */
+            wchar_t rmsg[320];
+            int wasRec = RadioRecStop();
             g_radioPlayIdx = -1;
             g_bufMs = 0;
             g_radioHdrValid = 0;
@@ -16593,6 +16622,10 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
             if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
             if (g_btnPlay) InvalidateRect(g_btnPlay, NULL, TRUE);
             SetStatus(tr(TR_STOPPED));
+            if (wasRec) {
+                swprintf(rmsg, 320, tr(TR_RADIO_REC_SAVED_FMT), g_recPath);
+                SetStatusTemp(rmsg);
+            }
             break;
         }
         if (g_playMode == 2) {
@@ -16629,11 +16662,17 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
         InvalidateRect(g_btnPlay, NULL, TRUE);
         UpdateThumbbarPlayPause();
         if (g_radioPlayIdx >= 0) {
+            wchar_t rmsg[320];
+            int wasRec = RadioRecStop();
             g_radioPlayIdx = -1;
             g_bufMs = 0;
             g_radioHdrValid = 0;
             if (g_sldSeek) InvalidateRect(g_sldSeek, NULL, FALSE);
             if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
+            if (wasRec) {
+                swprintf(rmsg, 320, tr(TR_RADIO_REC_SAVED_FMT), g_recPath);
+                SetStatusTemp(rmsg);
+            }
         }
         break;
     }
@@ -17201,6 +17240,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int idx = (int)di->itemID;
             int isSel = (di->itemState & ODS_SELECTED) != 0;
             int isPlaying = (idx == g_radioPlayIdx);
+            int isRec = (idx == g_radioPlayIdx && g_recActive);
             int isUp = (idx >= 0 && idx < g_radioCount) &&
                        LbWlHas(g_lbWlRadio, g_lbWlRadioN, RadioUrlHash(g_radios[idx].url));
             RECT rc = di->rcItem;
@@ -17223,10 +17263,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SelectObject(di->hDC, op);
                 DeleteObject(db);
             }
+            if (isRec) {
+                /* 录制中：右侧红色 REC，蓝点在其左侧再让位 */
+                RECT rr = rc;
+                HFONT ofr;
+                rr.left = rr.right - (isUp ? 15 : 6) - 34;
+                SetBkMode(di->hDC, TRANSPARENT);
+                SetTextColor(di->hDC, RGB(214, 48, 40));
+                ofr = (HFONT)SelectObject(di->hDC, g_fontSmall);
+                DrawTextW(di->hDC, L"REC", 3, &rr,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(di->hDC, ofr);
+            }
             SetBkMode(di->hDC, TRANSPARENT);
             SetTextColor(di->hDC, isPlaying ? ThGreen() : ThText());
             rc.left += 10;
-            rc.right -= isUp ? 15 : 6;
+            rc.right -= (isUp ? 15 : 6) + (isRec ? 36 : 0);
             oldf = (HFONT)SelectObject(di->hDC, g_font);
             DrawTextW(di->hDC, t ? t : L"?", -1, &rc,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -19020,6 +19072,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     /* 关闭按钮：直接退出（收进托盘走最小化按钮；托盘浮窗右侧也有退出按钮） */
     case WM_CLOSE:
+        /* 还在录制就先落盘并明确告知保存位置 */
+        if (RadioRecStop() && g_recPath[0])
+            MessageBoxTh(hwnd, g_recPath, tr(TR_RADIO_REC_SAVED), MB_ICONINFORMATION);
         DestroyWindow(hwnd);
         return 0;
 
@@ -19027,7 +19082,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_QUERYENDSESSION:
         return TRUE;
     case WM_ENDSESSION:
-        if (wParam) { SaveConfig(); SaveRadioHistAll(); }
+        if (wParam) { RadioRecStop(); SaveConfig(); SaveRadioHistAll(); }
         return 0;
 
     case WM_DESTROY:
