@@ -130,6 +130,7 @@ void PbGetIcyInfo(PbPlayer *p, PbIcyInfo *out);
 
 void PbSetPcmSink(PbPlayer *p, PbPcmFn fn, void *user);
 void PbSetRawSink(PbPlayer *p, PbRawFn fn, void *user);
+void PbSetRawRelay(PbPlayer *p, PbRawFn fn, void *user);
 void PbSetBufferMs(PbPlayer *p, int ms);       /* 预缓冲毫秒，0 = 默认 */
 void PbSetRingMs(PbPlayer *p, int ms);         /* 电台环形缓冲容量（毫秒），开播前设置 */
 void PbSetReconnect(PbPlayer *p, int delayMs, int maxTries);  /* maxTries 0 = 无限 */
@@ -645,6 +646,7 @@ static unsigned short g_httpPort = 0;                 /* 实际绑定成功的�
 #define WM_APP_REMOTE_PLAYEP (WM_APP + 10) /* wParam=pod lParam=ep（手机点选剧集） */
 #define WM_APP_REMOTE_MODE   (WM_APP + 11) /* 手机切换播放模式（循环切换） */
 #define WM_APP_REMOTE_SPEED  (WM_APP + 12) /* wParam: 倍速 50..300（百分之一） */
+#define WM_APP_REMOTE_PLAYRADIO (WM_APP + 19) /* wParam: 电台下标（手机选台播放） */
 
 /* 批量缓存：Ctrl+多选剧集后点缓存按钮，独立线程逐集下载（不打断播放） */
 #define WM_APP_BATCH_DONE    (WM_APP + 13) /* wParam=ok(0/1) */
@@ -8621,17 +8623,17 @@ static void HttpServeHome(SOCKET s)
     char ips[8][24];
     char names[8][64];
     int nip, i;
-    int cap = 26000, pos = 0;
+    int cap = 27000, pos = 0;
     char *pg;
     /* 界面文案（跟随程序语言） */
     const wchar_t *wAddr, *wLocal, *wSpk, *wRem, *wSd, *wCancel;
     const wchar_t *wNoShut, *wNoTitle, *wHint, *wMin, *wSd1, *wHint2;
-    const wchar_t *wProg, *wVol, *wEps;
+    const wchar_t *wProg, *wVol, *wEps, *wRadio;
     const wchar_t *wM[4];
     const wchar_t *wMinPH, *wSet;
     char *uAddr="", *uLocal="", *uSpk="", *uRem="", *uSd="", *uCancel="";
     char *uNoShut="", *uNoTitle="", *uHint="", *uMin="", *uSd1="", *uHint2="";
-    char *uProg="", *uVol="", *uEps="", *uM[4]={0,0,0,0};
+    char *uProg="", *uVol="", *uEps="", *uRadio="", *uM[4]={0,0,0,0};
     char *uMinPH="", *uSet="";
 
     nip = EnumLocalIPv4(ips, names, 8);
@@ -8655,6 +8657,7 @@ static void HttpServeHome(SOCKET s)
         wProg = L"Progress";
         wVol = L"Volume";
         wEps = L"Episodes";
+        wRadio = L"Radio Stations";
         wM[0] = L"Order"; wM[1] = L"Shuffle"; wM[2] = L"Repeat"; wM[3] = L"Play once";
         wMinPH = L"Minutes"; wSet = L"Set";
     } else {
@@ -8676,6 +8679,7 @@ static void HttpServeHome(SOCKET s)
         wProg = L"进度";
         wVol = L"音量";
         wEps = L"选集播放";
+        wRadio = L"电台";
         wM[0] = L"顺序"; wM[1] = L"随机"; wM[2] = L"循环"; wM[3] = L"播完停";
         wMinPH = L"分钟"; wSet = L"设置";
     }
@@ -8683,7 +8687,7 @@ static void HttpServeHome(SOCKET s)
     uRem = WToU8(wRem); uSd = WToU8(wSd); uCancel = WToU8(wCancel);
     uNoShut = WToU8(wNoShut); uNoTitle = WToU8(wNoTitle); uHint = WToU8(wHint);
     uMin = WToU8(wMin); uSd1 = WToU8(wSd1); uHint2 = WToU8(wHint2);
-    uProg = WToU8(wProg); uVol = WToU8(wVol); uEps = WToU8(wEps);
+    uProg = WToU8(wProg); uVol = WToU8(wVol); uEps = WToU8(wEps); uRadio = WToU8(wRadio);
     for (i = 0; i < 4; i++) uM[i] = WToU8(wM[i]);
     uMinPH = WToU8(wMinPH); uSet = WToU8(wSet);
 
@@ -8782,6 +8786,12 @@ static void HttpServeHome(SOCKET s)
         "<div id=\"el\"></div></div>",
         uEps ? uEps : "");
 
+    /* 选台：电台按钮列表（手机选台→电脑播放；手机 <audio> 同步出声） */
+    catf(pg, cap, &pos,
+        "<div class=\"box\"><div class=\"lab\">%s</div>"
+        "<div id=\"rl\"></div></div>",
+        uRadio ? uRadio : "");
+
     /* 定时关机（15/30/60 分 + 自定义分钟 + 取消，倒计时每秒刷新） */
     catf(pg, cap, &pos,
         "<div class=\"box\"><div class=\"lab\">%s</div><div class=\"grid\">"
@@ -8805,10 +8815,11 @@ static void HttpServeHome(SOCKET s)
         "<script>"
         "var A=document.getElementById('a'),lastT='';"
         "var SK=document.getElementById('sk'),VL=document.getElementById('vl'),"
-        "PL=document.getElementById('pl'),EL=document.getElementById('el');"
+        "PL=document.getElementById('pl'),EL=document.getElementById('el'),"
+        "RL=document.getElementById('rl');"
         "var NOTITLE='%s',NOSHUT='%s',SD1='%s';"
         "var MODES=['%s','%s','%s','%s'];"
-        "var skDrag=false,vlDrag=false,userPicked=false,curEpPod=-1,lastPodList='';"
+        "var skDrag=false,vlDrag=false,userPicked=false,curEpPod=-1,lastPodList='',lastRadio=-1;"
         "function cmd(x){var u='/cmd?a='+x;for(var i=1;i<arguments.length;i+=2)"
         "u+='&'+arguments[i]+'='+arguments[i+1];"
         "var f=new XMLHttpRequest();f.open('GET',u);f.send();setTimeout(poll,300);}"
@@ -8841,6 +8852,13 @@ static void HttpServeHome(SOCKET s)
         "s.textContent=hms(e.d);b.appendChild(s);}"
         "b.onclick=function(){cmd('playep','p',d.pod,'e',idx);};"
         "EL.appendChild(b);});}catch(e){}};f.send();}"
+        "function loadRadios(cb){"
+        "var f=new XMLHttpRequest();f.open('GET','/radios');"
+        "f.onload=function(){try{var rs=JSON.parse(f.responseText);RL.innerHTML='';"
+        "rs.forEach(function(r){var b=document.createElement('button');"
+        "b.className='ep'+(r.cur?' cur':'');b.textContent=r.t;"
+        "b.onclick=function(){cmd('playradio','i',r.i);};RL.appendChild(b);});"
+        "}catch(e){}if(cb)cb();};f.send();}"
         "function poll(){"
         "var f=new XMLHttpRequest();f.open('GET','/status');"
         "f.onload=function(){try{var s=JSON.parse(f.responseText);"
@@ -8854,6 +8872,7 @@ static void HttpServeHome(SOCKET s)
         "document.querySelectorAll('.sp').forEach(function(b){"
         "b.className='sp'+(+b.dataset.v===s.speed?' on':'');});"
         "if(!userPicked&&s.pod>=0&&PL.options.length&&+PL.value!==s.pod){PL.value=s.pod;loadEps(s.pod);}"
+        "if(lastRadio!==s.radio){lastRadio=s.radio;loadRadios();}"
         "if('mediaSession' in navigator){"
         "navigator.mediaSession.metadata=new MediaMetadata({title:s.title||'LiteTune',artist:'LiteTune'});"
         "navigator.mediaSession.playbackState=s.playing?'playing':'paused';}"
@@ -8867,7 +8886,7 @@ static void HttpServeHome(SOCKET s)
         "navigator.mediaSession.setActionHandler('seekbackward',function(){cmd('back');});"
         "navigator.mediaSession.setActionHandler('seekforward',function(){cmd('fwd');});"
         "}catch(e){}}"
-        "loadPods(function(){poll();});setInterval(function(){if(!document.hidden)poll();},1000);"
+        "loadPods(function(){loadRadios();poll();});setInterval(function(){if(!document.hidden)poll();},1000);"
         "</script></body></html>",
         uNoTitle ? uNoTitle : "", uNoShut ? uNoShut : "", uSd1 ? uSd1 : "",
         uM[0] ? uM[0] : "", uM[1] ? uM[1] : "",
@@ -8879,7 +8898,7 @@ done:
     free(uAddr); free(uLocal); free(uSpk); free(uRem); free(uSd); free(uCancel);
     free(uNoShut); free(uNoTitle); free(uHint); free(uMin); free(uSd1);
     free(uHint2);
-    free(uProg); free(uVol); free(uEps);
+    free(uProg); free(uVol); free(uEps); free(uRadio);
     for (i = 0; i < 4; i++) free(uM[i]);
     free(uMinPH); free(uSet);
 }
@@ -8903,11 +8922,11 @@ static void HttpServeStatus(SOCKET s)
     n = snprintf(body, sizeof(body),
         "{\"title\":\"%s\",\"playing\":%s,\"has\":%s,\"shut\":%d,"
         "\"pos\":%d,\"dur\":%d,\"vol\":%d,\"pod\":%d,\"ep\":%d,"
-        "\"mode\":%d,\"speed\":%d}",
+        "\"mode\":%d,\"speed\":%d,\"radio\":%d}",
         t8, g_playState == 1 ? "true" : "false",
         path[0] ? "true" : "false", (int)shutLeft,
         g_posSec, g_durSec, g_volume, g_playPod, g_playEp,
-        g_playMode, g_speed);
+        g_playMode, g_speed, g_radioPlayIdx);
     HttpRespond(s, "200 OK", "application/json; charset=utf-8", body, n);
 }
 
@@ -8973,6 +8992,124 @@ static void HttpServeEps(SOCKET s, const char *pathq)
     free(body);
 }
 
+/* /radios：JSON 电台列表，供手机选台；cur 标记正在播放 */
+static void HttpServeRadios(SOCKET s)
+{
+    int cap = 1024 + g_radioCount * 768, pos = 0, i;
+    char *body = (char*)malloc(cap);
+    if (!body) { HttpRespond(s, "500 Server Error", "text/plain", "err", 3); return; }
+    pos += snprintf(body + pos, cap - pos, "[");
+    for (i = 0; i < g_radioCount && pos < cap - 800; i++) {
+        char t8[640];
+        JsonEscapeU8(g_radios[i].name, t8, sizeof(t8));
+        pos += snprintf(body + pos, cap - pos, "%s{\"i\":%d,\"t\":\"%s\",\"cur\":%s}",
+            i ? "," : "", i, t8, (i == g_radioPlayIdx) ? "1" : "0");
+    }
+    snprintf(body + pos, cap - pos, "]");
+    HttpRespond(s, "200 OK", "application/json; charset=utf-8", body, (int)strlen(body));
+    free(body);
+}
+
+/* /radio?i=N：手机选台，遥控电脑播放该电台 */
+static void HttpServeRadioPlay(SOCKET s, const char *pathq)
+{
+    const char *ip = strstr(pathq, "i=");
+    int idx;
+    if (!ip) { HttpRespond(s, "200 OK", "application/json", "{\"ok\":0}", 7); return; }
+    idx = atoi(ip + 2);
+    if (idx >= 0 && idx < g_radioCount && g_hwnd)
+        PostMessageW(g_hwnd, WM_APP_REMOTE_PLAYRADIO, (WPARAM)idx, 0);
+    HttpRespond(s, "200 OK", "application/json", "{\"ok\":1}", 7);
+}
+
+/* /audio 电台直播中继：借引擎原始流旁路 rawRelay，把已剥离 ICY 的原流
+ * 用 chunked 推给手机 <audio>（手机当喇叭）。与录制 rawSink 相互独立。 */
+typedef struct {
+    SOCKET s;
+    CRITICAL_SECTION cs;
+    int stop;
+} PhoneRelay;
+
+static void RelayRawSink(void *user, const void *data, int bytes)
+{
+    PhoneRelay *r = (PhoneRelay*)user;
+    char hdr[16];
+    int hn;
+    if (!r) return;
+    EnterCriticalSection(&r->cs);
+    if (r->stop || !data || bytes <= 0) { LeaveCriticalSection(&r->cs); return; }
+    hn = snprintf(hdr, sizeof(hdr), "%x\r\n", (unsigned)bytes);
+    if (!SendAll(r->s, hdr, hn) || !SendAll(r->s, (const char*)data, bytes) ||
+        !SendAll(r->s, "\r\n", 2))
+        r->stop = 1;   /* 发送失败（客户端断开）→ 上层循环收尾 */
+    LeaveCriticalSection(&r->cs);
+}
+
+static void HttpServeAudioLive(SOCKET s)
+{
+    PhoneRelay *rc;
+    PbPlayer *player;
+    int gen;
+    wchar_t codec[16] = L"";
+    const char *mime = "audio/aacp";
+    int rate = 0, ch = 0, kbps = 0;
+    char hdr[256];
+    int hn;
+    DWORD waited = 0;
+
+    if (g_radioPlayIdx < 0 || g_playState == 0 || !g_pbPlayer) {
+        HttpRespond(s, "404 Not Found", "text/plain", "no radio", 8);
+        return;
+    }
+    player = (PbPlayer*)g_pbPlayer;
+    gen = (int)g_pbGen;
+    /* 防读到已销毁的旧实例：代号必须还没变、指针必须还是它 */
+    if ((int)g_pbGen != gen || (PbPlayer*)g_pbPlayer != player) {
+        HttpRespond(s, "503 Service Unavailable", "text/plain", "busy", 4);
+        return;
+    }
+    PbGetFormat(player, &rate, &ch, &kbps, codec, 16);
+    if (wcsstr(codec, L"MP3"))      mime = "audio/mpeg";
+    else if (wcsstr(codec, L"OGG")) mime = "audio/ogg";
+
+    /* 堆分配：解码线程通过 rawUser2 持有它，必须比本函数栈帧活得久——
+     * 退出时先置停 + 半关闭 socket，让在途/迟到的 sink 调用安全退化为空操作，
+     * 再宽限一小段等正在执行的 SrcRead 跑完，最后回收。 */
+    rc = (PhoneRelay*)calloc(1, sizeof(PhoneRelay));
+    if (!rc) { HttpRespond(s, "500 Server Error", "text/plain", "err", 3); return; }
+    rc->s = s; rc->stop = 0;
+    InitializeCriticalSection(&rc->cs);
+    hn = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\n\r\n", mime);
+    if (hn <= 0 || !SendAll(s, hdr, hn)) {
+        DeleteCriticalSection(&rc->cs); free(rc); return;
+    }
+
+    PbSetRawRelay(player, RelayRawSink, rc);
+    /* 客户端断开（sink 置 stop）/ 电台停止或切台（代号变）/ 12 小时兜底 */
+    while (!rc->stop) {
+        if ((int)g_pbGen != gen || (PbPlayer*)g_pbPlayer != player ||
+            g_playState == 0 || g_radioPlayIdx < 0) break;
+        if (waited >= 12UL * 3600UL * 1000UL) break;
+        Sleep(250);
+        waited += 250;
+    }
+    EnterCriticalSection(&rc->cs);
+    rc->stop = 1;
+    shutdown(rc->s, SD_BOTH);
+    LeaveCriticalSection(&rc->cs);
+    /* 实例未被替换才安全解绑；已替换说明它已销毁，指针无效，绝不能再碰 */
+    if ((int)g_pbGen == gen && (PbPlayer*)g_pbPlayer == player)
+        PbSetRawRelay(player, NULL, NULL);
+    Sleep(200);   /* 宽限：在途 SrcRead 的最后一次 sink 调用跑完（stop 已置、socket 已关，安全） */
+    EnterCriticalSection(&rc->cs);
+    SendAll(s, "0\r\n\r\n", 5);
+    LeaveCriticalSection(&rc->cs);
+    DeleteCriticalSection(&rc->cs);
+    free(rc);
+}
+
 /* /audio：流式输出当前播放的本地 mp3，支持 Range 拖动 */
 static void HttpServeAudio(SOCKET s, const char *req)
 {
@@ -8985,7 +9122,12 @@ static void HttpServeAudio(SOCKET s, const char *req)
     EnterCriticalSection(&g_nowCs);
     wcsncpy(path, g_nowPath, MAX_PATH - 1); path[MAX_PATH - 1] = 0;
     LeaveCriticalSection(&g_nowCs);
-    if (!path[0]) { HttpRespond(s, "404 Not Found", "text/plain", "no audio", 8); return; }
+    if (!path[0] || wcsncmp(path, L"http://", 7) == 0 ||
+        wcsncmp(path, L"https://", 8) == 0) {
+        /* 电台直播（path 是 URL）或尚未播放：走 chunked 中继；未在播则里面返回 404 */
+        HttpServeAudioLive(s);
+        return;
+    }
 
     hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (hf == INVALID_HANDLE_VALUE) {
@@ -9082,6 +9224,14 @@ static void HttpServeCmd(SOCKET s, const char *pathq)
         if (pp && ep && g_hwnd)
             PostMessageW(g_hwnd, WM_APP_REMOTE_PLAYEP, (WPARAM)atoi(pp + 3), (LPARAM)atoi(ep + 3));
     }
+    else if (strncmp(a, "playradio", 9) == 0) {
+        const char *ip = strstr(pathq, "&i=");
+        if (ip && g_hwnd) {
+            int idx = atoi(ip + 3);
+            if (idx >= 0 && idx < g_radioCount)
+                PostMessageW(g_hwnd, WM_APP_REMOTE_PLAYRADIO, (WPARAM)idx, 0);
+        }
+    }
     else if (strncmp(a, "play", 4) == 0)    id = IDC_BTN_PLAY;
     else if (strncmp(a, "prev", 4) == 0)    id = IDC_BTN_PREV;
     else if (strncmp(a, "next", 4) == 0)    id = IDC_BTN_NEXT;
@@ -9155,6 +9305,8 @@ static DWORD WINAPI PhoneClientThread(LPVOID p)
             if      (strncmp(path, "/audio", 6) == 0) HttpServeAudio(c, req);
             else if (strncmp(path, "/status", 7) == 0) HttpServeStatus(c);
             else if (strncmp(path, "/pods", 5) == 0)  HttpServePods(c);
+            else if (strncmp(path, "/radios", 7) == 0) HttpServeRadios(c);
+            else if (strncmp(path, "/radio", 6) == 0)  HttpServeRadioPlay(c, path);
             else if (strncmp(path, "/eps", 4) == 0)   HttpServeEps(c, path);
             else if (strncmp(path, "/cmd", 4) == 0)   HttpServeCmd(c, path);
             else HttpServeHome(c);
@@ -10002,6 +10154,51 @@ static int     g_recCsInit = 0;
 static HANDLE  g_recFile = NULL;
 static int     g_recActive = 0;
 static wchar_t g_recPath[MAX_PATH] = L"";
+static wchar_t g_recExt[8] = L"";             /* 当前录制文件扩展名 */
+static unsigned char g_recPeek[4];            /* 首包前 4 字节，按真实内容校正后缀 */
+static int     g_recPeekLen = 0;
+static int     g_recExtFixed = 0;             /* 是否已按真实字节校正过后缀 */
+
+/* 按真实首包内容猜后缀；判定顺序与引擎 DetectCodec 一致，保证和实际解码相符 */
+static const wchar_t *RecGuessExt(const unsigned char *d, int n)
+{
+    if (n >= 2 && d[0] == 0xFF) {
+        if ((d[1] & 0xF6) == 0xF0) return L"aac";
+        if ((d[1] & 0xE0) == 0xE0) return L"mp3";
+    }
+    if (n >= 4) {
+        if (!memcmp(d, "OggS", 4)) return L"ogg";
+        if (!memcmp(d, "fLaC", 4)) return L"flac";
+        if (!memcmp(d, "RIFF", 4)) return L"wav";
+    }
+    return NULL;
+}
+
+/* 把录制文件改后缀：关闭→改名→以追加方式重开（保留已写内容）。
+ * 调用方必须已持有 g_recCs。改名失败（如被占用）则保留原名，不丢数据。 */
+static void RecFixExtension(const wchar_t *newExt)
+{
+    wchar_t newPath[MAX_PATH];
+    wchar_t *dot;
+    HANDLE h;
+    if (!newExt || !newExt[0] || !g_recPath[0]) return;
+    if (wcscmp(g_recExt, newExt) == 0) return;
+    wcsncpy(newPath, g_recPath, MAX_PATH - 1);
+    newPath[MAX_PATH - 1] = 0;
+    dot = wcsrchr(newPath, L'.');
+    if (!dot) return;
+    wcscpy(dot + 1, newExt);
+    if (g_recFile) { CloseHandle(g_recFile); g_recFile = NULL; }
+    if (MoveFileW(g_recPath, newPath)) {
+        wcsncpy(g_recPath, newPath, MAX_PATH - 1);
+        g_recPath[MAX_PATH - 1] = 0;
+        wcscpy(g_recExt, newExt);
+    }
+    h = CreateFileW(g_recPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) g_recFile = NULL;
+    else { g_recFile = h; SetFilePointer(h, 0, NULL, FILE_END); }
+}
 
 static void RadioRecSink(void *user, const void *data, int bytes)
 {
@@ -10009,8 +10206,24 @@ static void RadioRecSink(void *user, const void *data, int bytes)
     (void)user;
     if (!g_recCsInit) return;
     EnterCriticalSection(&g_recCs);
-    if (g_recFile && g_recActive)
-        WriteFile(g_recFile, data, (DWORD)bytes, &w, NULL);
+    if (g_recActive) {
+        /* 开播瞬间格式可能尚未探知：先按真实首包内容校正后缀，
+         * 避免 MP3 被存成 .aac 之类。只校正一次。 */
+        if (!g_recExtFixed && data && bytes > 0) {
+            int take = 4 - g_recPeekLen;
+            if (take > bytes) take = bytes;
+            if (take > 0) {
+                memcpy(g_recPeek + g_recPeekLen, data, (size_t)take);
+                g_recPeekLen += take;
+            }
+            if (g_recPeekLen >= 2) {
+                const wchar_t *ge = RecGuessExt(g_recPeek, g_recPeekLen);
+                if (ge) RecFixExtension(ge);
+                g_recExtFixed = 1;
+            }
+        }
+        if (g_recFile) WriteFile(g_recFile, data, (DWORD)bytes, &w, NULL);
+    }
     LeaveCriticalSection(&g_recCs);
 }
 
@@ -10032,8 +10245,12 @@ static int RadioRecStart(int idx)
     CreateDirectoryW(path, NULL);
 
     PbGetFormat((PbPlayer *)g_pbPlayer, &rate, &ch, &kbps, codec, 16);
+    if (!codec[0] && g_radioAfValid) wcscpy(codec, g_radioAf.codec);
     if (wcsstr(codec, L"MP3")) ext = L"mp3";
     else if (wcsstr(codec, L"OGG")) ext = L"ogg";
+    else if (wcsstr(codec, L"FLAC")) ext = L"flac";
+    else if (wcsstr(codec, L"WAV")) ext = L"wav";
+    /* 其余（AAC/HE-AAC/未知）默认 aac；首包到来后还会按真实字节校正一次 */
 
     wcsncpy(name, g_radios[idx].name, 100);
     name[100] = 0;
@@ -10057,6 +10274,9 @@ static int RadioRecStart(int idx)
     }
     wcsncpy(g_recPath, path, MAX_PATH - 1);
     g_recPath[MAX_PATH - 1] = 0;
+    wcscpy(g_recExt, ext);
+    g_recPeekLen = 0;
+    g_recExtFixed = 0;
     g_recActive = 1;
     LeaveCriticalSection(&g_recCs);
 
@@ -10074,11 +10294,22 @@ static int RadioRecStart(int idx)
 static int RadioRecStop(void)
 {
     int was;
+    wchar_t codec[16] = L"";
+    int rate = 0, ch = 0, kbps = 0;
     if (!g_recCsInit) return 0;
     if (g_pbPlayer) PbSetRawSink((PbPlayer *)g_pbPlayer, NULL, NULL);
     EnterCriticalSection(&g_recCs);
     was = g_recActive;
     g_recActive = 0;
+    /* 兜底：录制太短没拿到足够首包字节时，按最终已知编码再校正一次后缀 */
+    if (!g_recExtFixed && g_pbPlayer) {
+        PbGetFormat((PbPlayer *)g_pbPlayer, &rate, &ch, &kbps, codec, 16);
+        if (!codec[0] && g_radioAfValid) wcscpy(codec, g_radioAf.codec);
+        if (wcsstr(codec, L"MP3")) RecFixExtension(L"mp3");
+        else if (wcsstr(codec, L"OGG")) RecFixExtension(L"ogg");
+        else if (wcsstr(codec, L"FLAC")) RecFixExtension(L"flac");
+        else if (wcsstr(codec, L"WAV")) RecFixExtension(L"wav");
+    }
     if (g_recFile) { CloseHandle(g_recFile); g_recFile = NULL; }
     LeaveCriticalSection(&g_recCs);
     if (was) {
@@ -17264,10 +17495,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 DeleteObject(db);
             }
             if (isRec) {
-                /* 录制中：右侧红色 REC，蓝点在其左侧再让位 */
+                /* 录制中：蓝点保持最右，REC 停在蓝点左侧 */
+                int dotPad = isUp ? 15 : 6;
                 RECT rr = rc;
                 HFONT ofr;
-                rr.left = rr.right - (isUp ? 15 : 6) - 34;
+                rr.right = rc.right - dotPad;
+                rr.left = rr.right - 34;
                 SetBkMode(di->hDC, TRANSPARENT);
                 SetTextColor(di->hDC, RGB(214, 48, 40));
                 ofr = (HFONT)SelectObject(di->hDC, g_fontSmall);
@@ -18656,6 +18889,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             RequestPlayEpisode((int)wParam, (int)lParam);
         return 0;
 
+    /* 手机遥控：选台播放（wParam=电台下标） */
+    case WM_APP_REMOTE_PLAYRADIO:
+        if ((int)wParam >= 0 && (int)wParam < g_radioCount)
+            PlayRadioStation((int)wParam);
+        return 0;
+
     /* 手机遥控：播放模式循环切换（复用按钮同款逻辑，含 tooltip 同步） */
     case WM_APP_REMOTE_MODE:
         CyclePlayMode();
@@ -19429,6 +19668,8 @@ struct PbPlayer {
     void     *pcmUser;
     PbRawFn   rawSink;
     void     *rawUser;
+    PbRawFn   rawRelay;   /* 手机出声直播中继（与录制 rawSink 独立，可同时用） */
+    void     *rawUser2;
 
     /* 生命周期 */
     LONG      refs;
@@ -20031,8 +20272,10 @@ static int SrcReadInner(PbSrc *s, void *buf, int n)
 static int SrcRead(PbSrc *s, void *buf, int n)
 {
     int r = SrcReadInner(s, buf, n);
-    if (r > 0 && s->owner && s->owner->rawSink)
-        s->owner->rawSink(s->owner->rawUser, buf, r);
+    if (r > 0 && s->owner) {
+        if (s->owner->rawSink)  s->owner->rawSink(s->owner->rawUser, buf, r);
+        if (s->owner->rawRelay) s->owner->rawRelay(s->owner->rawUser2, buf, r);
+    }
     return r;
 }
 
@@ -20844,6 +21087,13 @@ void PbSetRawSink(PbPlayer *p, PbRawFn fn, void *user)
     if (!p) return;
     p->rawSink = fn;
     p->rawUser = user;
+}
+
+void PbSetRawRelay(PbPlayer *p, PbRawFn fn, void *user)
+{
+    if (!p) return;
+    p->rawRelay = fn;
+    p->rawUser2 = user;
 }
 
 void PbSetBufferMs(PbPlayer *p, int ms)

@@ -83,7 +83,12 @@
 - [x] 录制视觉提示与兜底：录制中标题栏前缀 `● REC`、电台行右侧红色 `REC`、
       状态栏「正在录制：台名」；切台/停止/流断开/出错自动落盘并在状态栏提示保存路径，
       点关闭按钮退出时弹窗告知保存位置，系统关机走 WM_ENDSESSION 静默落盘
-- 手机遥控加电台：`/radios` + `/radio?i=N`，`/audio` 改 chunked
+- [x] 手机遥控加电台：`/radios`（JSON 列表，`cur` 标记正在播放）+ `/radio?i=N`（手机选台→电脑播放），
+      手机页面新增电台按钮列表；`/audio` 电台分支走 `Transfer-Encoding: chunked` 直播中继——
+      引擎新增第二条原始流旁路 `PbSetRawRelay`（与录制 `rawSink` 独立，可同时录制+手机出声），
+      把已剥离 ICY 的原流按编码推给手机 `<audio>`（MP3→audio/mpeg，OGG→audio/ogg，其余 audio/aacp）；
+      客户端断开 / 切台 / 停止自动解绑并收尾 chunk，`g_pbGen` 代号防碰已销毁实例
+
 - 桌面字幕 → 迷你播放器（`g_subBarKind=3`），±15 换成音量 / 收藏
 - Last.fm scrobble（只存 `session_key`，听满 50% 才提交）
 - 电台 m3u 导入 / 导出
