@@ -496,16 +496,27 @@ static int      g_bufMs = 0;        /* 电台当前缓冲余量（毫秒），10
 static void CacheDir(wchar_t *out, int outMax);   /* 定义在后面，见缓存目录管理 */
 static HINTERNET WinHttpOpenUser(void);           /* 定义在后面，见 HTTP 下载 */
 
+/* 一段已下载的内存数据，对应文件的绝对区间 [start, start+len)。
+ * 定位不丢弃已缓冲内容：播放期间各段一直留着，拖回旧位置直接读内存。 */
+typedef struct ScSeg {
+    long long start;
+    long long len;
+    long long cap;
+    unsigned char *buf;
+} ScSeg;
+
 typedef struct StreamCache {
     CRITICAL_SECTION cs;
     HANDLE ev;
     HANDLE th;
     wchar_t url[2048];
-    unsigned char *buf;           /* [0,hw) 已下载数据 */
-    long long cap;                /* buf 已分配字节数 */
-    long long hw;                 /* 已下载字节数（也是缓冲进度） */
+    ScSeg    *segs;               /* 已下载区间（多次定位可能形成多段） */
+    int       segCount, segCap;
     long long total;              /* 总字节：0=未知 */
-    int complete, failed, abort;
+    long long dlPos;              /* 下载线程下一次要写的绝对偏移 */
+    long long maxEnd;             /* 已下载数据的最远结尾（长度未知时兜底） */
+    long long seekTo;             /* >=0：下载线程改从该绝对偏移重新开始 */
+    int failed, abort;
     HINTERNET hReq;               /* 当前下载请求：用于打断阻塞读 */
 } StreamCache;
 
@@ -515,26 +526,86 @@ static StreamCache *g_pendingSc = NULL; /* 传给下一次 PlayerPlayFile 的会
 /* 边下边播起播等待：不阻塞 UI，由定时器轮询首块数据是否就绪 */
 #define PRIME_TIMER       8
 #define PRIME_TIMEOUT_MS  12000
+/* 定位时向前多拉一点，给 MP3 帧头对齐留余量 */
+#define SC_SEEK_BACK      4096
 static StreamCache *g_primeSc = NULL;
 static int      g_primePod = -1, g_primeEp = -1;
 static DWORD    g_primeAt = 0;
 static wchar_t  g_progFailUrl[2048] = L"";   /* 边下边播失败过的地址（只自动回退一次） */
 
-/* 追加一块数据到缓冲末尾（调用方持锁） */
-static int ScAppendLocked(StreamCache *sc, const unsigned char *data, int n)
+/* 覆盖 off 的段（调用方持锁）；没有返回 -1 */
+static int ScFindSegLocked(StreamCache *sc, long long off)
 {
-    if (sc->hw + n > sc->cap) {
-        long long nc = sc->cap ? sc->cap * 2 : (4 << 20);
-        unsigned char *nb;
-        while (nc < sc->hw + n) nc *= 2;
-        nb = (unsigned char*)realloc(sc->buf, (size_t)nc);
-        if (!nb) return 0;
-        sc->buf = nb;
-        sc->cap = nc;
+    int i;
+    for (i = 0; i < sc->segCount; i++) {
+        ScSeg *g = &sc->segs[i];
+        if (off >= g->start && off < g->start + g->len) return i;
     }
-    memcpy(sc->buf + sc->hw, data, (size_t)n);
-    sc->hw += n;
+    return -1;
+}
+
+/* 从 off 起连续覆盖到哪（调用方持锁）；off 未被覆盖时原样返回 off */
+static long long ScContigEndLocked(StreamCache *sc, long long off)
+{
+    long long end = off;
+    for (;;) {
+        int i = ScFindSegLocked(sc, end);
+        long long e;
+        if (i < 0) break;
+        e = sc->segs[i].start + sc->segs[i].len;
+        if (e <= end) break;
+        end = e;
+    }
+    return end;
+}
+
+/* 把数据写到绝对位置 pos（调用方持锁）。pos 已被覆盖则忽略（重复数据） */
+static int ScAppendLocked(StreamCache *sc, long long pos, const unsigned char *data, int n)
+{
+    ScSeg *g = NULL;
+    int i;
+    for (i = 0; i < sc->segCount; i++) {
+        ScSeg *s = &sc->segs[i];
+        if (pos >= s->start && pos < s->start + s->len) return 1;   /* 已有 */
+        if (s->start + s->len == pos && g == NULL) g = s;           /* 接在末尾 */
+    }
+    if (!g) {
+        if (sc->segCount >= sc->segCap) {
+            int nc = sc->segCap ? sc->segCap * 2 : 8;
+            ScSeg *ns = (ScSeg*)realloc(sc->segs, (size_t)nc * sizeof(ScSeg));
+            if (!ns) return 0;
+            sc->segs = ns;
+            sc->segCap = nc;
+        }
+        g = &sc->segs[sc->segCount++];
+        memset(g, 0, sizeof(*g));
+        g->start = pos;
+    }
+    if (g->len + n > g->cap) {
+        long long nc = g->cap ? g->cap * 2 : (1 << 20);
+        unsigned char *nb;
+        while (nc < g->len + n) nc *= 2;
+        nb = (unsigned char*)realloc(g->buf, (size_t)nc);
+        if (!nb) return 0;
+        g->buf = nb;
+        g->cap = nc;
+    }
+    memcpy(g->buf + g->len, data, (size_t)n);
+    g->len += n;
+    if (g->start + g->len > sc->maxEnd) sc->maxEnd = g->start + g->len;
     return 1;
+}
+
+/* 从段里拷数据（调用方持锁），返回拷到的字节数 */
+static int ScCopyLocked(StreamCache *sc, long long off, void *dst, int want)
+{
+    int i = ScFindSegLocked(sc, off);
+    long long k;
+    if (i < 0) return 0;
+    k = sc->segs[i].start + sc->segs[i].len - off;
+    if (k > want) k = want;
+    memcpy(dst, sc->segs[i].buf + (off - sc->segs[i].start), (size_t)k);
+    return (int)k;
 }
 
 /* 引擎读数据前调用：拷已下载的数据，返回字节数，0=已到结尾，-1=中止/失败 */
@@ -542,23 +613,20 @@ static int ScReadAt(StreamCache *sc, long long off, void *dst, int want,
                     volatile LONG *stopP)
 {
     for (;;) {
-        int n = 0;
+        int n, err = 0, eof = 0;
         if (stopP && *stopP) return -1;
         EnterCriticalSection(&sc->cs);
-        if (off < sc->hw) {
-            long long k = sc->hw - off;
-            if (k > want) k = want;
-            memcpy(dst, sc->buf + off, (size_t)k);
-            n = (int)k;
-        } else if (sc->abort || sc->failed) {
-            LeaveCriticalSection(&sc->cs);
-            return -1;
-        } else if (sc->complete || (sc->total > 0 && off >= sc->total)) {
-            LeaveCriticalSection(&sc->cs);
-            return 0;
+        n = ScCopyLocked(sc, off, dst, want);
+        if (n == 0) {
+            if (sc->abort || sc->failed) err = 1;
+            else if (sc->total > 0 && off >= sc->total) eof = 1;
+            /* 下载线程已越过该位置却没覆盖它：中间有洞，等也不会补齐 */
+            else if (off < sc->dlPos) err = 1;
         }
         LeaveCriticalSection(&sc->cs);
         if (n > 0) return n;
+        if (err) return -1;
+        if (eof) return 0;
         SetEvent(sc->ev);
         WaitForSingleObject(sc->ev, 60);
     }
@@ -578,21 +646,20 @@ static long long ScParseTotal(const wchar_t *cr)
     return _wtoi64(sl + 1);
 }
 
-/* 从已下载位置续传到缓冲末尾。返回 1=下完，0=被中止，-1=网络出错，-2=内存不足 */
-static int ScDownloadRange(StreamCache *sc)
+/* 从绝对偏移 start 下载到 limit（limit=0 表示直到文件末尾），追加到段。
+ * 返回 1=到达终点，0=被中止，-1=网络出错，-2=内存不足 */
+static int ScDownloadRange(StreamCache *sc, long long start, long long limit)
 {
-    long long start;
     URL_COMPONENTS uc;
     wchar_t host[256], path[2048], hdrs[96];
     HINTERNET hSes = NULL, hCon = NULL, hReq = NULL;
     unsigned char *buf = NULL;
-    long long total = 0, skip = 0;
+    long long total = 0, skip = 0, pos;
     DWORD code = 0, sz = sizeof(code);
-    int isPartial = 0, ret = -1;
+    int isPartial = 0, ret = -1, registered = 0;
 
-    EnterCriticalSection(&sc->cs);
-    start = sc->hw;
-    LeaveCriticalSection(&sc->cs);
+    if (start < 0) start = 0;
+    pos = start;
 
     ZeroMemory(&uc, sizeof(uc));
     uc.dwStructSize = sizeof(uc);
@@ -625,11 +692,15 @@ static int ScDownloadRange(StreamCache *sc)
         DWORD zero = 0;
         WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &zero, sizeof(zero));
     }
-    if (start > 0) swprintf(hdrs, 96, L"Range: bytes=%lld-\r\n", start);
+    /* 有下一段时只补两段之间的空档，避免重复下载已缓冲内容 */
+    if (limit > start) swprintf(hdrs, 96, L"Range: bytes=%lld-%lld\r\n", start, limit - 1);
+    else if (start > 0) swprintf(hdrs, 96, L"Range: bytes=%lld-\r\n", start);
     else hdrs[0] = 0;
     EnterCriticalSection(&sc->cs);
-    if (sc->abort) { LeaveCriticalSection(&sc->cs); goto done; }
+    /* 定位请求已排队：别再从旧位置发请求，交给下载线程立刻重来 */
+    if (sc->abort || sc->seekTo >= 0) { LeaveCriticalSection(&sc->cs); goto done; }
     sc->hReq = hReq;
+    registered = 1;
     LeaveCriticalSection(&sc->cs);
 
     if (!WinHttpSendRequest(hReq, hdrs[0] ? hdrs : WINHTTP_NO_ADDITIONAL_HEADERS,
@@ -647,23 +718,17 @@ static int ScDownloadRange(StreamCache *sc)
         if (total <= 0 && ScQueryHeader(hReq, L"Content-Length", v, 128))
             total = _wtoi64(v) + (isPartial ? start : 0);
     }
-    if (total > 0) {
-        EnterCriticalSection(&sc->cs);
-        if (sc->total <= 0 || total > sc->total) sc->total = total;
-        total = sc->total;
-        LeaveCriticalSection(&sc->cs);
-    } else {
-        EnterCriticalSection(&sc->cs);
-        total = sc->total;
-        LeaveCriticalSection(&sc->cs);
-    }
+    EnterCriticalSection(&sc->cs);
+    if (total > 0 && (sc->total <= 0 || total > sc->total)) sc->total = total;
+    total = sc->total;
+    LeaveCriticalSection(&sc->cs);
 
     buf = (unsigned char*)malloc(65536);
     if (!buf) goto done;
     ret = 1;
     for (;;) {
         DWORD got = 0;
-        long long use, off;
+        long long use;
         if (!WinHttpReadData(hReq, buf, 65536, &got)) { ret = -1; break; }
         if (got == 0) break;
         use = (long long)got;
@@ -676,33 +741,40 @@ static int ScDownloadRange(StreamCache *sc)
         }
         EnterCriticalSection(&sc->cs);
         if (sc->abort) { LeaveCriticalSection(&sc->cs); ret = 0; break; }
-        off = sc->hw;
-        if (total > 0 && off + use > total) use = total - off;
-        if (use > 0 && !ScAppendLocked(sc, buf, (int)use)) {
+        if (total > 0 && pos + use > total) use = total - pos;
+        if (limit > 0 && pos + use > limit) use = limit - pos;
+        if (use > 0 && !ScAppendLocked(sc, pos, buf, (int)use)) {
             LeaveCriticalSection(&sc->cs);
             ret = -2;
             break;
         }
+        pos += use;
         LeaveCriticalSection(&sc->cs);
         if (use > 0) SetEvent(sc->ev);
-        if (total > 0 && off + use >= total) break;
+        if (limit > 0 && pos >= limit) break;
+        if (total > 0 && pos >= total) break;
     }
 
 done:
     if (ret == 1) {
         EnterCriticalSection(&sc->cs);
-        if (total <= 0) {
-            sc->total = sc->hw;               /* 长度未知：以实际收到为准 */
-            if (sc->hw == 0) ret = -1;        /* 空响应按失败处理，避免死循环 */
+        if (total <= 0 && limit <= 0) {
+            sc->total = sc->maxEnd;    /* 长度未知且读到末尾：以实际收到为准 */
+            if (sc->maxEnd <= 0) ret = -1;
         }
-        if (sc->total > 0 && sc->hw < sc->total) ret = -1;   /* 提前断流：重连续传 */
+        /* 读出终点却没到文件尾：提前断流，重连续传 */
+        if (limit <= 0 && sc->total > 0 && sc->maxEnd < sc->total) ret = -1;
         LeaveCriticalSection(&sc->cs);
         SetEvent(sc->ev);
     }
-    EnterCriticalSection(&sc->cs);
-    if (sc->hReq == hReq) { sc->hReq = NULL; hReq = NULL; }
-    LeaveCriticalSection(&sc->cs);
-    if (hReq) WinHttpCloseHandle(hReq);
+    /* 句柄归属：没挂到会话上时归本线程；挂上后若被 ScAbort/ScRestartFrom
+     * 抢走并关闭，本线程就不能再关一次 */
+    if (hReq) {
+        if (!registered) WinHttpCloseHandle(hReq);
+        else if (InterlockedCompareExchangePointer((PVOID volatile*)&sc->hReq, NULL,
+                                                   (PVOID)hReq) == (PVOID)hReq)
+            WinHttpCloseHandle(hReq);
+    }
     if (hCon) WinHttpCloseHandle(hCon);
     if (hSes) WinHttpCloseHandle(hSes);
     free(buf);
@@ -714,35 +786,55 @@ static DWORD WINAPI ScThreadProc(LPVOID param)
     StreamCache *sc = (StreamCache*)param;
     int fails = 0;
     for (;;) {
-        int r;
+        int r, i;
+        long long pos, limit, total;
         EnterCriticalSection(&sc->cs);
-        if (sc->abort || sc->complete) { LeaveCriticalSection(&sc->cs); break; }
-        LeaveCriticalSection(&sc->cs);
-
-        r = ScDownloadRange(sc);
-        if (sc->abort) break;
-        if (r == 1) {
-            int done = 0;
-            EnterCriticalSection(&sc->cs);
-            if (sc->total > 0 && sc->hw >= sc->total) { sc->complete = 1; done = 1; }
+        if (sc->abort) { LeaveCriticalSection(&sc->cs); break; }
+        if (sc->seekTo >= 0) {
+            long long want = sc->seekTo;
+            sc->seekTo = -1;
+            sc->failed = 0;
+            /* 目标已被缓冲就从连续覆盖的末尾继续，不重复下载 */
+            sc->dlPos = ScContigEndLocked(sc, want);
+            fails = 0;
+        }
+        if (sc->failed) {
+            /* 失败后线程不退出：留着待命，定位请求可以重新激活；
+             * 退出会让“跳到缓冲外”的等待永远等不到数据 */
             LeaveCriticalSection(&sc->cs);
-            SetEvent(sc->ev);
-            if (done) break;
+            WaitForSingleObject(sc->ev, 200);
             continue;
         }
-        if (r == -2) {   /* 内存不足：重试也没用 */
-            EnterCriticalSection(&sc->cs);
-            sc->failed = 1;
-            LeaveCriticalSection(&sc->cs);
-            SetEvent(sc->ev);
-            break;
+        pos = sc->dlPos;
+        total = sc->total;
+        limit = 0;
+        for (i = 0; i < sc->segCount; i++) {
+            long long s = sc->segs[i].start;
+            if (s > pos && (limit == 0 || s < limit)) limit = s;   /* 只管补到下一段之前 */
         }
-        if (++fails > 3) {
+        LeaveCriticalSection(&sc->cs);
+        if (total > 0 && pos >= total) {
+            WaitForSingleObject(sc->ev, 200);
+            continue;
+        }
+
+        r = ScDownloadRange(sc, pos, limit);
+        EnterCriticalSection(&sc->cs);
+        if (sc->seekTo >= 0) { LeaveCriticalSection(&sc->cs); fails = 0; continue; }
+        if (r == 1) {
+            sc->dlPos = ScContigEndLocked(sc, pos);   /* 跳过刚填满的区间 */
+            LeaveCriticalSection(&sc->cs);
+            SetEvent(sc->ev);
+            fails = 0;
+            continue;
+        }
+        LeaveCriticalSection(&sc->cs);
+        if (r == -2 || ++fails > 3) {   /* 内存不足或连续失败：置错，等定位重试 */
             EnterCriticalSection(&sc->cs);
             sc->failed = 1;
             LeaveCriticalSection(&sc->cs);
             SetEvent(sc->ev);
-            break;
+            continue;
         }
         Sleep(800);
     }
@@ -764,10 +856,12 @@ static void ScAbort(StreamCache *sc)
 
 static void ScFree(StreamCache *sc)
 {
+    int i;
     if (!sc) return;
     ScAbort(sc);
     if (sc->th) { WaitForSingleObject(sc->th, 3000); CloseHandle(sc->th); sc->th = NULL; }
-    free(sc->buf);
+    for (i = 0; i < sc->segCount; i++) free(sc->segs[i].buf);
+    free(sc->segs);
     if (sc->ev) CloseHandle(sc->ev);
     DeleteCriticalSection(&sc->cs);
     free(sc);
@@ -785,21 +879,123 @@ static StreamCache *ScStart(const wchar_t *url)
     if (!sc->ev) { DeleteCriticalSection(&sc->cs); free(sc); return NULL; }
     wcsncpy(sc->url, url, 2047);
     sc->url[2047] = 0;
+    sc->seekTo = -1;
     sc->th = CreateThread(NULL, 0, ScThreadProc, sc, 0, NULL);
     if (!sc->th) { ScFree(sc); return NULL; }
     return sc;
+}
+
+/* 让下载线程改从绝对偏移 abs 重新开始（定位用）。已下载的各段都保留。
+ * 任意线程可调用；不阻塞，实际续拉由下载线程完成。 */
+static void ScRestartFrom(StreamCache *sc, long long abs)
+{
+    HINTERNET r;
+    if (!sc || abs < 0) return;
+    EnterCriticalSection(&sc->cs);
+    sc->seekTo = abs;
+    sc->failed = 0;
+    r = sc->hReq;
+    sc->hReq = NULL;
+    LeaveCriticalSection(&sc->cs);
+    if (r) WinHttpCloseHandle(r);   /* 打断正在进行的读 */
+    if (sc->ev) SetEvent(sc->ev);
+}
+
+/* 确保缓冲覆盖绝对偏移 off：不在已下载区间内就从 off 附近补下载并等待。
+ * 返回 1=已覆盖，0=失败/中止。 */
+static int ScEnsureFrom(StreamCache *sc, long long off, volatile LONG *stop)
+{
+    long long end, total, dlp;
+    int failed;
+    if (!sc || off < 0) return 0;
+    EnterCriticalSection(&sc->cs);
+    end = ScContigEndLocked(sc, off);
+    total = sc->total;
+    dlp = sc->dlPos;
+    LeaveCriticalSection(&sc->cs);
+    if (end <= off) {
+        ScRestartFrom(sc, off > SC_SEEK_BACK ? off - SC_SEEK_BACK : 0);
+    } else if ((total <= 0 || end < total) && dlp > end) {
+        /* 目标在旧缓冲里，但下载线程已经跑到更后面：让它从这段缓冲的
+         * 末尾接着补，播到段尾才不会断（拖回旧位置后能继续往下听） */
+        ScRestartFrom(sc, end);
+    }
+    for (;;) {
+        if (stop && *stop) return 0;
+        EnterCriticalSection(&sc->cs);
+        end = ScContigEndLocked(sc, off);
+        total = sc->total;
+        failed = sc->failed || sc->abort;
+        LeaveCriticalSection(&sc->cs);
+        if (end > off) return 1;
+        if (total > 0 && off >= total) return 1;   /* 已到片尾 */
+        if (failed) return 0;
+        SetEvent(sc->ev);
+        WaitForSingleObject(sc->ev, 60);
+    }
+}
+
+/* 从绝对偏移 off 起向前找 MP3 帧头（最多约 64KB），返回帧起点；
+ * 找不到就原样返回，让解码器自己跳过脏字节。 */
+static long long ScAlignMp3(StreamCache *sc, long long off, volatile LONG *stop)
+{
+    unsigned char b[4096];
+    long long pos = off;
+    int tries;
+    for (tries = 0; tries < 16; tries++) {
+        int got = ScReadAt(sc, pos, b, (int)sizeof(b), stop);
+        int i;
+        if (got <= 0) return off;
+        for (i = 0; i + 2 < got; i++) {
+            int b1, ver, layer, br, sr;
+            if (b[i] != 0xFF || (b[i + 1] & 0xE0) != 0xE0) continue;
+            b1 = b[i + 1];
+            ver = (b1 >> 3) & 3;
+            layer = (b1 >> 1) & 3;
+            br = (b[i + 2] >> 4) & 0x0F;
+            sr = (b[i + 2] >> 2) & 3;
+            /* MPEG1/2/2.5 Layer III，码率/采样率索引都不能是保留值 */
+            if (ver != 1 && layer == 1 && br != 0 && br != 0x0F && sr != 3)
+                return pos + i;
+        }
+        pos += got;
+    }
+    return off;
+}
+
+/* 文件最开头是 ID3 标签时返回标签长度（字节），否则 0。
+ * 用于“定位到片头附近”时把目标落回真正的音频起点。 */
+static long long ScId3End(StreamCache *sc, volatile LONG *stop)
+{
+    unsigned char h[10];
+    long long first = -1;
+    int i;
+    if (!sc) return 0;
+    EnterCriticalSection(&sc->cs);
+    for (i = 0; i < sc->segCount; i++)
+        if (first < 0 || sc->segs[i].start < first) first = sc->segs[i].start;
+    LeaveCriticalSection(&sc->cs);
+    if (first != 0) return 0;
+    if (ScReadAt(sc, 0, h, 10, stop) < 10) return 0;
+    if (h[0] == 'I' && h[1] == 'D' && h[2] == '3')
+        return 10 + (long long)(((h[6] & 0x7F) << 21) | ((h[7] & 0x7F) << 14) |
+                                ((h[8] & 0x7F) << 7) | (h[9] & 0x7F));
+    return 0;
 }
 
 /* 首块数据是否就绪（非阻塞，UI 线程由定时器轮询）：
  * 1=可以开播，-1=失败/中止，0=继续等 */
 static int ScPrimeState(StreamCache *sc)
 {
-    int st;
+    int st, i, best = -1;
     EnterCriticalSection(&sc->cs);
     if (sc->failed || sc->abort) st = -1;
-    /* 攒够两帧数据（≥8KB）再开播，避免刚开播就卡在等待 */
-    else if (sc->complete || sc->hw >= 8192) st = 1;
-    else st = 0;
+    else {
+        for (i = 0; i < sc->segCount; i++)
+            if (best < 0 || sc->segs[i].start < sc->segs[best].start) best = i;
+        /* 攒够几帧数据再开播（解码器会自己阻塞等待后续数据） */
+        st = (best >= 0 && sc->segs[best].len >= 2048) ? 1 : 0;
+    }
     LeaveCriticalSection(&sc->cs);
     return st;
 }
@@ -2427,19 +2623,24 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
         HBRUSH bb = CreateSolidBrush(ThAccent());
         SelectObject(hdc, bb);
         if (g_sc) {
-            long long hw = 0, total = 0;
+            int i;
+            /* 所有已下载区间都保持蓝色；定位不会清掉旧缓冲 */
             EnterCriticalSection(&g_sc->cs);
-            hw = g_sc->hw;
-            total = g_sc->total;
-            LeaveCriticalSection(&g_sc->cs);
-            if (total > 0 && hw > 0) {
-                RECT br = tr;
-                if (hw > total) hw = total;
-                br.right = tr.left + (int)((long long)(tr.right - tr.left) * hw / total);
-                if (br.right <= br.left) br.right = br.left + 1;
-                /* 与滑槽同款圆角，粗细和旧版进度条一致 */
-                RoundRect(hdc, br.left, br.top, br.right, br.bottom, 4, 4);
+            if (g_sc->total > 0) {
+                for (i = 0; i < g_sc->segCount; i++) {
+                    long long lo = g_sc->segs[i].start;
+                    long long hi = lo + g_sc->segs[i].len;
+                    RECT br = tr;
+                    if (hi > g_sc->total) hi = g_sc->total;
+                    if (lo >= g_sc->total || hi <= lo) continue;
+                    br.left = tr.left + (int)((long long)(tr.right - tr.left) * lo / g_sc->total);
+                    br.right = tr.left + (int)((long long)(tr.right - tr.left) * hi / g_sc->total);
+                    if (br.right <= br.left) br.right = br.left + 1;
+                    /* 与滑槽同款圆角，粗细和旧版进度条一致 */
+                    RoundRect(hdc, br.left, br.top, br.right, br.bottom, 4, 4);
+                }
             }
+            LeaveCriticalSection(&g_sc->cs);
         } else if (g_dur100ns > 0) {
             RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 4, 4);
         }
@@ -9169,31 +9370,13 @@ static long long PlayerGet100ns(int wantDur)
     return ms > 0 ? ms * 10000LL : 0;
 }
 
-/* 边下边播能跳到的上限（100ns）：只到已下载的部分。
- * 返回 -1 表示不限制（普通文件/整段已缓存）。 */
-static long long BufferedLimit100ns(void)
-{
-    long long total, hw;
-    if (!g_sc) return -1;                 /* 普通本地文件/整段已缓存：不限 */
-    if (g_dur100ns <= 0) return 0;        /* 边下边播且时长未知：先不跳 */
-    total = ScTotalBytes(g_sc);
-    EnterCriticalSection(&g_sc->cs);
-    hw = g_sc->hw;
-    LeaveCriticalSection(&g_sc->cs);
-    if (total <= 0 || hw <= 0) return 0;
-    if (hw >= total) return -1;
-    return g_dur100ns * hw / total;
-}
-
+/* 跳转到总时长的千分比位置。未缓冲的部分由引擎用 Range 重新拉流补齐，
+ * 这里只按总时长换算，不再限制在已缓冲区间内 */
 static void PlayerSeekToFrac(int permille)
 {
-    long long ms, lim;
+    long long ms;
     if (!g_pbPlayer || g_dur100ns <= 0) return;
     ms = g_dur100ns / 10000 * permille / 1000;
-    lim = BufferedLimit100ns();
-    /* 还没下载到的地方跳不过去（dr_mp3 只能从头解码到目标，会长时间没声），
-     * 先把滑块落到已缓冲的边界，下载跟上后自然可以继续往后拖 */
-    if (lim >= 0 && ms > lim / 10000) ms = lim / 10000;
     PbSeekMs((PbPlayer*)g_pbPlayer, ms);
 }
 
@@ -11622,6 +11805,26 @@ static int StartProgressivePlay(int pod, int ep)
     g_primePod = pod;
     g_primeEp = ep;
     g_primeAt = GetTickCount();
+    /* 总时长先用 RSS 带的 duration 顶上：不用等探测，进度条/续播立刻可用 */
+    if (e->durationSec > 0 && e->durationSec < 86400) {
+        g_dur100ns = (long long)e->durationSec * 10000000LL;
+        g_durSec = e->durationSec;
+        g_posSec = 0;
+        if (g_resumeSeek100ns > 0 && g_resumeSeek100ns < g_dur100ns) {
+            g_posSec = (int)(g_resumeSeek100ns / 10000000);
+            SendMessageW(g_sldSeek, TBM_SETPOS, TRUE,
+                         (LPARAM)(g_resumeSeek100ns * 1000 / g_dur100ns));
+        } else {
+            SendMessageW(g_sldSeek, TBM_SETPOS, TRUE, 0);
+        }
+        ShowTimeLabel(g_posSec, g_durSec);
+    } else {
+        /* RSS 没给时长：清掉上一集的量程，等探测/定时器补上 */
+        g_dur100ns = 0;
+        g_durSec = 0;
+        g_posSec = 0;
+        ShowTimeLabel(0, 0);
+    }
     SetStatus(tr(TR_PREPARING));
     SetTimer(g_hwnd, PRIME_TIMER, 60, NULL);
     return 1;
@@ -11646,6 +11849,9 @@ static void PrimeTick(void)
         Episode *e = &g_pods[pod].eps[ep];
         wchar_t st2[512];
         int durms = ScProbeDuration(sc);
+        /* 探不到就沿用 StartProgressivePlay 按 RSS duration 设的估计值 */
+        if (durms <= 0 && e->durationSec > 0 && e->durationSec < 86400)
+            durms = e->durationSec * 1000;
         /* 换集：先把上一段边下边播收掉，避免旧下载线程和旧会话一直挂着 */
         if (g_sc) { ScAbort(g_sc); ScFreeLater(g_sc); }
         if (g_pendingSc) { ScAbort(g_pendingSc); ScFreeLater(g_pendingSc); }
@@ -11654,10 +11860,6 @@ static void PrimeTick(void)
         if (durms > 0) {
             g_dur100ns = (long long)durms * 10000LL;
             g_durSec = durms / 1000;
-        } else {
-            /* 首帧不在首批数据里（如大封面 ID3）：清掉上一集的时长，避免量程错乱 */
-            g_dur100ns = 0;
-            g_durSec = 0;
         }
         /* 播放地址仍用剧集 URL（PlayerPlayFile 看到 pendingSc 就知道读内存），
          * g_playUrl 保持 URL 才能让“正在播放/续播/字幕跟随”按剧集对上 */
@@ -11679,32 +11881,29 @@ static void PrimeTick(void)
         StartEpisodeDownload(pod, ep);
 }
 
-/* 边下边播探时长：先读出 ID3 标签长度，再从标签后的首帧算时长。
- * 封面很大（标签几十上百 KB）时首批数据里没有首帧，返回 0，
- * 由定时器随下载推进反复调用，拿到就设量程。 */
+/* 边下边播探时长：从已下载的段里找 MP3 首帧，先按 Xing/Info 取，再按码率估算。
+ * 新段优先——跳过大型 ID3 后，真正的音频在最新段里。探不到返回 0，
+ * 由定时器随下载推进反复调用。 */
 static int ScProbeDuration(StreamCache *sc)
 {
     unsigned char tmp[4096];
-    long long id3 = 0, avail;
-    int got = 0, durms = 0;
+    int i, got, durms;
+    long long start, total;
     if (!sc) return 0;
-    EnterCriticalSection(&sc->cs);
-    if (sc->hw >= 11) {
-        const unsigned char *b = sc->buf;
-        if (b[0] == 'I' && b[1] == 'D' && b[2] == '3')
-            id3 = 10 + (long long)(((b[6] & 0x7F) << 21) | ((b[7] & 0x7F) << 14) |
-                                   ((b[8] & 0x7F) << 7) | (b[9] & 0x7F));
-        avail = sc->hw - id3;
-        if (avail > 0) {
-            got = (int)(avail > (long long)sizeof(tmp) ? (long long)sizeof(tmp) : avail);
-            memcpy(tmp, sc->buf + id3, (size_t)got);
-            if (got >= 64)
-                durms = Mp3DurationFromBuf(tmp, got,
-                                           sc->total > id3 ? sc->total - id3 : 0);
-        }
+    for (i = sc->segCount - 1; i >= 0; i--) {
+        EnterCriticalSection(&sc->cs);
+        if (i >= sc->segCount) { LeaveCriticalSection(&sc->cs); continue; }
+        start = sc->segs[i].start;
+        total = sc->total;
+        got = (int)(sc->segs[i].len > (long long)sizeof(tmp)
+                        ? (long long)sizeof(tmp) : sc->segs[i].len);
+        if (got > 0) memcpy(tmp, sc->segs[i].buf, (size_t)got);
+        LeaveCriticalSection(&sc->cs);
+        if (got < 64) continue;
+        durms = Mp3DurationFromBuf(tmp, got, total > start ? total - start : 0);
+        if (durms > 0) return durms;
     }
-    LeaveCriticalSection(&sc->cs);
-    return durms;
+    return 0;
 }
 
 /* 整段下载后播放（边下边播起不来时的回退路径，也用于把剧集补存为缓存） */
@@ -17874,15 +18073,12 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
          * （边下边播的总长来自 Xing/码率估算，OPENED 里 d=0） */
         if (g_radioPlayIdx < 0 && g_durSec > 0)
             ShowTimeLabel(g_posSec, g_durSec);
-        /* 续播记忆：开播后跳到上次退出的位置（一次性）；电台直播不 seek */
+        /* 续播记忆：开播后跳到上次退出的位置（一次性）；电台直播不 seek。
+         * 边下边播也一样：目标位没缓冲时引擎会用 Range 从该处继续拉流 */
         if (g_radioPlayIdx < 0 && g_resumeSeek100ns > 0) {
             long long t = g_resumeSeek100ns;
-            long long lim;
             g_resumeSeek100ns = 0;
             if (g_dur100ns > 0 && t >= g_dur100ns) t = 0;   /* 已到片尾就从头 */
-            /* 边下边播还没下到续播位置：先从头出声，别在这里空等解码 */
-            lim = BufferedLimit100ns();
-            if (t > 0 && lim >= 0 && t > lim) t = 0;
             if (t > 0) {
                 PbSeekMs(p, t / 10000);
                 g_posSec = (int)(t / 10000000);
@@ -20861,7 +21057,6 @@ struct PbPlayer {
     volatile LONG seekReq;
     volatile LONG seekMs;
     volatile LONG canSeek;       /* 本地且解码器支持随机定位 */
-    volatile LONG seekTbl;       /* 边下边播：下载完整后已重建带 seek 表的解码器 */
     int       isRadio;
     wchar_t  *url;
     void     *sc;                 /* StreamCache*：边下边播会话（本地“增长文件”） */
@@ -21695,10 +21890,34 @@ static int SkipId3(PbSrc *s)
     for (;;) {
         unsigned char h[10];
         long sz;
+        long long tagStart, next;
         if (SrcPeek(s, h, 10) < 10) return 0;
         if (!(h[0] == 'I' && h[1] == 'D' && h[2] == '3')) return 1;
         sz = ((long)(h[6] & 0x7F) << 21) | ((long)(h[7] & 0x7F) << 14) |
              ((long)(h[8] & 0x7F) << 7) | (long)(h[9] & 0x7F);
+        tagStart = s->fileOff - (s->rawLen - s->rawPos) - (s->preLen - s->prePos);
+        next = tagStart + 10 + (long long)sz;
+        /* 边下边播遇到大封面（百 KB 级）时，顺序读完标签会明显拖慢起播；
+         * 直接从标签后的音频起点用 Range 续拉，跳过这段不必要的下载 */
+        if (s->growSC && sz > 131072) {
+            StreamCache *sc = (StreamCache*)s->growSC;
+            long long avail;
+            EnterCriticalSection(&sc->cs);
+            avail = ScContigEndLocked(sc, tagStart);
+            LeaveCriticalSection(&sc->cs);
+            if (next > avail) {
+                if (!ScEnsureFrom(sc, next, s->owner ? &s->owner->stop : NULL))
+                    return 0;
+                s->prePos = s->preLen = 0;
+                s->rawPos = s->rawLen = 0;
+                s->fileOff = next;
+                s->audioPos = 0;
+                s->sinceMeta = 0;
+                s->metaNeed = 0;
+                s->metaWait = 0;
+                continue;
+            }
+        }
         if (!SrcSkip(s, 10 + (long long)sz)) return 0;
     }
 }
@@ -21840,6 +22059,42 @@ static void SetFormatInfo(PbPlayer *p, int rate, int ch, int kbps, const wchar_t
     }
     LeaveCriticalSection(&p->csMeta);
     PbEmit(p, PB_EV_FORMAT, rate, ch);
+}
+
+/* 边下边播定位：把数据源与解码器重建到绝对字节 byte 处。
+ * 缓冲没覆盖时先用 Range 重新拉流；成功返回 1（s/dec 已替换），失败返回 0
+ * （原解码器保持可用，调用方可退回普通按帧定位）。 */
+static int StreamSeekRebuild(PbPlayer *p, PbSrc *s, ma_decoder *dec, long long byte)
+{
+    StreamCache *sc = (StreamCache*)p->sc;
+    PbSrc s2;
+    ma_decoder nd;
+    ma_decoder_config nc;
+    long long a, id3;
+
+    if (!sc || !ScEnsureFrom(sc, byte, &p->stop)) return 0;
+    /* 目标落在片头 ID3 标签内（按字节估算偏前）：当作从头开始，
+     * 由 DetectCodec 跳过标签后再对齐，避免在图片数据里误认帧头 */
+    id3 = ScId3End(sc, &p->stop);
+    a = (byte < id3) ? 0 : ScAlignMp3(sc, byte, &p->stop);
+    memset(&s2, 0, sizeof(s2));
+    s2.owner = p;
+    if (!SrcOpenStream(&s2, sc)) return 0;
+    s2.fileOff = a;
+    if (DetectCodec(&s2) < 0) { SrcClose(&s2); return 0; }
+    SrcMarkContentStart(&s2);
+    nc = ma_decoder_config_init(ma_format_s16, 0, 0);
+    nc.encodingFormat = ma_encoding_format_mp3;
+    if (ma_decoder_init(DecRead, DecSeek, &s2, &nc, &nd) != MA_SUCCESS) {
+        SrcClose(&s2);
+        return 0;
+    }
+    SrcClose(s);
+    ma_decoder_uninit(dec);
+    *s = s2;
+    nd.pUserData = s;   /* 解码器回调改指向常驻的来源结构 */
+    *dec = nd;
+    return 1;
 }
 
 static int PumpSession(PbPlayer *p)
@@ -22089,48 +22344,32 @@ static int PumpSession(PbPlayer *p)
                 long long ms = (LONG)InterlockedCompareExchange(&p->seekMs, 0, 0);
                 long long tf = ms * (long long)p->srcRate / 1000;
                 ma_uint64 total = 0;
+                int done = 0;
+
                 if (p->sc) {
                     StreamCache *sc = (StreamCache*)p->sc;
-                    int complete;
-                    EnterCriticalSection(&sc->cs);
-                    complete = sc->complete;
-                    LeaveCriticalSection(&sc->cs);
-                    /* 整段已下载：换成带 seek 表的解码器。dr_mp3 无 seek 表时
-                     * 只能从头解码到目标，一次远跳要静默十几秒；建表只扫帧头，
-                     * 很快，之后拖动就能立刻响应 */
-                    if (complete && codec == PB_CODEC_MP3 && !p->seekTbl) {
-                        PbSrc s2;
-                        ma_decoder nd;
-                        ma_decoder_config nc = ma_decoder_config_init(ma_format_s16, 0, 0);
-                        nc.encodingFormat = ma_encoding_format_mp3;
-                        nc.seekPointCount = PB_MP3_SEEK_POINTS;
-                        memset(&s2, 0, sizeof(s2));
-                        s2.owner = p;
-                        if (SrcOpenStream(&s2, sc) && DetectCodec(&s2) >= 0) {
-                            SrcMarkContentStart(&s2);
-                            if (ma_decoder_init(DecRead, DecSeek, &s2, &nc, &nd) == MA_SUCCESS) {
-                                SrcClose(&s);
-                                s = s2;
-                                nd.pUserData = &s;
-                                ma_decoder_uninit(&dec);
-                                dec = nd;
-                                p->seekTbl = 1;
-                            } else {
-                                SrcClose(&s2);
-                            }
-                        } else {
-                            SrcClose(&s2);
-                        }
+                    long long bytes = ScTotalBytes(sc);
+                    /* 边下边播：按“总字节 × 进度”估算目标字节，从该处用 Range
+                     * 重新拉流并对齐帧头重建解码器。既能跳到还未缓冲的位置，
+                     * 也不用让 dr_mp3 从头线性解码（那会静默很久）。
+                     * 映射按 CBR 线性估算，VBR 会有一点偏差。 */
+                    if (codec == PB_CODEC_MP3 && p->durMs > 0 && bytes > 0) {
+                        long long byte = (long long)bytes * ms / p->durMs;
+                        if (byte < 0) byte = 0;
+                        if (byte >= bytes) byte = bytes - 1;
+                        done = StreamSeekRebuild(p, &s, &dec, byte);
                     }
-                    /* 边下边播：总帧数只能靠扫全文件得到，那会把进度卡在下载上，
-                     * 这里用已知时长兜底 */
-                    if (p->durMs > 0)
+                    /* 兜底：总帧数只能靠扫全文件得到，用已知时长换算 */
+                    if (!done && p->durMs > 0)
                         total = (ma_uint64)((long long)p->durMs * p->srcRate / 1000);
                 } else {
                     ma_decoder_get_length_in_pcm_frames(&dec, &total);
                 }
-                if (total > 0 && (ma_uint64)tf > total) tf = (long long)total;
-                if (ma_decoder_seek_to_pcm_frame(&dec, (ma_uint64)tf) == MA_SUCCESS) {
+                if (!done) {
+                    if (total > 0 && (ma_uint64)tf > total) tf = (long long)total;
+                    done = (ma_decoder_seek_to_pcm_frame(&dec, (ma_uint64)tf) == MA_SUCCESS);
+                }
+                if (done) {
                     ClearRing(p);
                     WsolaReset(&ws, tf);
                     p->seekBaseFrames = tf;
