@@ -264,6 +264,7 @@ typedef struct {
     int      durationSec;
     int      origIdx;    /* RSS 原始顺序，排序 tiebreak */
     int      localFile;  /* 1=离线缓存视图：url 为本地路径，直接播放不联网 */
+    unsigned int cacheHash; /* 离线视图：从缓存文件名解析出的剧集哈希（0=未知） */
 } Episode;
 
 /* 字幕条目：起止时间（秒）+ 文本（可能多行） */
@@ -901,9 +902,19 @@ static void ScRestartFrom(StreamCache *sc, long long abs)
     if (sc->ev) SetEvent(sc->ev);
 }
 
+/* 绝对偏移 off 是否已在某段缓冲里（判断定位目标是否“热数据”） */
+static int ScCoversAbs(StreamCache *sc, long long off)
+{
+    int hit;
+    if (!sc || off < 0) return 0;
+    EnterCriticalSection(&sc->cs);
+    hit = ScFindSegLocked(sc, off) >= 0;
+    LeaveCriticalSection(&sc->cs);
+    return hit;
+}
+
 /* 确保缓冲覆盖绝对偏移 off：不在已下载区间内就从 off 附近补下载并等待。
- * 返回 1=已覆盖，0=失败/中止。 */
-static int ScEnsureFrom(StreamCache *sc, long long off, volatile LONG *stop)
+ * 返回 1=已覆盖，0=失败/中止。 */static int ScEnsureFrom(StreamCache *sc, long long off, volatile LONG *stop)
 {
     long long end, total, dlp;
     int failed;
@@ -5570,19 +5581,23 @@ static void DeletePartFile(const wchar_t *path)
 }
 
 /* 查找某剧集已有的字幕：可读名 *_<hash>.vtt/.srt 优先，兼容旧 sub_<hash>.* */
-/* 字幕缓存查找：先找可读名 *_<hash>.vtt/.srt，再找旧格式 sub_<hash>.vtt/.srt */
+/* 字幕缓存查找：先找 podcasts\（新位置）再找缓存根目录（旧位置兼容）；
+ * 每个目录内先找可读名 *_<hash>.vtt/.srt，再找旧格式 sub_<hash>.* */
 static int CacheSubFind(unsigned int h, wchar_t *out, int outMax)
 {
     static const wchar_t *exts[2] = { L"vtt", L"srt" };
-    wchar_t dir[MAX_PATH], suffix[24];
-    int i;
+    wchar_t dirs[2][MAX_PATH], suffix[24];
+    int i, d;
 
-    CacheDir(dir, MAX_PATH);
+    PodcastAudioDir(dirs[0], MAX_PATH);
+    CacheDir(dirs[1], MAX_PATH);
     for (i = 0; i < 2; i++) {
         swprintf(suffix, 24, L"_%08x.%s", h, exts[i]);
-        if (FindCacheSuffix(dir, suffix, out, outMax)) return 1;
-        swprintf(out, outMax, L"%ssub_%08x.%s", dir, h, exts[i]);
-        if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return 1;
+        for (d = 0; d < 2; d++) {
+            if (FindCacheSuffix(dirs[d], suffix, out, outMax)) return 1;
+            swprintf(out, outMax, L"%ssub_%08x.%s", dirs[d], h, exts[i]);
+            if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return 1;
+        }
     }
     return 0;
 }
@@ -5595,22 +5610,81 @@ static void CacheSubDelete(unsigned int h)
 }
 
 /* 章节缓存查找：播客_剧集_<hash>.chapters.json，或旧 chapters_<hash>.json */
+/* 章节缓存查找：podcasts\ 与缓存根目录都找（先 podcasts\）；
+ * 可读名 播客_剧集_<hash>.chapters.json，兼容旧 chapters_<hash>.json */
 static int CacheChaptersFind(unsigned int h, wchar_t *out, int outMax)
 {
-    wchar_t dir[MAX_PATH], suffix[32];
+    wchar_t dirs[2][MAX_PATH], suffix[32];
+    int d;
 
-    CacheDir(dir, MAX_PATH);
+    PodcastAudioDir(dirs[0], MAX_PATH);
+    CacheDir(dirs[1], MAX_PATH);
     swprintf(suffix, 32, L"_%08x.chapters.json", h);
-    if (FindCacheSuffix(dir, suffix, out, outMax)) return 1;
-    /* 兜底旧命名：chapters_<hash>.json */
-    swprintf(out, outMax, L"%schapters_%08x.json", dir, h);
-    return (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES);
+    for (d = 0; d < 2; d++) {
+        if (FindCacheSuffix(dirs[d], suffix, out, outMax)) return 1;
+        swprintf(out, outMax, L"%schapters_%08x.json", dirs[d], h);
+        if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return 1;
+    }
+    return 0;
 }
 
 static void CacheChaptersDelete(unsigned int h)
 {
     wchar_t p[MAX_PATH];
     if (CacheChaptersFind(h, p, MAX_PATH)) DeleteFileW(p);
+}
+
+/* 上一版批量下载漏了扩展名，podcasts\ 里留下 <播客>_<剧集>_<hash> 这样的文件。
+ * 补回 .mp3 让扫描/查找/播放都认得，省得用户重新下载 */
+static void CacheFixNoExt(void)
+{
+    wchar_t dir[MAX_PATH], pat[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+
+    PodcastAudioDir(dir, MAX_PATH);
+    swprintf(pat, MAX_PATH, L"%s*", dir);
+    h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        unsigned int fh;
+        int legacy;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (wcschr(fd.cFileName, L'.')) continue;   /* 已有扩展名的不动 */
+        if (!AudioNameHash(fd.cFileName, &fh, &legacy)) continue;
+        swprintf(src, MAX_PATH, L"%s%s", dir, fd.cFileName);
+        swprintf(dst, MAX_PATH, L"%s%s.mp3", dir, fd.cFileName);
+        MoveFileW(src, dst);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+/* 旧版把字幕/章节放在缓存根目录；启动时挪进 podcasts\（同名已存在则保留新的） */
+static void CacheMigrateSubs(void)
+{
+    static const wchar_t *pats[3] = {
+        L"*_????????.vtt", L"*_????????.srt", L"*_????????.chapters.json"
+    };
+    wchar_t root[MAX_PATH], pod[MAX_PATH], pat[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
+    int i;
+
+    CacheDir(root, MAX_PATH);
+    PodcastAudioDir(pod, MAX_PATH);
+    for (i = 0; i < 3; i++) {
+        WIN32_FIND_DATAW fd;
+        HANDLE f;
+        swprintf(pat, MAX_PATH, L"%s%s", root, pats[i]);
+        f = FindFirstFileW(pat, &fd);
+        if (f == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            swprintf(dst, MAX_PATH, L"%s%s", pod, fd.cFileName);
+            if (GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) continue;
+            swprintf(src, MAX_PATH, L"%s%s", root, fd.cFileName);
+            MoveFileW(src, dst);
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
 }
 
 /* 扫描音频目录，把旧格式 <8hex>.mp3 统一改名为可读名（按哈希匹配现有剧集）。
@@ -5783,9 +5857,11 @@ static void LoadCachePodcast(void)
         {
             unsigned int fh;
             int legacy = 0;
-            if (AudioNameHash(fd.cFileName, &fh, &legacy) && !legacy &&
-                dot > 9 && base[dot - 9] == L'_')
-                base[dot - 9] = 0;
+            if (AudioNameHash(fd.cFileName, &fh, &legacy)) {
+                e->cacheHash = fh;
+                if (!legacy && dot > 9 && base[dot - 9] == L'_')
+                    base[dot - 9] = 0;
+            }
         }
         e->title  = _wcsdup(base);
         e->author = _wcsdup(tr(TR_UNKNOWN_POD));
@@ -6059,6 +6135,8 @@ static void CacheCleanRun(int scope, int types, int doDelete,
     if (!types) return;
     keep = KeepCacheHashes(&nkeep);
     CacheDir(dir, MAX_PATH);
+    /* 订阅没加载起来时“失效”判定会把整目录都当孤儿：直接不执行 */
+    if (scope == 0 && g_podCount <= 0) { free(keep); return; }
 
     for (d = 0; d < (int)(sizeof(kClExts) / sizeof(kClExts[0])); d++) {
         wchar_t pat[MAX_PATH];
@@ -8127,7 +8205,7 @@ static void LoadTranscript(const wchar_t *epUrlW, const wchar_t *podTitle,
         if (sp->hash) {
             wchar_t dir[MAX_PATH], base[MAX_PATH];
             size_t bl;
-            CacheDir(dir, MAX_PATH);
+            PodcastAudioDir(dir, MAX_PATH);   /* 字幕与音频同目录，方便整集管理 */
             CacheNameBase(dir, podTitle, epTitle, sp->hash, base, MAX_PATH);
             bl = wcslen(base);
             sp->subPath = (wchar_t*)malloc((bl + 5) * sizeof(wchar_t));
@@ -8215,7 +8293,7 @@ static void LoadChapters(const wchar_t *epUrlW, const wchar_t *podTitle,
         if (cp->hash) {
             wchar_t dir[MAX_PATH], base[MAX_PATH];
             size_t bl;
-            CacheDir(dir, MAX_PATH);
+            PodcastAudioDir(dir, MAX_PATH);   /* 章节与音频同目录 */
             CacheNameBase(dir, podTitle, epTitle, cp->hash, base, MAX_PATH);
             bl = wcslen(base);
             cp->chapPath = (wchar_t*)malloc((bl + 16) * sizeof(wchar_t));
@@ -8242,6 +8320,10 @@ static void OnSubReady(SubRaw *sr)
                 else ParseTranscript(sr->data, sr->len);
             } else {
                 FreeSubCues();
+                /* 加载失败要连标识一起清掉，否则同一集会因“URL 没变”被去重跳过，
+                 * 永不重试（表现为一直“本集没有字幕”，换集才恢复） */
+                free(g_subTransUrl);
+                g_subTransUrl = NULL;
             }
             SubRefreshUI();
         }
@@ -8969,11 +9051,13 @@ static void StartBatchCache(void)
         bc->urls[bc->count] = _wcsdup(e->url);
         if (!bc->urls[bc->count]) bc->urls[bc->count] = _wcsdup(L"");
         {
-            /* 可读文件名：播客_剧集_<hash>.mp3（按当前目录长度裁短） */
+            /* 可读文件名：播客_剧集_<hash>.mp3（按当前目录长度裁短）。
+             * 必须带扩展名：这里原来用 CacheNameBase 漏了 .mp3，
+             * 批量下载出来的文件没有后缀，扫描/查找全都不认 */
             wchar_t dir[MAX_PATH], base[MAX_PATH];
             const wchar_t *fn;
             PodcastAudioDir(dir, MAX_PATH);
-            CacheNameBase(dir, p->title, e->title, CacheUrlHash(e->url), base, MAX_PATH);
+            CacheNameFor(dir, p->title, e->title, CacheUrlHash(e->url), base, MAX_PATH);
             fn = wcsrchr(base, L'\\');
             bc->names[bc->count] = _wcsdup(fn ? fn + 1 : base);
         }
@@ -10637,10 +10721,16 @@ static void ShowPodcastDetail(int idx)
 /* 浏览别的剧集时不要换掉正在播放那一集的字幕：桌面字幕和外挂窗只跟播放内容走。
  * 注意用 g_playPod/g_playUrl 判断，而不是 g_playState——先下后播时
  * 下载阶段状态还是 0，但目标剧集已经确定，此时若跟着鼠标走会把章节/字幕清空 */
+static Episode* PlayingEpisode(Podcast **outPod);   /* 定义在下 */
 static int SubFollowsEpisode(const wchar_t *url)
 {
+    Episode *pe;
     if (g_playPod < 0 || !g_playUrl) return 1;
-    return url && wcscmp(g_playUrl, url) == 0;
+    if (url && wcscmp(g_playUrl, url) == 0) return 1;
+    if (!url) return 0;
+    /* 已缓存视图播的是本地文件，路径与 RSS 地址不同：按缓存哈希认同一集 */
+    pe = PlayingEpisode(NULL);
+    return pe && pe->localFile && pe->cacheHash && CacheUrlHash(url) == pe->cacheHash;
 }
 
 /* 正在播放（或待播）的剧集；没有则返回 NULL */
@@ -10684,6 +10774,46 @@ static Episode* SelectedEpisode(Podcast **outPod)
 
 /* 加载字幕/章节（共用 g_subCues，内容类型由 g_subBarKind 决定，与简介 tab 无关）：
  * 播放中跟播放剧集，未播放跟选中剧集；面板列表与桌面字幕窗共用这份数据。 */
+/* 按缓存哈希在已加载订阅里找回原剧集：离线视图也就能用字幕/章节；
+ * outPod 回传所属播客，字幕落盘用真实播客名而不是“已缓存”占位名 */
+static Episode* FindEpByCacheHash(unsigned int h, Podcast **outPod)
+{
+    int i, j;
+    if (!h) return NULL;
+    for (i = 0; i < g_podCount; i++) {
+        Podcast *q = &g_pods[i];
+        for (j = 0; j < q->epCount; j++) {
+            Episode *e = &q->eps[j];
+            if (!e->localFile && e->url && CacheUrlHash(e->url) == h) {
+                if (outPod) *outPod = q;
+                return e;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* 按列表下标定位“真实的”剧集/播客：已缓存视图只有本地文件，
+ * 按哈希找回原条目，导入字幕/网络字幕地址才有落点 */
+static Episode* ResolveSubEpisode(int podIdx, int epIdx, Podcast **outPod)
+{
+    Podcast *p;
+    Episode *e;
+
+    if (podIdx == g_podCount) p = &g_cachePod;
+    else if (podIdx >= 0 && podIdx < g_podCount) p = &g_pods[podIdx];
+    else return NULL;
+    if (epIdx < 0 || epIdx >= p->epCount) return NULL;
+    e = &p->eps[epIdx];
+    if (e->localFile) {
+        if (!e->cacheHash) return NULL;
+        return FindEpByCacheHash(e->cacheHash, outPod);
+    }
+    if (!e->url) return NULL;
+    if (outPod) *outPod = p;
+    return e;
+}
+
 static void LoadSubForCurTab(void)
 {
     Podcast *p = NULL;
@@ -10692,6 +10822,21 @@ static void LoadSubForCurTab(void)
 
     if (!e) e = SelectedEpisode(&p);
     if (!e) return;
+
+    /* 离线视图的条目只有本地文件路径：按文件名哈希找回原剧集，
+     * 继续用它的播客名/标题/transcriptUrl/chaptersUrl，字幕和章节才不会丢 */
+    if (e->localFile) {
+        Podcast *srcPod = NULL;
+        Episode *src = FindEpByCacheHash(e->cacheHash, &srcPod);
+        if (!src) {
+            FreeSubCues();
+            free(g_subTransUrl);
+            g_subTransUrl = NULL;
+            return;
+        }
+        e = src;
+        p = srcPod;
+    }
 
     /* 切换内容类型时同步清空：列表和桌面字幕窗都会显示“没有字幕/章节”提示，
      * 不会把上一种内容当成当前 tab 的数据 */
@@ -10713,9 +10858,7 @@ static void LoadSubForCurTab(void)
         return;
     }
 
-    if (e->localFile) {
-        LoadTranscript(NULL, p->title, e->title, NULL);
-    } else {
+    {
         char *u8 = WToU8(e->url);
         const char *ov = u8 ? SubOvFind(LastEpHash(u8)) : NULL;
         const char *tu; const wchar_t *eu;
@@ -13969,10 +14112,10 @@ static int SaveLocalSub(const Podcast *p, const Episode *e, const wchar_t *srcPa
         wcscpy(ext, L".vtt");
     }
 
-    CacheDir(dir, MAX_PATH);
+    PodcastAudioDir(dir, MAX_PATH);   /* 手动导入的字幕也放进 podcasts\，与音频同目录 */
     CacheNameBase(dir, p->title, e->title, h, base, MAX_PATH);
     swprintf(dstPath, MAX_PATH, L"%s%s", base, ext);
-    EnsureCacheDir();
+    CreateDirectoryW(dir, NULL);
     CacheSubDelete(h);   /* 换扩展名时先清旧文件，避免查找先命中旧 .vtt */
     f = _wfopen(dstPath, L"wb");
     if (!f) {
@@ -13990,17 +14133,13 @@ static int SaveLocalSub(const Podcast *p, const Episode *e, const wchar_t *srcPa
  * 同时清掉网络地址覆盖，保证本地同名文件优先。 */
 static void BindLocalSub(int podIdx, int epIdx, const wchar_t *srcPath)
 {
-    Podcast *p;
+    Podcast *p = NULL;
     Episode *e;
     char *u8;
     unsigned int h;
 
-    if (podIdx == g_podCount) p = &g_cachePod;
-    else if (podIdx >= 0 && podIdx < g_podCount) p = &g_pods[podIdx];
-    else return;
-    if (epIdx < 0 || epIdx >= p->epCount) return;
-    e = &p->eps[epIdx];
-    if (e->localFile || !e->url) return;
+    e = ResolveSubEpisode(podIdx, epIdx, &p);
+    if (!e) return;
     if (!SaveLocalSub(p, e, srcPath)) return;
 
     u8 = WToU8(e->url);
@@ -14040,7 +14179,7 @@ static void BindLocalSub(int podIdx, int epIdx, const wchar_t *srcPath)
  * 用户填 URL → SubOvSet + 删旧本地；填本地路径 → BindLocalSub */
 static void ImportSubtitle(int podIdx, int epIdx)
 {
-    Podcast *p;
+    Podcast *p = NULL;
     Episode *e;
     unsigned int h;   /* SubOv 用：LastEpHash(e->url as UTF-8) */
     unsigned int ah;  /* 字幕缓存用：CacheUrlHash(e->url) */
@@ -14048,12 +14187,8 @@ static void ImportSubtitle(int podIdx, int epIdx)
     const char *ov;
     int isUrl;
 
-    if (podIdx == g_podCount) p = &g_cachePod;
-    else if (podIdx >= 0 && podIdx < g_podCount) p = &g_pods[podIdx];
-    else return;
-    if (epIdx < 0 || epIdx >= p->epCount) return;
-    e = &p->eps[epIdx];
-    if (e->localFile || !e->url) return;
+    e = ResolveSubEpisode(podIdx, epIdx, &p);
+    if (!e) return;
 
     /* 两种不同哈希：SubOv（配置里"URL 覆盖表"）用 LastEpHash；
      * 字幕缓存文件用 CacheUrlHash（和音频同主名的哈希）。
@@ -14138,6 +14273,11 @@ static POINT g_podDragDown;       /* 按下时光标（屏幕坐标） */
 /* ================= 滑块滚轮修正 ================= */
 /* trackbar 默认滚轮方向是反的（向上滚反而减小），子类化后自己处理 */
 
+/* 点击轨道定位的去重：原生 trackbar 随后还会补发一次 ENDTRACK，
+ * 同一位置再定位一次会听出二次停顿 */
+static int   g_sldClickPm = -1;
+static DWORD g_sldClickTick;
+
 static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     WNDPROC old = (hwnd == g_sldSeek) ? g_oldSeekProc : g_oldVolProc;
@@ -14145,6 +14285,35 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
      * 这里直接吞掉 WM_ERASEBKGND：滑块整条自绘（CDRF_SKIPDEFAULT 覆盖全区域），
      * 内容在 WM_PAINT 里一次画完，不再有空帧 */
     if (msg == WM_ERASEBKGND) return 1;
+    /* 点击轨道直接跳到该位置：原生 trackbar 点轨道只做翻页，
+     * 媒体播放器需要“点哪播哪”。定位后按把手中心坐标交给原生处理，
+     * 后续拖动照旧，也不会被原生翻页再改一次位置 */
+    if (msg == WM_LBUTTONDOWN) {
+        int isVol = (hwnd == g_sldVol);
+        int maxPos = isVol ? 100 : 1000;
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        RECT ch, th;
+        int left, right, v;
+        SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
+        SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
+        left  = ch.left + (th.right - th.left) / 2;
+        right = ch.right - (th.right - th.left) / 2;
+        if (right <= left) return CallWindowProcW(old, hwnd, msg, wp, lp);
+        if (x <= left) v = 0;
+        else if (x >= right) v = maxPos;
+        else v = (int)(((long long)(x - left) * maxPos + (right - left) / 2) / (right - left));
+        SendMessageW(hwnd, TBM_SETPOS, TRUE, v);
+        /* 直接落实：音量立即设值、进度立即定位（不等原生翻页/ENDTRACK） */
+        if (isVol) {
+            SetVolumeValue(v);
+        } else if (g_dur100ns > 0) {
+            PlayerSeekToFrac(v);
+            g_sldClickPm = v;              /* 记下来，原生随后补发的 ENDTRACK 不再重复 seek */
+            g_sldClickTick = GetTickCount();
+        }
+        return CallWindowProcW(old, hwnd, msg, wp,
+            MAKELPARAM(left + (right - left) * v / (maxPos > 0 ? maxPos : 1), y));
+    }
     if (msg == WM_MOUSEWHEEL) {
         /* Ctrl+滚轮：调全局字号（普通滚轮才是调滑块） */
         if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) {
@@ -15307,6 +15476,34 @@ static LRESULT CALLBACK SubBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+/* 字幕窗位置收敛到可见工作区：换显示器/改分辨率后旧坐标可能完全落在屏幕外，
+ * 表现为“字幕有数据但看不到窗口” */
+static void ClampBarRect(int *px, int *py, int w, int h)
+{
+    RECT wr;
+    HMONITOR mon;
+    MONITORINFO mi;
+    RECT wa;
+
+    SetRect(&wr, *px, *py, *px + w, *py + h);
+    mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return;
+    wa = mi.rcWork;
+    if (w > wa.right - wa.left) w = wa.right - wa.left;
+    if (h > wa.bottom - wa.top) h = wa.bottom - wa.top;
+    if (wr.right <= wa.left || wr.left >= wa.right ||
+        wr.bottom <= wa.top || wr.top >= wa.bottom) {
+        /* 完全在屏幕外：回到该屏右下角 */
+        *px = wa.right - w - 40;
+        *py = wa.bottom - h - 60;
+    }
+    if (*px < wa.left) *px = wa.left;
+    if (*py < wa.top) *py = wa.top;
+    if (*px + w > wa.right) *px = wa.right - w;
+    if (*py + h > wa.bottom) *py = wa.bottom - h;
+}
+
 /* 控制外挂字幕窗的创建/显隐/重绘；g_subEnabled=0 时隐藏但不销毁（保留位置） */
 static void SubUpdateBar(void)
 {
@@ -15318,6 +15515,7 @@ static void SubUpdateBar(void)
             int y = (g_subH > 0) ? g_subY : sh - 180;
             int w = (g_subW > 0) ? g_subW : 340;
             int h = (g_subH > 0) ? g_subH : 90;
+            ClampBarRect(&x, &y, w, h);
             g_hwndSubBar = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 SUBBAR_CLASS, L"",
@@ -18094,8 +18292,9 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
             g_resumePaused = 0;
             PauseResume();
         }
-        /* 字幕/章节跟随正在播放的这一集（自动连播换集时也重新加载） */
-        if (g_radioPlayIdx < 0 && g_playPod >= 0 && g_playPod < g_podCount) {
+        /* 字幕/章节跟随正在播放的这一集（自动连播换集时也重新加载；
+         * 已缓存视图的条目同样会按哈希找回原剧集） */
+        if (g_radioPlayIdx < 0 && g_playPod >= 0 && g_playPod <= g_podCount) {
             LoadSubForCurTab();
             SubRefreshUI();
         }
@@ -20076,7 +20275,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             } else if (code == TB_ENDTRACK) {
                 int pm = (int)SendMessageW(g_sldSeek, TBM_GETPOS, 0, 0);
-                PlayerSeekToFrac(pm);
+                if (pm == g_sldClickPm && GetTickCount() - g_sldClickTick < 500) {
+                    g_sldClickPm = -1;   /* 刚点轨道已定位过，不重复 seek */
+                } else {
+                    PlayerSeekToFrac(pm);
+                }
                 g_seeking = 0;
             }
         }
@@ -20858,6 +21061,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
         MessageBoxW(NULL, msg, L"LiteTune", MB_OK | MB_ICONWARNING);
     }
     ScCleanStale();   /* 上次异常退出残留的未完成缓冲：缓冲只在本次运行有效 */
+    CacheMigrateSubs();   /* 旧版放在缓存根目录的字幕/章节挪进 podcasts\ */
+    CacheFixNoExt();      /* 补回上一版批量下载漏掉的 .mp3 扩展名 */
 
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize        = sizeof(wc);
@@ -22345,6 +22550,7 @@ static int PumpSession(PbPlayer *p)
                 long long tf = ms * (long long)p->srcRate / 1000;
                 ma_uint64 total = 0;
                 int done = 0;
+                long long byte = -1;   /* 估算出的目标字节位置，<0 表示不适用 */
 
                 if (p->sc) {
                     StreamCache *sc = (StreamCache*)p->sc;
@@ -22354,7 +22560,7 @@ static int PumpSession(PbPlayer *p)
                      * 也不用让 dr_mp3 从头线性解码（那会静默很久）。
                      * 映射按 CBR 线性估算，VBR 会有一点偏差。 */
                     if (codec == PB_CODEC_MP3 && p->durMs > 0 && bytes > 0) {
-                        long long byte = (long long)bytes * ms / p->durMs;
+                        byte = (long long)bytes * ms / p->durMs;
                         if (byte < 0) byte = 0;
                         if (byte >= bytes) byte = bytes - 1;
                         done = StreamSeekRebuild(p, &s, &dec, byte);
@@ -22378,6 +22584,15 @@ static int PumpSession(PbPlayer *p)
                     InterlockedExchange(&p->eof, 0);
                     InterlockedExchange(&p->ready, 0);
                     InterlockedExchange(&p->lastBufPct, -1);
+                    if (byte >= 0) {
+                        /* 目标已在缓冲里：门槛降到 60ms，拖回看过的地方立即出声；
+                         * 需要联网补的位置仍用原门槛，避免起播抖动 */
+                        p->prebufFrames = ScCoversAbs((StreamCache*)p->sc, byte)
+                            ? (LONG)((long long)p->srcRate * 60 / 1000)
+                            : (LONG)((long long)p->srcRate * p->prebufMs / 1000);
+                        if (p->prebufFrames < 1) p->prebufFrames = 1;
+                        if (p->prebufFrames > p->ringCap) p->prebufFrames = p->ringCap;
+                    }
                 }
             }
 
