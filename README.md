@@ -226,6 +226,13 @@ This project was developed with the help of an AI coding assistant (Trae):
 
 The overall design and feature decisions (ESC to quit, single-file with zero dependencies, portable, no registry, default language) were made by the author; all code was reviewed by the author. The source contains no telemetry, statistics, or network reporting (the phone remote only listens on the local LAN, it never contacts external servers).
 
+## Privacy
+
+LiteTune collects nothing: no accounts, no telemetry, no server of its own.
+Everything it stores locally, every network connection it makes, the optional
+LAN phone remote and the optional ListenBrainz upload are documented in
+[PRIVACY.md](PRIVACY.md).
+
 ## License
 
 [GPL-2.0](LICENSE) © 2026 Lincos

@@ -230,6 +230,12 @@ https://example.com/feed2.xml
 
 程序的整体设计、功能取舍（如 ESC 直接退出、单文件无依赖、默认中文、绿色无痕不写注册表）由作者决定；所有代码均经作者确认。源代码不包含任何遥测、统计或网络数据上报行为（手机遥控仅在本机局域网监听，不连接外部服务器）。
 
+## 隐私
+
+LiteTune 不收集任何信息：没有账号、没有埋点、没有自己的服务器。它在本机保存什么、
+会连接哪些地址、可选的局域网手机遥控与 ListenBrainz 上传，都写在
+[PRIVACY.zh-CN.md](PRIVACY.zh-CN.md)（[English](PRIVACY.md)）。
+
 ## 许可证
 
 [GPL-2.0](LICENSE) © 2026 Lincos
