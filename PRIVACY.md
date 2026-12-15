@@ -111,10 +111,11 @@ default and stops when you turn it off or exit LiteTune.
 ## 5. Scheduled shutdown
 
 The scheduled-shutdown feature runs the Windows component `shutdown.exe` with
-`/s /t 15 /f`. It starts a 15-second countdown, during which the shutdown can be
-cancelled (`shutdown /a`, also offered in the app), and it force-closes
-applications that do not exit on their own, which can discard unsaved work.
-LiteTune does not touch power settings or Windows services.
+`/s /t 60 /f`. It gives a 60-second countdown; during that minute the shutdown
+can be cancelled from LiteTune's own menu or from the phone remote page (which
+runs `shutdown /a`), and the window title shows the remaining time. It
+force-closes applications that do not exit on their own, which can discard
+unsaved work. LiteTune does not touch power settings or Windows services.
 
 ## 6. Retention and deletion
 

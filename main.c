@@ -424,6 +424,11 @@ static HBRUSH   g_whiteBrush = NULL;
 static HWND     g_sldSeek, g_stTime;
 static HWND     g_btnPrev, g_btnPlay, g_btnNext, g_btnStop, g_btnMute;
 static HWND     g_sldVol, g_stVol, g_stFormat;
+/* 音量条底部 2px 电平指示：音频线程只写本周期峰值（0..100），
+ * UI 线程在 100ms 定时器里取走并做衰减，避免电平条闪成碎条 */
+static volatile LONG g_pcmPeak = 0;
+static int      g_meterLevel = 0;    /* 平滑后的显示值 */
+static int      g_meterShown = -1;   /* 上次重绘的值，相等就不重绘 */
 static HWND     g_listPod, g_listEp, g_editDesc;
 static HWND     g_editFilter;      /* 剧集标题即时过滤框 */
 static RECT     g_rcFilterFrame;   /* 过滤框外圈 1px 细边（父窗口绘制） */
@@ -1172,12 +1177,15 @@ static int      g_fontLevel = 0;  /* 字号级别 0=小(默认) 1=中 2=大，�
 static int      g_cfgExternal = 0;       /* 配置存储模式：1=外挂同目录 feeds.ini 0=内嵌 exe 尾部。
                                           * 仅运行时依据磁盘现状（有 feeds.ini 即外挂）得出，不写进配置 */
 static int      g_skipSave = 0;          /* 导入配置后退出：不能让旧内存状态覆盖刚导入的尾部 */
+static int      g_factoryReset = 0;      /* 恢复出厂设置：退出时跳过配置/电台历史写盘，避免刚删的痕迹复活 */
 static int      g_darkMode = 1;          /* 夜间模式（存 ini：dark=1，默认开） */
 static int      g_lang = 1;              /* 界面语言：0=简体中文 1=English（存 ini：lang，默认英文） */
 static HBRUSH   g_bgBrush = NULL;        /* 主窗口背景刷，随主题重建 */
 
-/* 定时关机：g_shutdownAt=UTC 秒（0=未启用），倒计时显示在标题栏 */
+/* 定时关机：g_shutdownAt=UTC 秒（0=未启用），倒计时显示在标题栏。
+ * g_shutIssued=1 表示 shutdown.exe 已发出，处于可撤销的宽限期。 */
 static long long g_shutdownAt = 0;
+static int       g_shutIssued = 0;
 
 /* 任务栏缩略图工具栏（上一曲/播放暂停/下一曲/随机下一曲） */
 static ITaskbarList3 *g_taskbar = NULL;
@@ -1407,6 +1415,9 @@ enum {
     TR_CLN_TITLE, TR_CLN_SCOPE_ORPHAN, TR_CLN_SCOPE_CUR, TR_CLN_SCOPE_ALL,
     TR_CLN_T_AUDIO, TR_CLN_T_SUB, TR_CLN_T_CHAP, TR_CLN_T_COVER, TR_CLN_T_META,
     TR_CLN_T_RADIO, TR_CLN_STAT_FMT, TR_CLN_NONE,
+    TR_CLN_DEL_FW, TR_CLN_FACTORY,
+    TR_CLN_FW_ASK, TR_CLN_FW_OK, TR_CLN_FW_NOOP,
+    TR_CLN_FACTORY_ASK,
     TR_RADIO, TR_RADIO_TAB, TR_PLAYING_LIVE_FMT, TR_PODCAST_TAB,
     TR_NOW_PLAYING,
     TR_CTX_ADD_RADIO, TR_CTX_RADIO_PLAY, TR_CTX_RADIO_RENAME, TR_CTX_DEL_RADIO,
@@ -1465,14 +1476,14 @@ static const wchar_t *tr(int id)
         L"自定义分钟数...", L"自定义定时关机",
         L"输入多少分钟后关机（1-600）：",
         L"请输入 1 到 600 之间的整数分钟",
-        L"正在关机…（15 秒内可运行 shutdown /a 取消）",
+        L"正在关机…（60 秒内可取消）",
         L"切换字号（当前：%s）", L"小", L"中", L"大",
         L"关于 LiteTune",
         L"LiteTune  版本 1.9.0\r\n\r\n"
             L"轻量级播客播放器：订阅 RSS、自动缓存、离线收听。\r\n\r\n"
             L"纯 C + Win32 API 编写，单文件绿色便携，\r\n不依赖任何第三方 DLL。",
         L"夜间模式已开启", L"夜间模式已关闭", L"字号已切换",
-        L"定时关机已设定（关闭程序即可取消）", L"定时关机已取消",
+        L"定时关机已设定（可在菜单中取消）", L"定时关机已取消",
         L"关机请求被系统拒绝",
         L"缓存目录已更改", L"缓存目录已恢复默认",
         L"当前缓存目录有 %d 个缓存文件，是否移动到新目录？",
@@ -1550,11 +1561,16 @@ static const wchar_t *tr(int id)
         L"松开鼠标即把字幕挂到当前选中的剧集",
         L"松开鼠标即导入",
         L"章节",
-        L"立即清理无用缓存", L"已删除 %d 个无用缓存文件",
+        L"清理缓存与程序痕迹", L"已删除 %d 个无用缓存文件",
         L"（本集没有章节信息）", L"（本集没有字幕）",
-        L"清理缓存", L"失效的播客（已删除订阅）", L"现有播客的缓存", L"全部缓存文件",
+        L"清理缓存与痕迹", L"失效的播客（已删除订阅）", L"现有播客的缓存", L"全部缓存文件",
         L"音频", L"字幕", L"章节", L"封面", L"订阅信息", L"电台历史",
         L"将删除 %d 个文件，共 %d.%d MB", L"没有可清理的文件",
+        L"删除 LiteTune Phone 防火墙规则", L"恢复出厂设置并退出",
+        L"确定删除 LiteTune Phone 入站防火墙规则吗？\r\n删除后手机遥控将无法连接电脑，需要时会再次询问添加。",
+        L"防火墙规则已删除",
+        L"防火墙规则未删除（不存在或已取消）",
+        L"恢复出厂设置将永久删除：\r\n\r\n· 全部缓存文件与子目录\r\n· 配置（feeds.ini 与内嵌配置）\r\n· LiteTune Phone 防火墙规则\r\n\r\n此操作不可恢复。完成后程序自动退出，你可以直接删除 LiteTune.exe，做到无痕卸载。\r\n\r\n是否继续？",
         L"网络电台", L"电台", L"正在收听：%s", L"播客", L"正在播放：",
         L"添加电台", L"播放", L"修改台名", L"删除电台",
         L"删除 %d 个电台", L"删除 %d 个播客",
@@ -1621,7 +1637,7 @@ static const wchar_t *tr(int id)
         L"Custom minutes...", L"Custom Sleep Timer",
         L"Shut down in how many minutes (1-600)?",
         L"Please enter a whole number between 1 and 600",
-        L"Shutting down... (run \"shutdown /a\" within 15s to cancel)",
+        L"Shutting down... (cancel within 60s)",
         L"Font Size (Current: %s)", L"Small", L"Medium", L"Large",
         L"About LiteTune",
         L"LiteTune  version 1.9.0\r\n\r\n"
@@ -1630,7 +1646,7 @@ static const wchar_t *tr(int id)
             L"Written in pure C with Win32 API. One portable executable,\r\n"
             L"no third-party DLLs required.",
         L"Night mode on", L"Night mode off", L"Font size changed",
-        L"Sleep timer set (quit the app to cancel)", L"Sleep timer canceled",
+        L"Sleep timer set (cancel from the menu)", L"Sleep timer canceled",
         L"Shutdown request denied by the system",
         L"Cache folder changed", L"Cache folder restored to default",
         L"The current cache folder contains %d cache file(s). Move them to the new folder?",
@@ -1723,11 +1739,16 @@ static const wchar_t *tr(int id)
         L"Release to attach the subtitle to the selected episode",
         L"Release to import",
         L"Chapters",
-        L"Clean unused cache now", L"Removed %d unused cache file(s)",
+        L"Clean cache & traces", L"Removed %d unused cache file(s)",
         L"(No chapters for this episode)", L"(No subtitles for this episode)",
-        L"Clean cache", L"Invalid podcasts (unsubscribed)", L"Cache of current podcasts", L"All cache files",
+        L"Clean cache & traces", L"Invalid podcasts (unsubscribed)", L"Cache of current podcasts", L"All cache files",
         L"Audio", L"Subtitles", L"Chapters", L"Covers", L"Feed info", L"Radio history",
         L"Will remove %d file(s), %d.%d MB", L"Nothing to clean",
+        L"Delete LiteTune Phone firewall rule", L"Factory reset & exit",
+        L"Delete the LiteTune Phone inbound firewall rule?\r\nThe phone remote won't connect afterwards; it can be re-added when needed.",
+        L"Firewall rule removed",
+        L"Firewall rule not removed (not found or cancelled)",
+        L"Factory reset will permanently delete:\r\n\r\n· All cache files and subfolders\r\n· Configuration (feeds.ini and embedded config)\r\n· The LiteTune Phone firewall rule\r\n\r\nThis cannot be undone. The app will exit afterwards, so you can delete LiteTune.exe for a trace-free uninstall.\r\n\r\nContinue?",
         L"Radio", L"Radio", L"Listening: %s", L"Podcasts", L"Now playing: ",
         L"Add station", L"Play", L"Rename station", L"Delete station",
         L"Delete %d stations", L"Delete %d podcasts",
@@ -2675,11 +2696,24 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
             }
         }
     }
+    /* 音量条底部 2px 电平指示：真实输出峰值，与“已调音量”的填充区分开 */
+    if (sld == g_sldVol && g_meterLevel > 0) {
+        RECT mr;
+        HBRUSH mb;
+        mr = tr;
+        mr.top = tr.bottom + 1;
+        mr.bottom = mr.top + 2;
+        mr.right = tr.left + (int)((long long)(tr.right - tr.left) * g_meterLevel / 100);
+        if (mr.right > mr.left) {
+            mb = CreateSolidBrush(ThBlue());
+            FillRect(hdc, &mr, mb);
+            DeleteObject(mb);
+        }
+    }
     SelectObject(hdc, oldBr);
     DeleteObject(tb);
 
-    /* 把手：主题色圆角块 + 浅边，保证在蓝色进度上也能看清
-     * （电平指示条等 2.0 重构引擎后再做，这里两种滑块统一用普通把手） */
+    /* 把手：主题色圆角块 + 浅边，保证在蓝色进度上也能看清 */
     acb = CreateSolidBrush(ThAccent());
     SelectObject(hdc, acb);
     edge = CreatePen(PS_SOLID, 1, ThSliderEdge());
@@ -6196,6 +6230,46 @@ static void CacheCleanRun(int scope, int types, int doDelete,
     *pBytes = bytes;
 }
 
+/* 递归删除 dir 下的全部文件与子目录（dir 本身保留，由调用方决定是否移除空目录）。
+ * 只读文件先去只读属性；被占用的文件跳过不阻塞整体。dir 末尾需带反斜杠 */
+static void RemoveDirTree(const wchar_t *dir)
+{
+    wchar_t pat[MAX_PATH], full[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    if (wcslen(dir) >= MAX_PATH - 3) return;
+    swprintf(pat, MAX_PATH, L"%s*", dir);
+    h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        swprintf(full, MAX_PATH, L"%s%s", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            wchar_t sub[MAX_PATH];
+            swprintf(sub, MAX_PATH, L"%s\\", full);
+            RemoveDirTree(sub);
+            RemoveDirectoryW(full);
+        } else {
+            SetFileAttributesW(full, FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(full);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+/* 清空整个缓存目录（含 podcasts\radio_rec\ 子目录），并尝试移除空目录本身。
+ * 恢复出厂设置用：把缓存痕迹一并抹掉 */
+static void WipeCacheDir(void)
+{
+    wchar_t dir[MAX_PATH];
+    int n;
+    CacheDir(dir, MAX_PATH);
+    RemoveDirTree(dir);
+    n = (int)wcslen(dir);
+    while (n > 0 && dir[n - 1] == L'\\') dir[--n] = 0;
+    RemoveDirectoryW(dir);   /* 空则移除；自定义非空目录失败也无害 */
+}
+
 static LastEp* LastEpFind(unsigned int hash){
     int i;
     for (i = 0; i < g_lastEpCount; i++)
@@ -9331,6 +9405,20 @@ static void EnsureMF(void)
     InterlockedExchange(&g_mfInited, 2);
 }
 
+/* 音频线程回调：取本块 PCM 峰值（转成 0..100）供音量条底部电平条使用。
+ * 只写一个 32 位整数，不分配、不加锁，符合 PCM 旁路“不做阻塞操作”的约定 */
+static void PbPcmMeter(void *user, const short *pcm, int frames, int channels, int rate)
+{
+    int i, n, peak = 0;
+    (void)user; (void)rate;
+    n = frames * channels;
+    for (i = 0; i < n; i++) {
+        int v = pcm[i] < 0 ? -(int)pcm[i] : (int)pcm[i];
+        if (v > peak) peak = v;
+    }
+    InterlockedExchange(&g_pcmPeak, (LONG)(peak * 100 / 32768));
+}
+
 static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
 {
     PbPlayer *p, *old;
@@ -9369,6 +9457,7 @@ static void PlayerPlayFile(const wchar_t *path, const wchar_t *title)
         StreamCache *pendSc = g_pendingSc;
         g_pendingSc = NULL;
         PbSetStreamCache(p, pendSc);   /* 边下边播会话（普通播放为 NULL） */
+        PbSetPcmSink(p, PbPcmMeter, NULL);   /* 音量条电平指示 */
         g_pbPlayer = p;                /* 先挂上再 Open：首个事件不会因身份比对被丢 */
         PbSetVolume(p, (int)SendMessageW(g_sldVol, TBM_GETPOS, 0, 0));
         PbSetMute(p, g_muted ? 1 : 0);
@@ -10447,6 +10536,30 @@ static int FirewallRuleEnsure(void)
         CloseHandle(sei.hProcess);
     }
     return FirewallRuleExists();
+}
+
+/* 删除 LiteTune Phone 入站防火墙规则（提权，弹 UAC）。
+ * 返回 1=规则已不存在（删除成功或本就没有），0=仍存在或执行被取消 */
+static int FirewallRuleDelete(void)
+{
+    wchar_t params[512];
+    SHELLEXECUTEINFOW sei;
+    if (!FirewallRuleExists()) return 1;   /* 本就没有，无需操作 */
+    swprintf(params, 512,
+        L"/c netsh advfirewall firewall delete rule name=\"LiteTune Phone\" >nul 2>&1");
+    ZeroMemory(&sei, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = L"cmd.exe";
+    sei.lpParameters = params;
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) return 0;   /* 用户拒绝 UAC 等 */
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
+        CloseHandle(sei.hProcess);
+    }
+    return !FirewallRuleExists();
 }
 
 static int PhoneServerStart(void)
@@ -12704,6 +12817,8 @@ static void AfterCacheClean(void)
 /* ---- 清理缓存对话框 ---- */
 #define CL_RADIO_BASE 3400
 #define CL_CHK_BASE   3410
+#define CL_BTN_DELFW  3420
+#define CL_BTN_FACTORY 3421
 
 static HWND g_clDlg = NULL;
 static int  g_clScope = 0, g_clTypes = CL_ALL;
@@ -12728,7 +12843,8 @@ static void ClDrawItem(const DRAWITEMSTRUCT *di)
     wchar_t txt[64];
     HFONT of;
     GetWindowTextW(di->hwndItem, txt, 64);
-    if (di->CtlID == IDOK || di->CtlID == IDCANCEL) {
+    if (di->CtlID == IDOK || di->CtlID == IDCANCEL ||
+        di->CtlID == CL_BTN_DELFW || di->CtlID == CL_BTN_FACTORY) {
         int pressed = (di->itemState & ODS_SELECTED) != 0;
         FillRectColor(di->hDC, &rc, pressed ? ThBtnPressed() : ThPanel());
         DrawEdge(di->hDC, &rc, pressed ? EDGE_SUNKEN : EDGE_RAISED, BF_RECT);
@@ -12785,6 +12901,33 @@ static void ClDrawItem(const DRAWITEMSTRUCT *di)
     }
 }
 
+/* 恢复出厂设置：删配置（feeds.ini + 内嵌尾部）、清缓存、删防火墙规则，然后退出。
+ * 退出时不写配置/电台历史（g_factoryReset 标志），用户删 exe 即无痕卸载 */
+static void FactoryReset(HWND dlg)
+{
+    wchar_t ini[MAX_PATH];
+    if (MessageBoxTh(dlg, tr(TR_CLN_FACTORY_ASK), tr(TR_CLN_FACTORY),
+                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    /* 先停播放/录音/手机服务，释放文件与端口占用 */
+    if (g_downloading) CancelCurrentDownload();
+    PlayerStop();
+    RadioRecStop();
+    PhoneServerStop();
+    g_factoryReset = 1;
+    g_skipSave = 1;   /* 双保险：退出时 SaveConfig 内部也会判这个 */
+    /* 1) 配置：外挂 feeds.ini 与内嵌尾部都删，确保下次启动是干净首启 */
+    CfgExternalPath(ini, MAX_PATH);
+    DeleteFileW(ini);
+    CfgStripTail();
+    /* 2) 缓存：整目录清空 */
+    WipeCacheDir();
+    /* 3) 防火墙规则：尽力删（用户拒 UAC 则残留，不阻断退出） */
+    FirewallRuleDelete();
+    /* 关闭对话框，走主窗口正常退出收尾（托盘/线程清理），但跳过保存 */
+    DestroyWindow(dlg);
+    PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+}
+
 static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -12810,6 +12953,13 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             280, 222, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
+        /* 系统痕迹清理：删防火墙规则 / 恢复出厂设置（与缓存清理同框，体现"清理痕迹"用途） */
+        CreateWindowExW(0, L"BUTTON", tr(TR_CLN_DEL_FW),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            24, 262, 160, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_DELFW, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", tr(TR_CLN_FACTORY),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            196, 262, 160, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_FACTORY, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -12835,6 +12985,18 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             DestroyWindow(hwnd);
         } else if (id == IDCANCEL) {
             DestroyWindow(hwnd);
+        } else if (id == CL_BTN_DELFW) {
+            if (MessageBoxTh(hwnd, tr(TR_CLN_FW_ASK), tr(TR_CLN_DEL_FW),
+                             MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                if (FirewallRuleDelete())
+                    MessageBoxTh(hwnd, tr(TR_CLN_FW_OK), tr(TR_CLN_DEL_FW),
+                                 MB_OK | MB_ICONINFORMATION);
+                else
+                    MessageBoxTh(hwnd, tr(TR_CLN_FW_NOOP), tr(TR_CLN_DEL_FW),
+                                 MB_OK | MB_ICONWARNING);
+            }
+        } else if (id == CL_BTN_FACTORY) {
+            FactoryReset(hwnd);
         }
         return 0;
     }
@@ -12871,7 +13033,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 /* scope: 0=失效播客 1=现有播客 2=全部；types 为 CL_* 组合 */
 static void ShowCleanCacheDialog(int scope, int types)
 {
-    int w = 380, h = 296;
+    int w = 380, h = 330;
 
     if (g_clDlg && IsWindow(g_clDlg)) { SetForegroundWindow(g_clDlg); return; }
     RegDlgClass(L"LTCleanCache", CleanDlgProc);
@@ -16288,14 +16450,19 @@ static void MoveCacheFiles(const wchar_t *oldDir, const wchar_t *newDir)
     }
 }
 
+static void DoSystemShutdown(void);
+static void CancelShutdownRequest(void);
+
 /* 启动/取消定时关机：minutes>0 设定，0 取消；倒计时显示在窗口标题栏 */
 static void SetShutdownTimer(int minutes)
 {
     if (minutes > 0) {
+        if (g_shutIssued) CancelShutdownRequest();   /* 已发出关机请求：先撤销再重设 */
         g_shutdownAt = (long long)time(NULL) + minutes * 60;
         SetTimer(g_hwnd, 3, 1000, NULL);
         SetStatusTemp(tr(TR_SHUT_SET));
     } else {
+        if (g_shutIssued) CancelShutdownRequest();
         g_shutdownAt = 0;
         KillTimer(g_hwnd, 3);
         SetStatusTemp(tr(TR_SHUT_CANCELED));
@@ -16303,19 +16470,19 @@ static void SetShutdownTimer(int minutes)
     UpdateWindowTitle();
 }
 
-/* 到点执行关机：调用系统自带 shutdown.exe（/s 关机 /t 15 倒计时 /f 强制关闭应用）。
+/* 到点执行关机：调用系统自带 shutdown.exe（/s 关机 /t 60 倒计时 /f 强制关闭应用）。
  * 不直接调用 AdjustTokenPrivileges/InitiateSystemShutdownExW/ExitWindowsEx 等
  * 提权关机 API——这些符号在导入表里与木马特征重合，容易被杀毒软件启发式误报。
- * shutdown.exe 是系统组件、自带倒计时 UI，15 秒内可运行 shutdown /a 取消。 */
+ * 发出请求后进入 60 秒宽限期：本程序继续在标题栏倒计时，期间可从菜单或手机
+ * 遥控页取消（内部执行 shutdown /a），而不是只剩系统自带的 15 秒提示。 */
+#define SHUT_GRACE_SEC 60
 static void DoSystemShutdown(void)
 {
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    wchar_t cmd[] = L"shutdown.exe /s /t 15 /f /c \"LiteTune 定时关机\"";
+    wchar_t cmd[128];
 
-    g_shutdownAt = 0;
-    KillTimer(g_hwnd, 3);
-    UpdateWindowTitle();
+    swprintf(cmd, 128, L"shutdown.exe /s /t %d /f /c \"LiteTune 定时关机\"", SHUT_GRACE_SEC);
 
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
@@ -16324,10 +16491,35 @@ static void DoSystemShutdown(void)
     if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        g_shutIssued = 1;
+        g_shutdownAt = (long long)time(NULL) + SHUT_GRACE_SEC;
+        SetTimer(g_hwnd, 3, 1000, NULL);
         SetStatusTemp(tr(TR_SHUTTING_DOWN));
     } else {
+        g_shutIssued = 0;
+        g_shutdownAt = 0;
+        KillTimer(g_hwnd, 3);
         SetStatusTemp(tr(TR_SHUT_DENIED));
     }
+    UpdateWindowTitle();
+}
+
+/* 撤销已发出的关机请求（shutdown /a） */
+static void CancelShutdownRequest(void)
+{
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    wchar_t cmd[] = L"shutdown.exe /a";
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    g_shutIssued = 0;
 }
 
 /* 设置按钮（原目录按钮）：缓存目录 3 项 + 夜间模式 + 语言 + 定时关机 + 字号 + 关于 */
@@ -20302,7 +20494,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             /* 定时关机倒计时：每秒刷新标题栏，到点执行关机 */
             if (g_shutdownAt > 0) {
                 if ((long long)time(NULL) >= g_shutdownAt) {
-                    DoSystemShutdown();
+                    if (g_shutIssued) {
+                        /* 宽限期结束，系统即将关机：收掉自己的倒计时 */
+                        g_shutIssued = 0;
+                        g_shutdownAt = 0;
+                        KillTimer(hwnd, 3);
+                        UpdateWindowTitle();
+                    } else {
+                        DoSystemShutdown();
+                    }
                 } else {
                     UpdateWindowTitle();
                 }
@@ -20374,6 +20574,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         /* 简介区关闭时不要再同步它的滚条：SyncScrollBar 会按内容重新
          * ShowWindow，把已隐藏的条弹回旧位置，看起来像一条残留 */
         SyncDescScrollBar();
+        /* 音量条电平：取走音频线程写的峰值，回落时每 100ms 衰减 1/4，
+         * 只在显示值变化时重绘，静音/暂停后自然归零 */
+        {
+            int pk = (int)InterlockedExchange(&g_pcmPeak, 0);
+            if (pk > g_meterLevel) g_meterLevel = pk;
+            else g_meterLevel = g_meterLevel * 3 / 4;
+            if (g_meterLevel < 2) g_meterLevel = 0;
+            if (g_meterLevel != g_meterShown) {
+                g_meterShown = g_meterLevel;
+                if (g_sldVol) InvalidateRect(g_sldVol, NULL, FALSE);
+            }
+        }
         if (g_playState == 1 && !g_seeking && g_pbHasPlayer) {
             long long pos = PlayerGet100ns(0);
             long long dur = PlayerGet100ns(1);
@@ -20932,8 +21144,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         DeleteCriticalSection(&g_nowCs);
         /* g_dlCs 不显式删除：播放下载线程可能仍在其等待循环中，
          * 进程终止即回收，删除反而有进入已释放 CS 的崩溃风险 */
-        SaveConfig();   /* 退出时统一写盘：排序/列宽/音量/字号/窗口尺寸/订阅顺序 */
-        SaveRadioHistAll();   /* radio hist 全量写回（电台删除等场景要同步） */
+        if (!g_factoryReset) {
+            SaveConfig();   /* 退出时统一写盘：排序/列宽/音量/字号/窗口尺寸/订阅顺序 */
+            SaveRadioHistAll();   /* radio hist 全量写回（电台删除等场景要同步） */
+        }
         {
             PbPlayer *old = (PbPlayer*)g_pbPlayer;
             g_pbPlayer = NULL;
