@@ -1382,6 +1382,7 @@ enum {
     TR_FEED_FAIL_TITLE, TR_FEED_FAIL_SUB, TR_STALE_SUB,
     TR_M_IMPORT, TR_M_EXPORT, TR_M_EXP_OPML, TR_M_EXP_INI,
     TR_IMP_TITLE, TR_EXP_OPML_CAP, TR_EXP_INI_CAP, TR_EXP_DONE, TR_EXP_FAIL,
+    TR_M_EXP_M3U, TR_EXP_M3U_CAP, TR_IMP_M3U_OK_FMT, TR_IMP_M3U_NONE, TR_M3U_EMPTY,
     TR_IMP_INI_Q, TR_IMP_INI_DONE, TR_IMP_WRITE_FAIL,
     TR_IMP_OPML_OK_FMT, TR_IMP_OPML_NONE, TR_IMP_UNKNOWN, TR_IMP_FAIL,
     TR_CFGMODE_CAP, TR_CFGMODE_BODY, TR_CFGMODE_DELINI_Q,
@@ -1519,6 +1520,8 @@ static const wchar_t *tr(int id)
         L"导入...", L"导出", L"OPML 订阅列表", L"配置文件 (feeds.ini)",
         L"导入", L"导出 OPML", L"导出配置",
         L"已导出", L"无法写入文件",
+        L"电台列表 (m3u)", L"导出电台列表", L"已从 m3u 导入 %d 个电台",
+        L"m3u 中没有可新增的电台（可能都已存在）", L"没有可导出的电台",
         L"导入配置将覆盖当前的订阅与全部设置，重启 LiteTune 后生效。\r\n是否继续？",
         L"配置导入成功，重新打开 LiteTune 后生效。\r\n程序现在将退出。",
         L"写入配置失败（exe 被占用或只读？）",
@@ -1688,6 +1691,8 @@ static const wchar_t *tr(int id)
         L"Import...", L"Export", L"OPML feed list", L"Configuration (feeds.ini)",
         L"Import", L"Export OPML", L"Export Configuration",
         L"Exported", L"Cannot write the file",
+        L"Radio list (m3u)", L"Export radio list", L"Imported %d radio station(s) from m3u",
+        L"No new radio stations in the m3u file (maybe already added)", L"No radio stations to export",
         L"Importing a configuration replaces ALL feeds and settings. "
             L"It takes effect after restarting LiteTune.\r\nContinue?",
         L"Configuration imported. It takes effect the next time you start "
@@ -16850,6 +16855,85 @@ static void DoExportIni(void)
     free(cfg);
 }
 
+/* 导出电台列表为标准 m3u（UTF-8，`#EXTINF` 带台名 + 流地址），
+ * 可被 VLC / foobar2000 / 其它播放器直接打开 */
+static void DoExportM3u(void)
+{
+    static const wchar_t *FILTER =
+        L"Playlist (*.m3u)\0*.m3u\0All Files (*.*)\0*.*\0";
+    wchar_t path[MAX_PATH];
+    FILE *f;
+    int i;
+
+    if (g_radioCount <= 0) {
+        SetStatusTemp(tr(TR_M3U_EMPTY));
+        return;
+    }
+    if (!FileDlg(g_hwnd, 1, tr(TR_EXP_M3U_CAP), FILTER, L"m3u", path, MAX_PATH)) return;
+    f = _wfsopen(path, L"wb", _SH_DENYNO);
+    if (!f) {
+        MessageBoxTh(g_hwnd, tr(TR_EXP_FAIL), L"LiteTune", MB_OK | MB_ICONERROR);
+        return;
+    }
+    fputs("#EXTM3U\n", f);
+    for (i = 0; i < g_radioCount; i++) {
+        char *nm = WToU8(g_radios[i].name);
+        char *u  = WToU8(g_radios[i].url);
+        if (u) fprintf(f, "#EXTINF:-1,%s\n%s\n", nm ? nm : "", u);
+        free(nm);
+        free(u);
+    }
+    fclose(f);
+    SetStatusTemp(tr(TR_EXP_DONE));
+}
+
+/* 解析 m3u / m3u8 文本并加入电台：认 `#EXTINF` 后的台名，只收 http(s) 流地址，
+ * 本地文件路径与其它指令行直接跳过。返回新增台数 */
+static int ImportM3uText(char *buf)
+{
+    int added = 0;
+    char *p = buf;
+    char title[512] = {0};
+
+    while (p && *p) {
+        char *nl = strchr(p, '\n');
+        char *line = p;
+        size_t len;
+
+        if (nl) *nl = 0;
+        len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' ||
+                           line[len - 1] == '\t'))
+            line[--len] = 0;
+        while (*line == ' ' || *line == '\t') line++;
+
+        if (!*line) {
+            /* 空行：保留上一个 #EXTINF 的台名 */
+        } else if (_strnicmp(line, "#EXTM3U", 7) == 0 || line[0] == '#') {
+            if (_strnicmp(line, "#EXTINF:", 8) == 0) {
+                char *comma = strchr(line, ',');
+                title[0] = 0;
+                if (comma) {
+                    strncpy(title, comma + 1, sizeof(title) - 1);
+                    title[sizeof(title) - 1] = 0;
+                }
+            }
+        } else if (_strnicmp(line, "http://", 7) == 0 ||
+                   _strnicmp(line, "https://", 8) == 0) {
+            wchar_t *w  = U8ToW(line);
+            wchar_t *wt = title[0] ? U8ToW(title) : NULL;
+            if (w && AddRadio(wt, w) >= 0) added++;
+            free(w);
+            free(wt);
+            title[0] = 0;
+        } else {
+            title[0] = 0;   /* 未识别行（本地路径等）：丢弃，避免串到下一行 */
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    return added;
+}
+
 /* 导入配置时剔除 cachedir 行：配置搬到新机器后，旧机器的缓存目录通常不可写 */
 static char *StripCachedir(const char *src, DWORD srcLen, DWORD *outLen)
 {
@@ -16889,8 +16973,9 @@ static void ImportFileAt(const wchar_t *path);
 static void DoImport(void)
 {
     static const wchar_t *FILTER =
-        L"Supported files (*.opml;*.ini)\0*.opml;*.ini\0"
+        L"Supported files (*.opml;*.ini;*.m3u;*.m3u8)\0*.opml;*.ini;*.m3u;*.m3u8\0"
         L"OPML (*.opml)\0*.opml\0Configuration (*.ini)\0*.ini\0"
+        L"Radio playlist (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0"
         L"All Files (*.*)\0*.*\0";
     wchar_t path[MAX_PATH];
 
@@ -16904,10 +16989,29 @@ static void ImportFileAt(const wchar_t *path)
 {
     DWORD len = 0;
     char *buf;
+    const wchar_t *ext;
 
     buf = ReadFileAll(path, &len);
     if (!buf) {
         MessageBoxTh(g_hwnd, tr(TR_IMP_FAIL), L"LiteTune", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    /* 电台播放列表：按扩展名识别，与播客 OPML / 配置 ini 分流 */
+    ext = wcsrchr(path, L'.');
+    if (ext && (_wcsicmp(ext, L".m3u") == 0 || _wcsicmp(ext, L".m3u8") == 0)) {
+        int added = ImportM3uText(buf);
+        free(buf);
+        if (added > 0) {
+            wchar_t msg[96];
+            swprintf(msg, 96, tr(TR_IMP_M3U_OK_FMT), added);
+            MessageBoxTh(g_hwnd, msg, tr(TR_IMP_TITLE), MB_OK | MB_ICONINFORMATION);
+            if (g_activeTab == 1) FillRadioList();   /* 已在电台页：直接重建 */
+            else SwitchTab(1);
+        } else {
+            MessageBoxTh(g_hwnd, tr(TR_IMP_M3U_NONE), tr(TR_IMP_TITLE),
+                        MB_OK | MB_ICONINFORMATION);
+        }
         return;
     }
 
@@ -17282,6 +17386,7 @@ static void OnSettingsButton(void)
     MenuAdd(menu, 0, 22, tr(TR_M_IMPORT));
     MenuAdd(exp, 0, 23, tr(TR_M_EXP_OPML));
     MenuAdd(exp, 0, 24, tr(TR_M_EXP_INI));
+    MenuAdd(exp, 0, 35, tr(TR_M_EXP_M3U));
     MenuAddPopup(menu, exp, tr(TR_M_EXPORT), 0);
     MenuAddSep(menu);
     MenuAdd(menu, g_darkMode ? MF_CHECKED : 0, 4, tr(TR_M_NIGHT));
@@ -17329,6 +17434,7 @@ static void OnSettingsButton(void)
     }
     if (cmd == 23) { DoExportOpml(); return; }
     if (cmd == 24) { DoExportIni(); return; }
+    if (cmd == 35) { DoExportM3u(); return; }
     if (cmd == 25) { CfgSwitchMode(0); return; }
     if (cmd == 26) { CfgSwitchMode(1); return; }
     if (cmd >= 40 && cmd <= 44) {   /* 自动刷新：关/30/60/120/360 分钟 */
@@ -18187,7 +18293,8 @@ static void HandleDroppedFiles(HDROP hd, int row, POINT ptScreen)
         const wchar_t *ext;
         if (!DragQueryFileW(hd, i, path, MAX_PATH)) continue;
         ext = wcsrchr(path, L'.');
-        if (ext && (_wcsicmp(ext, L".opml") == 0 || _wcsicmp(ext, L".ini") == 0)) {
+        if (ext && (_wcsicmp(ext, L".opml") == 0 || _wcsicmp(ext, L".ini") == 0 ||
+                    _wcsicmp(ext, L".m3u") == 0 || _wcsicmp(ext, L".m3u8") == 0)) {
             ImportFileAt(path);
             if (!IsWindow(g_hwnd)) return;   /* 导入配置会重启退出 */
         } else if (ext && (_wcsicmp(ext, L".vtt") == 0 ||
@@ -18304,7 +18411,8 @@ static int DropKindOf(IDataObject *obj)
             if (!ext) continue;
             if (_wcsicmp(ext, L".vtt") == 0 || _wcsicmp(ext, L".srt") == 0)
                 kind = 1;
-            else if (_wcsicmp(ext, L".opml") == 0 || _wcsicmp(ext, L".ini") == 0)
+            else if (_wcsicmp(ext, L".opml") == 0 || _wcsicmp(ext, L".ini") == 0 ||
+                     _wcsicmp(ext, L".m3u") == 0 || _wcsicmp(ext, L".m3u8") == 0)
                 kind = 2;
         }
         GlobalUnlock(stm.hGlobal);

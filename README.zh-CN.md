@@ -28,6 +28,8 @@
 
 [![SourceForge Downloads](https://img.shields.io/sourceforge/dt/litetune.svg?style=for-the-badge&label=SourceForge%20Downloads&color=FF6600)](https://sourceforge.net/projects/litetune/)
 
+[![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
+
 ![LiteTune 界面：桌面端（暗色主题）与手机遥控网页](screenshot.png)
 
 > 左：桌面端（暗色主题）· 右：手机浏览器打开的「手机出声 / 遥控」网页
@@ -39,7 +41,17 @@
 
 https://github.com/user-attachments/assets/e0595a50-6e5e-40c9-91ec-232fd2d9ec43
 
+## 安装
 
+从 [Releases](https://github.com/EARTH-CODE-42/LiteTune/releases/latest) 下载 `LiteTune.exe` 直接双击运行 —— 免安装、无第三方 DLL、不写注册表。也可从 [SourceForge](https://sourceforge.net/projects/litetune/) 或 [AlternativeTo](https://alternativeto.net/software/litetune/about/) 获取。
+
+或用 Windows 包管理器一行装好（清单已[并入 winget-pkgs](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)）：
+
+```powershell
+winget install --id Lincos.LiteTune -e
+```
+
+> **用 winget 升级前注意**：若配置是**内嵌在 exe 尾部**的单文件模式，winget 升级会整体替换这个便携 exe，内嵌的订阅也随之丢失。请先切到外挂 `feeds.ini` 模式（设置 → 配置存储），或导出一份配置备份再升级。
 
 ## 功能
 
@@ -70,8 +82,9 @@ https://github.com/user-attachments/assets/e0595a50-6e5e-40c9-91ec-232fd2d9ec43
 - **新剧集提示音**：刷新发现新剧集时播放提示音，托盘图标同步显示数量角标；设置菜单可关
 - **每播客刷新间隔**：播客右键可为单个订阅单独设置刷新间隔（跟随全局 / 关 / 30–360 分钟）
 - 右键可复制剧集音频地址 / 订阅源地址到剪贴板
-- **拖放导入**：把 `.opml` / `.ini` 拖进主窗口即可导入订阅或完整配置（配置需重启生效）；把字幕文件拖到某一集上即绑定该集字幕
+- **拖放导入**：把 `.opml` / `.ini` / `.m3u` 拖进主窗口即可导入订阅、完整配置或电台（配置需重启生效）；把字幕文件拖到某一集上即绑定该集字幕
 - 订阅导入 / 导出：导出 OPML 订阅列表（与其它播客应用互通）；导入 / 导出完整配置（.ini），备份、换机一键恢复
+- **电台播放列表（m3u）**：把电台列表导出为标准 `.m3u` 播放列表（VLC / foobar2000 可直接打开），也可用「导入…」批量导入电台（台名取自 `#EXTINF`，重复台自动跳过）
 - **播客搜索**：在「添加订阅」框里输入关键词（不带 `://` 的普通文字），回车或点「确定」按钮即从 iTunes 查找，结果列表里单击即把 RSS 地址填回输入框（再按一次回车直接添加），双击也可一键添加
 - **网络电台**：添加任意 Icecast / Shoutcast / HTTP 流地址，与播客库并存；MP3、AAC、HE-AAC、OGG Vorbis 自动识别
 - **ICY 元数据**：读取 `icy-name`、`icy-description`、`icy-genre`、`icy-br`（码率）、`icy-sr`（采样率）、`icy-url`（电台主页）；台名未知时自动从流里获取

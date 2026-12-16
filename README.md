@@ -27,6 +27,8 @@ English | [简体中文](README.zh-CN.md)
 [![LiteTune on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-dark.svg)](https://alternativeto.net/software/litetune/about/?utm_source=badge&utm_medium=referral)
 [![SourceForge Downloads](https://img.shields.io/sourceforge/dt/litetune.svg?style=for-the-badge&label=SourceForge%20Downloads&color=FF6600)](https://sourceforge.net/projects/litetune/)
 
+[![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
+
 ![LiteTune interface: desktop (dark theme) and phone remote web page](screenshot.png)
 
 > Left: desktop (dark theme) · Right: the phone remote page opened in a mobile browser
@@ -36,6 +38,18 @@ English | [简体中文](README.zh-CN.md)
 Portable setup, phone remote and offline caching in action:
 
 https://github.com/user-attachments/assets/e0595a50-6e5e-40c9-91ec-232fd2d9ec43
+
+## Install
+
+Grab `LiteTune.exe` from [Releases](https://github.com/EARTH-CODE-42/LiteTune/releases/latest) and run it — no installer, no DLLs, no registry writes. Also available on [SourceForge](https://sourceforge.net/projects/litetune/) and [AlternativeTo](https://alternativeto.net/software/litetune/about/).
+
+Or through Windows Package Manager (manifest [merged into winget-pkgs](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)):
+
+```powershell
+winget install --id Lincos.LiteTune -e
+```
+
+> **Upgrading with winget**: if your config is *embedded in the exe*, a winget upgrade replaces the portable executable and takes the embedded subscriptions with it. Switch to the external `feeds.ini` mode (Settings → Config Storage) or export a config backup before upgrading.
 
 ## Features
 
@@ -66,8 +80,9 @@ https://github.com/user-attachments/assets/e0595a50-6e5e-40c9-91ec-232fd2d9ec43
 - **New-episode sound**: a chime plays when a refresh finds new episodes, and the tray icon gets a numeric badge; can be turned off in the Settings menu
 - **Per-feed refresh interval**: a podcast's right-click menu can override the global auto-refresh interval (follow global / off / 30–360 min)
 - Right-click copies the episode audio URL / feed URL to the clipboard
-- **Drag & drop**: drop an `.opml` / `.ini` onto the window to import subscriptions or a full config (the config takes effect after a restart); drop a subtitle file onto an episode row to bind it
+- **Drag & drop**: drop an `.opml` / `.ini` / `.m3u` onto the window to import subscriptions, a full config, or radio stations (the config takes effect after a restart); drop a subtitle file onto an episode row to bind it
 - Import / export: export the subscription list as OPML (interoperates with other podcast apps); import / export the full config (.ini) for backup and migration
+- **Radio playlists (m3u)**: export the radio list as a standard `.m3u` playlist that opens in VLC / foobar2000, or import one through the Import menu (radio names come from `#EXTINF`, duplicates are skipped)
 - **Podcast search**: type a keyword (plain text, no `://`) in the "Add Subscription" box and press Enter or hit OK — results from iTunes appear below. A single click fills the RSS URL back into the edit box (press Enter again to add); a double-click adds it immediately
 - **Internet radio**: add any Icecast / Shoutcast / HTTP stream URL, play it alongside your podcast library; MP3, AAC, HE-AAC and OGG Vorbis auto-detected
 - **ICY metadata**: reads `icy-name`, `icy-description`, `icy-genre`, `icy-br` (bitrate), `icy-sr` (sample rate) and `icy-url` (station homepage); station name is auto-fetched from the stream when not known
