@@ -424,12 +424,11 @@ static HBRUSH   g_whiteBrush = NULL;
 static HWND     g_sldSeek, g_stTime;
 static HWND     g_btnPrev, g_btnPlay, g_btnNext, g_btnStop, g_btnMute;
 static HWND     g_sldVol, g_stVol, g_stFormat;
-/* 音量条底部 2px 电平指示：音频线程只写本周期峰值（0..100），
+/* 音量条下方 4px 电平指示：音频线程只写本周期峰值（0..100），
  * UI 线程在 100ms 定时器里取走并做衰减，避免电平条闪成碎条 */
 static volatile LONG g_pcmPeak = 0;
 static int      g_meterLevel = 0;    /* 平滑后的显示值 */
 static int      g_meterShown = -1;   /* 上次重绘的值，相等就不重绘 */
-static RECT     g_meterRect;         /* 电平条在父窗口里的位置（布局时写入，父窗口自绘） */
 static HWND     g_listPod, g_listEp, g_editDesc;
 static HWND     g_editFilter;      /* 剧集标题即时过滤框 */
 static RECT     g_rcFilterFrame;   /* 过滤框外圈 1px 细边（父窗口绘制） */
@@ -1497,7 +1496,7 @@ static const wchar_t *tr(int id)
             L"目录已切换，新下载会直接存到新文件夹；旧缓存仍在原位置，可手动移走。",
         L"上一曲", L"播放", L"暂停", L"下一曲", L"随机下一曲",
         L"上一首", L"播放 / 暂停", L"下一首", L"停止", L"静音",
-        L"添加播客", L"设置", L"倍速",
+        L"添加播客", L"设置", L"点击选择播放速度",
         L"顺序播放", L"随机播放", L"单曲循环", L"一次性播放",
         L"手机播放/遥控",
         L"手机服务启动失败（端口被占用？）",
@@ -1508,7 +1507,7 @@ static const wchar_t *tr(int id)
             L"dir=in action=allow program=\"本程序完整路径\" enable=yes profile=any\r\n\r\n"
             L"另外，手机要连页面上标注 WiFi/以太网 的地址；复制到别的电脑运行时，"
             L"那台电脑也会重新询问一次防火墙权限。",
-        L"倍速已切换",
+        L"倍速 %s",
         L"只显示已缓存",
         L"批量缓存 %d/%d…", L"批量缓存完成（成功 %d/%d 集）",
         L"请先选择要缓存的剧集（Ctrl+点击）", L"批量缓存进行中",
@@ -1664,7 +1663,7 @@ static const wchar_t *tr(int id)
             L"The old cache remains in the old folder and can be moved manually.",
         L"Previous", L"Play", L"Pause", L"Next", L"Random next",
         L"Previous", L"Play / Pause", L"Next", L"Stop", L"Mute",
-        L"Add podcast", L"Settings", L"Speed",
+        L"Add podcast", L"Settings", L"Choose playback speed",
         L"Sequential", L"Shuffle", L"Repeat one", L"Play once",
         L"Phone Speaker/Remote",
         L"Failed to start phone service (port in use?)",
@@ -1679,7 +1678,7 @@ static const wchar_t *tr(int id)
             L"Also: on the phone use the address labelled WiFi/Ethernet. "
             L"Copying the program to another PC means that PC will ask for "
             L"firewall permission again.",
-        L"Playback speed changed",
+        L"Speed %s",
         L"Show cached only",
         L"Batch caching %d/%d...", L"Batch cache done (%d/%d ok)",
         L"Select episodes first (Ctrl+click)", L"Batch cache in progress",
@@ -1812,7 +1811,7 @@ static char* WToU8(const wchar_t *w);           /* 前置声明，SaveConfig 保
 static long long PlayerGet100ns(int wantDur);   /* 前置声明，SaveConfig 保存续播位置 */
 static void UpdateThumbbarPlayPause(void);      /* 前置声明，播放/暂停状态切换时更新任务栏缩略图按钮 */
 static void ApplySpeed(void);                   /* 前置声明，播放开始时恢复倍速 */
-static void CycleSpeed(void);                   /* 前置声明，倍速按钮点击 */
+static void ShowSpeedMenu(void);                /* 前置声明，倍速按钮弹出档位列表 */
 
 /* ---- 主题配色（夜间模式） ---- */
 static COLORREF ThWinBg(void)   { return g_darkMode ? RGB(32,32,36)   : GetSysColor(COLOR_BTNFACE); }
@@ -1840,9 +1839,6 @@ static COLORREF ThHeaderText(void)   { return g_darkMode ? RGB(210,210,214) : RG
 /* ---- 自绘滚动条（从 L1385-1386 移来） ---- */
 static COLORREF ThSbThumb(void)      { return g_darkMode ? RGB(104,104,112) : RGB(202,202,208); }
 static COLORREF ThSbArrow(void)      { return g_darkMode ? RGB(175,175,183) : RGB(120,120,128); }
-
-/* ---- 滑块把手浅边（不随主题：蓝色把手在两种背景上都需浅色描边衬托） ---- */
-static COLORREF ThSliderEdge(void)   { return RGB(235,240,248); }
 
 /* ---- 播客列表 ---- */
 static COLORREF ThPodCoverBg(void)   { return g_darkMode ? RGB(24,24,28) : RGB(245,245,245); }
@@ -2607,34 +2603,27 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
 {
     HDC hdc = cd->hdc;
     HWND sld = cd->hdr.hwndFrom;
-    RECT rc = cd->rc, ch, th, tr, pf;
+    RECT rc, ch, tr, pf;
     HBRUSH bg, tb, acb;
-    HPEN edge, oldPen_p;
     HGDIOBJ oldPen, oldBr;
     int pos, cy, barH;
 
+    /* cd->rc 在 trackbar 的自绘通知里只覆盖通道/部件区域，时高时矮，
+     * 电平条要靠它下方留白时会被判成“没有空间”而画不出来。
+     * 统一取整个客户区，背景填充与电平条都按它算 */
+    GetClientRect(sld, &rc);
     bg = CreateSolidBrush(ThWinBg());
     FillRect(hdc, &rc, bg);
     DeleteObject(bg);
 
     SendMessageW(sld, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
-    SendMessageW(sld, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
 
     /* 统一滑槽：以滑道垂直中心固定高度，不依赖控件内部 channel 高度
-     * （channel 过薄时圆角矩形会退化成虚线）。音量条不画把手，加粗成实心条
-     * （仿 xmplay），进度条仍 4px 细条 + 把手 */
+     * （channel 过薄时圆角矩形会退化成虚线）。音量条不画把手、加粗成实心条
+     * （仿 xmplay），进度条去把手后同样按整条轨道换算，自绘与点击定位同一几何 */
     barH = (sld == g_sldVol) ? 8 : 4;
     cy = (ch.top + ch.bottom) / 2;
-    /* 横向范围必须和点击定位的换算一致，否则靠近两端时蓝色末端与鼠标错位：
-     * 音量条没有把手，按整条轨道换算；进度条按把手中心的行程换算 */
-    if (sld == g_sldVol) {
-        tr.left = ch.left; tr.right = ch.right;
-    } else {
-        int tw = th.right - th.left;
-        tr.left = ch.left + tw / 2;
-        tr.right = ch.right - tw / 2;
-        if (tr.right - tr.left < 8) { tr.left = ch.left; tr.right = ch.right; }
-    }
+    tr.left = ch.left; tr.right = ch.right;
     tr.top = cy - barH / 2; tr.bottom = tr.top + barH;
 
     /* 电台：进度条没有时间线含义，改成缓冲槽——蓝色填充=余量，
@@ -2733,23 +2722,51 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
             DeleteObject(acb);
         }
     }
-    /* 电平条不在滑块里画：父窗口按 g_meterRect 自绘（见 WM_PAINT），
-     * 这里只负责音量/进度条本身 */
     SelectObject(hdc, oldBr);
     DeleteObject(tb);
 
-    /* 把手：进度条专用；音量条不画把手，整条就是刻度 */
-    if (sld != g_sldVol) {
-        HGDIOBJ oab;
-        acb = CreateSolidBrush(ThAccent());
-        oab = SelectObject(hdc, acb);
-        edge = CreatePen(PS_SOLID, 1, ThSliderEdge());
-        oldPen_p = SelectObject(hdc, edge);
-        RoundRect(hdc, th.left, th.top, th.right, th.bottom, 3, 3);
-        SelectObject(hdc, oldPen_p);
-        SelectObject(hdc, oab);      /* 先换出再删，选中的对象删不掉会泄漏 GDI 句柄 */
-        DeleteObject(edge);
-        DeleteObject(acb);
+    /* 音量条：紧贴蓝条下方 3px 画 4px 圆头电平指示（同一控件内自绘，
+     * 位置只依赖滑道几何，不再出现“离得远”的空档） */
+    if (sld == g_sldVol) {
+        RECT mr = tr;
+        int mw;
+        mr.top = tr.bottom + 3;
+        mr.bottom = mr.top + 4;
+        if (mr.bottom > rc.bottom) { mr.bottom = rc.bottom; mr.top = mr.bottom - 4; }
+        if (mr.bottom > tr.bottom + 1 && mr.right > mr.left) {
+            mw = (int)((long long)(mr.right - mr.left) * g_meterLevel / 100);
+            if (mw > 4) {
+                HBRUSH mb = CreateSolidBrush(ThBlue());
+                HGDIOBJ ob = SelectObject(hdc, mb);
+                HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+                RoundRect(hdc, mr.left, mr.top, mr.left + mw, mr.bottom, 4, 4);
+                SelectObject(hdc, op);
+                SelectObject(hdc, ob);
+                DeleteObject(mb);
+            }
+        }
+    } else if (g_radioPlayIdx < 0) {
+        /* 播放位置：6px 小圆点。不再画原生大把手——大滑块会挡住蓝色缓冲段；
+         * 电台的进度条是缓冲槽，没有位置语义，只画槽 */
+        int mn = (int)SendMessageW(sld, TBM_GETRANGEMIN, 0, 0);
+        int mx = (int)SendMessageW(sld, TBM_GETRANGEMAX, 0, 0);
+        int pm = (int)SendMessageW(sld, TBM_GETPOS, 0, 0);
+        int span = mx - mn;
+        int x;
+        HBRUSH db;
+        HGDIOBJ ob;
+        if (pm < mn) pm = mn;
+        x = (span > 0)
+            ? tr.left + (int)((long long)(tr.right - tr.left) * (pm - mn) / span)
+            : tr.left;
+        if (x < tr.left) x = tr.left;
+        if (x > tr.right) x = tr.right;
+        db = CreateSolidBrush(ThText());
+        ob = SelectObject(hdc, db);
+        SelectObject(hdc, GetStockObject(NULL_PEN));
+        RoundRect(hdc, x - 3, cy - 3, x + 3, cy + 3, 3, 3);
+        SelectObject(hdc, ob);
+        DeleteObject(db);
     }
 
     SelectObject(hdc, oldPen);
@@ -9601,11 +9618,11 @@ static void ApplySpeed(void)
     if (g_pbPlayer) PbSetRate((PbPlayer*)g_pbPlayer, g_speed);
 }
 
-/* 倍速按钮显示文本，如 "1.0x" */
-static void SpeedText(wchar_t *out, int outMax)
+/* 倍速文本：v 为百分之一（100=1.0x），如 "1.0x" / "1.25x" */
+static void SpeedTextV(int v, wchar_t *out, int outMax)
 {
-    int whole = g_speed / 100;
-    int frac  = g_speed % 100;
+    int whole = v / 100;
+    int frac  = v % 100;
     if (frac == 0)
         swprintf(out, outMax, L"%d.0x", whole);
     else if (frac % 10 == 0)
@@ -9614,17 +9631,25 @@ static void SpeedText(wchar_t *out, int outMax)
         swprintf(out, outMax, L"%d.%02dx", whole, frac);
 }
 
-/* 循环切换倍速：1.0 → 1.25 → 1.5 → 2.0 → 0.75 → 1.0 */
-static void CycleSpeed(void)
+/* 倍速按钮显示文本，如 "1.0x" */
+static void SpeedText(wchar_t *out, int outMax)
 {
-    static const int table[] = { 100, 125, 150, 200, 75 };
-    int i, n = (int)(sizeof(table) / sizeof(table[0]));
-    for (i = 0; i < n; i++)
-        if (table[i] == g_speed) break;
-    g_speed = table[(i + 1) % n];
+    SpeedTextV(g_speed, out, outMax);
+}
+
+/* 设置倍速：桌面档位菜单与手机遥控共用；夹紧 50..300、应用到引擎、
+ * 刷新按钮，并把带值的提示写到状态行 */
+static void SetSpeed(int v)
+{
+    wchar_t t[16], buf[64];
+    if (v < 50) v = 50;
+    if (v > 300) v = 300;
+    g_speed = v;
     ApplySpeed();
     if (g_btnSpeed) InvalidateRect(g_btnSpeed, NULL, TRUE);
-    SetStatusTemp(tr(TR_SPEED_SET));
+    SpeedText(t, 16);
+    swprintf(buf, 64, tr(TR_SPEED_SET), t);
+    SetStatusTemp(buf);
 }
 
 /* ================= 手机播放/遥控 HTTP 服务 ================= */
@@ -14504,10 +14529,10 @@ static POINT g_podDragDown;       /* 按下时光标（屏幕坐标） */
 /* ================= 滑块滚轮修正 ================= */
 /* trackbar 默认滚轮方向是反的（向上滚反而减小），子类化后自己处理 */
 
-/* 点击轨道定位的去重：原生 trackbar 随后还会补发一次 ENDTRACK，
- * 同一位置再定位一次会听出二次停顿 */
-static int   g_sldClickPm = -1;
-static DWORD g_sldClickTick;
+/* 进度条拖动状态：按下时按整条轨道定位一次，拖动中只更新位置与时间标签，
+ * 松手时才提交一次 seek（避免拖一次连续 seek 卡顿） */
+static int g_seekDrag = 0;
+static int g_seekDownPm = -1;
 
 /* 音量条换算：整条轨道 0..100（无把手，与自绘填充同一几何） */
 static void SetVolFromClientX(HWND h, int x)
@@ -14522,6 +14547,29 @@ static void SetVolFromClientX(HWND h, int x)
     else if (x >= right) v = 100;
     else v = (int)(((long long)(x - left) * 100 + (right - left) / 2) / (right - left));
     if (v != g_volume) SetVolumeValue(v);
+}
+
+/* 进度条换算：整条轨道 0..1000（与蓝色缓冲段同一几何，去把手后不再留半宽内缩） */
+static int SeekPosFromClientX(HWND h, int x)
+{
+    RECT ch;
+    int left, right, v;
+    SendMessageW(h, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
+    left = ch.left;
+    right = ch.right;
+    if (right <= left) return (int)SendMessageW(h, TBM_GETPOS, 0, 0);
+    if (x <= left) v = 0;
+    else if (x >= right) v = 1000;
+    else v = (int)(((long long)(x - left) * 1000 + (right - left) / 2) / (right - left));
+    return v;
+}
+
+/* 拖动进度条时同步时间标签（总时长未知就只更新位置标签） */
+static void SeekDragLabel(int pm)
+{
+    if (g_dur100ns > 0)
+        ShowTimeLabel((int)(g_dur100ns / 10000000 * pm / 1000),
+                      (int)(g_dur100ns / 10000000));
 }
 
 static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -14546,29 +14594,44 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (GetCapture() == hwnd) ReleaseCapture();
         return 0;
     }
-    /* 进度条：点击轨道直接跳到该位置（原生只做翻页）。
-     * 定位后按把手中心坐标交给原生处理，后续拖动照旧 */
-    if (msg == WM_LBUTTONDOWN) {
-        int maxPos = 1000;
-        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-        RECT ch, th;
-        int left, right, v;
-        SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
-        SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
-        left  = ch.left + (th.right - th.left) / 2;
-        right = ch.right - (th.right - th.left) / 2;
-        if (right <= left) return CallWindowProcW(old, hwnd, msg, wp, lp);
-        if (x <= left) v = 0;
-        else if (x >= right) v = maxPos;
-        else v = (int)(((long long)(x - left) * maxPos + (right - left) / 2) / (right - left));
+    /* 进度条没有把手：点击与拖动都自己按整条轨道换算（原生只做翻页，
+     * 去把手后原生换算口径也不适用），按下即定位，松手才补一次 seek */
+    if (hwnd == g_sldSeek && msg == WM_LBUTTONDOWN) {
+        int v = SeekPosFromClientX(hwnd, GET_X_LPARAM(lp));
+        SetCapture(hwnd);
+        g_seekDrag = 1;
+        g_seekDownPm = v;
         SendMessageW(hwnd, TBM_SETPOS, TRUE, v);
         if (g_dur100ns > 0) {
+            g_seeking = 1;
+            SeekDragLabel(v);
             PlayerSeekToFrac(v);
-            g_sldClickPm = v;              /* 记下来，原生随后补发的 ENDTRACK 不再重复 seek */
-            g_sldClickTick = GetTickCount();
         }
-        return CallWindowProcW(old, hwnd, msg, wp,
-            MAKELPARAM(left + (right - left) * v / maxPos, y));
+        return 0;
+    }
+    if (hwnd == g_sldSeek && msg == WM_MOUSEMOVE && g_seekDrag && GetCapture() == hwnd) {
+        int v = SeekPosFromClientX(hwnd, GET_X_LPARAM(lp));
+        if (v != (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0)) {
+            SendMessageW(hwnd, TBM_SETPOS, TRUE, v);
+            SeekDragLabel(v);
+        }
+        return 0;
+    }
+    if (hwnd == g_sldSeek && msg == WM_LBUTTONUP) {
+        int v;
+        if (!g_seekDrag) return CallWindowProcW(old, hwnd, msg, wp, lp);
+        v = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+        g_seekDrag = 0;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (v != g_seekDownPm) PlayerSeekToFrac(v);
+        g_seekDownPm = -1;
+        g_seeking = 0;
+        return 0;
+    }
+    if (hwnd == g_sldSeek && msg == WM_CAPTURECHANGED) {
+        g_seekDrag = 0;
+        g_seekDownPm = -1;
+        g_seeking = 0;
     }
     if (msg == WM_MOUSEWHEEL) {
         /* Ctrl+滚轮：调全局字号（普通滚轮才是调滑块） */
@@ -15096,21 +15159,13 @@ static void LayoutControls(HWND hwnd)
     MoveWindow(g_btnNext,     bx, gy, 24, 24, TRUE); bx += 26;
     MoveWindow(g_btnStop,     bx, gy, 24, 24, TRUE); bx += 26;
     MoveWindow(g_btnPlayMode, bx, gy, 24, 24, TRUE); bx += 26;
-    MoveWindow(g_btnSpeed,    bx, gy, 40, 24, TRUE); bx += 42;
+    MoveWindow(g_btnSpeed,    bx, gy, 46, 24, TRUE); bx += 48;
     MoveWindow(g_btnMute,     bx, gy, 24, 24, TRUE); bx += 26;
     /* 音量滑块固定宽 + 数字；格式串右靠齐，占满剩余空间 */
     fmtX = bx + sw + 4 + volW + 8;
-    /* 音量滑块压到 18px，下沿留出 4px 给电平条：电平条由父窗口自绘，
-     * 不再依赖 trackbar 的通道几何（那里画不出来时无从排查） */
-    MoveWindow(g_sldVol,   bx, gy, sw, 18, TRUE);
-    {
-        /* 电平条左右边界取滑块的通道矩形（与蓝条同一几何），否则起点会偏；
-         * 纵向放在滑块下沿之外，避免被滑块子窗口盖住 */
-        RECT ch;
-        SendMessageW(g_sldVol, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
-        if (ch.right <= ch.left) SetRect(&ch, 0, 0, sw, 18);
-        SetRect(&g_meterRect, bx + ch.left, gy + 19, bx + ch.right, gy + 23);
-    }
+    /* 音量滑块 24px：8px 蓝条居中，蓝条下方留出 4px 电平条（滑块内自绘，
+     * 不再由父窗口画——父窗口会被滑块子窗口盖住，中间就空出一段） */
+    MoveWindow(g_sldVol,   bx, gy, sw, 24, TRUE);
     MoveWindow(g_stVol,    bx + sw + 4, gy + 4, volW, 16, TRUE);
     MoveWindow(g_stFormat, fmtX, gy + 4, gx + gw - fmtX, 16, TRUE);
 
@@ -17561,6 +17616,45 @@ static int PopupMenu(HMENU m, HWND hwnd, POINT pt)
     return cmd;
 }
 
+/* 倍速下拉：9 档直选（0.5–3.0x），当前值打勾；手机遥控设进来的非标准倍率
+ * 按数值插进档位表，保证任何情况下都能看到并勾选当前值 */
+static void ShowSpeedMenu(void)
+{
+    static const int base[] = { 50, 75, 100, 125, 150, 175, 200, 250, 300 };
+    int vals[10], n = 0, i, j, custom = 1;
+    HMENU m;
+    RECT wr;
+    POINT pt;
+    wchar_t t[16];
+    int cmd;
+
+    if (!g_btnSpeed || !g_hwnd) return;
+    for (i = 0; i < (int)(sizeof(base) / sizeof(base[0])); i++) {
+        vals[n++] = base[i];
+        if (base[i] == g_speed) custom = 0;
+    }
+    if (custom) {
+        vals[n++] = g_speed;
+        for (i = 1; i < n; i++) {          /* 插入排序，档位表始终升序 */
+            int v = vals[i];
+            for (j = i - 1; j >= 0 && vals[j] > v; j--) vals[j + 1] = vals[j];
+            vals[j + 1] = v;
+        }
+    }
+    m = CreatePopupMenu();
+    if (!m) return;
+    for (i = 0; i < n; i++) {
+        SpeedTextV(vals[i], t, 16);
+        MenuAdd(m, vals[i] == g_speed ? MF_CHECKED : 0, 900 + vals[i], t);
+    }
+    GetWindowRect(g_btnSpeed, &wr);
+    pt.x = wr.left;
+    pt.y = wr.bottom;
+    cmd = PopupMenu(m, g_hwnd, pt);
+    DestroyMenu(m);
+    if (cmd >= 900) SetSpeed(cmd - 900);
+}
+
 /* 自绘菜单项尺寸：行高与浅色系统菜单一致（更紧凑），列宽留足勾选/箭头 */
 static void MenuMeasureItem(HWND owner, MEASUREITEMSTRUCT *mi)
 {
@@ -19556,9 +19650,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 return TRUE;
             }
-            /* 倍速按钮：文字按钮，显示 "1.0x" 等 */
+            /* 倍速按钮：文字按钮 + 右侧 5×3 下拉箭头（提示点开是档位列表） */
             if (di->CtlID == IDC_BTN_SPEED) {
                 RECT rc = di->rcItem;
+                RECT trc;
                 HFONT oldf;
                 wchar_t txt[16];
                 FillRectColor(di->hDC, &rc, ThWinBg());
@@ -19568,11 +19663,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     DrawEdge(di->hDC, &rc, EDGE_RAISED, BF_RECT);
                 SpeedText(txt, 16);
                 SetBkMode(di->hDC, TRANSPARENT);
-                SetTextColor(di->hDC, ThAccent());
+                SetTextColor(di->hDC, ThText());   /* 普通文字色：蓝色在暗底上看不清 */
                 oldf = (HFONT)SelectObject(di->hDC, g_fontSmall);
-                DrawTextW(di->hDC, txt, -1, &rc,
+                trc = rc;
+                trc.left += 2;
+                trc.right -= 9;           /* 右侧留出箭头位置，文字不压箭头 */
+                DrawTextW(di->hDC, txt, -1, &trc,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(di->hDC, oldf);
+                {
+                    POINT v[3];
+                    HBRUSH ab;
+                    HGDIOBJ ob, op;
+                    int cx2 = rc.right - 8, cy2 = (rc.top + rc.bottom) / 2;
+                    v[0].x = cx2 - 3; v[0].y = cy2 - 2;
+                    v[1].x = cx2 + 2; v[1].y = cy2 - 2;
+                    v[2].x = cx2;     v[2].y = cy2 + 1;
+                    ab = CreateSolidBrush(ThText());
+                    ob = SelectObject(di->hDC, ab);
+                    op = SelectObject(di->hDC, GetStockObject(NULL_PEN));
+                    Polygon(di->hDC, v, 3);
+                    SelectObject(di->hDC, op);
+                    SelectObject(di->hDC, ob);
+                    DeleteObject(ab);
+                }
                 return TRUE;
             }
             /* 星形收藏开关：关=灰色镂空星+凸起边，开=黄色实心星+凹陷边
@@ -20072,21 +20186,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 DrawEdge(hdc, &b, EDGE_SUNKEN, BF_RECT);
             }
         }
-        /* 音量电平：滑块下沿一条 4px 圆头指示（父窗口自绘，简单可控） */
-        if (g_meterRect.right > g_meterRect.left) {
-            RECT mr = g_meterRect;
-            int mw = (int)((long long)(mr.right - mr.left) * g_meterLevel / 100);
-            FillRect(hdc, &mr, g_bgBrush ? g_bgBrush : GetSysColorBrush(COLOR_BTNFACE));
-            if (mw > 4) {
-                HBRUSH mb = CreateSolidBrush(ThBlue());
-                HGDIOBJ ob = SelectObject(hdc, mb);
-                HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
-                RoundRect(hdc, mr.left, mr.top, mr.left + mw, mr.bottom, 4, 4);
-                SelectObject(hdc, op);
-                SelectObject(hdc, ob);
-                DeleteObject(mb);
-            }
-        }
+        /* 音量电平：改由音量滑块自己紧贴蓝条绘制（见 DrawSliderTrack），
+         * 父窗口不再画，避免中间被滑块子窗口盖住留出一段空档 */
 
         /* 过滤输入框外圈 1px：让输入框与右侧两个开关在视觉上成组 */
         if (g_editFilter && g_rcFilterFrame.right > g_rcFilterFrame.left) {
@@ -20734,7 +20835,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             else if (id == IDC_BTN_PLAYMODE) CyclePlayMode();
             else if (id == IDC_BTN_DIR) OnSettingsButton();
-            else if (id == IDC_BTN_SPEED) CycleSpeed();
+            else if (id == IDC_BTN_SPEED) ShowSpeedMenu();
             else if (id == IDC_BTN_CACHE) {
                 g_cacheOnly = !g_cacheOnly;   /* 只看已缓存；批量下载在右键菜单 */
                 InvalidateRect(g_btnCache, NULL, TRUE);
@@ -20937,12 +21038,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                   (int)(g_dur100ns / 10000000));
                 }
             } else if (code == TB_ENDTRACK) {
-                int pm = (int)SendMessageW(g_sldSeek, TBM_GETPOS, 0, 0);
-                if (pm == g_sldClickPm && GetTickCount() - g_sldClickTick < 500) {
-                    g_sldClickPm = -1;   /* 刚点轨道已定位过，不重复 seek */
-                } else {
-                    PlayerSeekToFrac(pm);
-                }
+                /* 鼠标拖动由 SliderProc 自己收尾（松手才 seek），这里只剩
+                 * 键盘/滚轮等路径：直接按当前位置定位一次 */
+                PlayerSeekToFrac((int)SendMessageW(g_sldSeek, TBM_GETPOS, 0, 0));
                 g_seeking = 0;
             }
         }
@@ -21054,8 +21152,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_meterLevel < 2) g_meterLevel = 0;
             if (g_meterLevel != g_meterShown) {
                 g_meterShown = g_meterLevel;
-                if (g_meterRect.right > g_meterRect.left)
-                    InvalidateRect(g_hwnd, &g_meterRect, FALSE);
+                if (g_sldVol) InvalidateRect(g_sldVol, NULL, FALSE);
             }
         }
         if (g_playState == 1 && !g_seeking && g_pbHasPlayer) {
@@ -21160,16 +21257,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     /* 手机遥控：倍速（wParam=百分之一，50..300） */
-    case WM_APP_REMOTE_SPEED: {
-        int v = (int)wParam;
-        if (v < 50) v = 50;
-        if (v > 300) v = 300;
-        g_speed = v;
-        ApplySpeed();
-        if (g_btnSpeed) InvalidateRect(g_btnSpeed, NULL, TRUE);
-        SetStatusTemp(tr(TR_SPEED_SET));
+    case WM_APP_REMOTE_SPEED:
+        SetSpeed((int)wParam);
         return 0;
-    }
 
     /* 批量缓存：当前这一集的下载百分比（批量线程 HttpFetch 直接 Post 上来）。
      * head 在取件时已 +1，即当前正在下载的序号；取消/完成后到达的滞留消息直接丢弃 */
