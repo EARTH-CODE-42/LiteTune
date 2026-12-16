@@ -26,8 +26,10 @@ English | [简体中文](README.zh-CN.md)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/EARTH-CODE-42/win32-podcast)
 [![LiteTune on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-dark.svg)](https://alternativeto.net/software/litetune/about/?utm_source=badge&utm_medium=referral)
 [![SourceForge Downloads](https://img.shields.io/sourceforge/dt/litetune.svg?style=for-the-badge&label=SourceForge%20Downloads&color=FF6600)](https://sourceforge.net/projects/litetune/)
+[![GitHub Downloads](https://img.shields.io/github/downloads/EARTH-CODE-42/LiteTune/total.svg?style=for-the-badge&label=GitHub%20Downloads&color=181717)](https://github.com/EARTH-CODE-42/LiteTune/releases)
 
 [![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
+[![Thaiware](https://img.shields.io/badge/Thaiware-listed-blue)](https://www.thaiware.com/software/9748/)
 
 ![LiteTune interface: desktop (dark theme) and phone remote web page](screenshot.png)
 

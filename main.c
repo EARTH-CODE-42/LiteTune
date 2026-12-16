@@ -1352,7 +1352,7 @@ enum {
     TR_F_COPYRIGHT, TR_F_FEEDURL, TR_F_PUBDATE, TR_F_LOCALFILE, TR_F_LINK,
     TR_TIP_PODCAST_FMT, TR_TIP_PUBDATE_FMT, TR_TIP_DUR_FMT,
     TR_CACHE_VIEW_DESC,
-    TR_INPUT_TITLE, TR_OK, TR_CANCEL, TR_IB_OPML,
+    TR_INPUT_TITLE, TR_OK, TR_CANCEL, TR_IB_OPML, TR_IB_M3U,
     TR_DUP_FEED, TR_MAX_FEEDS,
     TR_M_OPEN_CACHE, TR_M_CHANGE_CACHE, TR_M_DEFAULT_CACHE,
     TR_M_CACHE_CLEAN, TR_CC_OFF, TR_CC_DAYS_FMT, TR_CC_SET_FMT,
@@ -1467,7 +1467,7 @@ static const wchar_t *tr(int id)
         L"【已缓存】\r\n本地缓存音频共 %d 个，无需联网即可播放。\r\n\r\n"
             L"缓存内容来自各播客已播放（自动下载）的音频；更改缓存目录请用右上角设置按钮。",
         L"添加播客订阅",
-        L"确定", L"取消", L"从 OPML 文件导入...",
+        L"确定", L"取消", L"从 OPML 文件导入...", L"从 m3u 文件导入...",
         L"该订阅地址已存在", L"订阅数量已达上限",
         L"打开缓存目录", L"更改缓存目录...", L"恢复默认目录",
         L"自动清理缓存", L"关", L"%d 天", L"自动清理缓存：%s",
@@ -1569,7 +1569,7 @@ static const wchar_t *tr(int id)
         L"清理缓存与痕迹", L"失效的播客（已删除订阅）", L"现有播客的缓存", L"全部缓存文件",
         L"音频", L"字幕", L"章节", L"封面", L"订阅信息", L"电台历史",
         L"将删除 %d 个文件，共 %d.%d MB", L"没有可清理的文件",
-        L"删除 LiteTune Phone 防火墙规则", L"恢复出厂设置并退出",
+        L"删除防火墙规则", L"恢复出厂设置并退出",
         L"确定删除 LiteTune Phone 入站防火墙规则吗？\r\n删除后手机遥控将无法连接电脑，需要时会再次询问添加。",
         L"防火墙规则已删除",
         L"防火墙规则未删除（不存在或已取消）",
@@ -1599,7 +1599,7 @@ static const wchar_t *tr(int id)
         L"已允许 %d 个电台 / %d 个播客",
         L"清空上传名单",
         L"已清空上传名单",
-        L"搜索电台", L"输入电台名称搜索（或直接粘流地址）：", L"国家/标签",
+        L"添加电台", L"输入电台名称搜索（或直接粘流地址）：", L"国家/标签",
         L"录制当前电台", L"停止录制", L"录制已保存", L"录制失败：请在电台播放时操作",
         L"正在录制：%s", L"录制已保存：%s",
         L"已录制的电台 (%d)", L"还没有录音。播放电台时右键选择「录制当前电台」，录完会出现在这里。",
@@ -1630,7 +1630,7 @@ static const wchar_t *tr(int id)
             L"Audio is cached automatically when played. Use the Settings button "
             L"at the top-right to change the cache folder.",
         L"Add Podcast Feed",
-        L"OK", L"Cancel", L"Import from OPML file...",
+        L"OK", L"Cancel", L"Import from OPML file...", L"Import from m3u file...",
         L"This feed already exists", L"Maximum number of feeds reached",
         L"Open Cache Folder", L"Change Cache Folder...", L"Restore Default Folder",
         L"Auto-Clean Cache", L"Off", L"%d days", L"Auto-clean cache: %s",
@@ -1749,7 +1749,7 @@ static const wchar_t *tr(int id)
         L"Clean cache & traces", L"Invalid podcasts (unsubscribed)", L"Cache of current podcasts", L"All cache files",
         L"Audio", L"Subtitles", L"Chapters", L"Covers", L"Feed info", L"Radio history",
         L"Will remove %d file(s), %d.%d MB", L"Nothing to clean",
-        L"Delete LiteTune Phone firewall rule", L"Factory reset & exit",
+        L"Delete firewall rule", L"Factory reset & exit",
         L"Delete the LiteTune Phone inbound firewall rule?\r\nThe phone remote won't connect afterwards; it can be re-added when needed.",
         L"Firewall rule removed",
         L"Firewall rule not removed (not found or cancelled)",
@@ -1781,7 +1781,7 @@ static const wchar_t *tr(int id)
         L"Allowed: %d radio / %d podcast",
         L"Clear upload list",
         L"Upload list cleared",
-        L"Search Radio", L"Enter a radio name to search (or paste a stream URL):",
+        L"Add Radio", L"Enter a radio name to search (or paste a stream URL):",
         L"Country/Tags",
         L"Record this station", L"Stop recording", L"Recording saved",
         L"Recording failed: start playing a station first",
@@ -12943,28 +12943,29 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         for (i = 0; i < 3; i++)
             CreateWindowExW(0, L"BUTTON", tr(radios[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                18, 12 + i * 28, 344, 24, hwnd, (HMENU)(INT_PTR)(CL_RADIO_BASE + i), NULL, NULL);
+                24, 12 + i * 28, 372, 24, hwnd, (HMENU)(INT_PTR)(CL_RADIO_BASE + i), NULL, NULL);
         /* 6 个 checkbox：2 列 × 3 行，全部并排，不独占 */
         for (i = 0; i < 6; i++) {
-            int x = (i % 2) ? 196 : 24;
-            int y = 96 + (i / 2) * 26;
+            int x = (i % 2) ? 216 : 24;
+            int y = 104 + (i / 2) * 26;
             CreateWindowExW(0, L"BUTTON", tr(chks[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                x, y, 150, 22, hwnd, (HMENU)(INT_PTR)(CL_CHK_BASE + i), NULL, NULL);
+                x, y, 180, 22, hwnd, (HMENU)(INT_PTR)(CL_CHK_BASE + i), NULL, NULL);
         }
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-            190, 222, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
+            228, 292, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            280, 222, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
-        /* 系统痕迹清理：删防火墙规则 / 恢复出厂设置（与缓存清理同框，体现"清理痕迹"用途） */
+            316, 292, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
+        /* 系统痕迹清理：删防火墙规则 / 恢复出厂设置（与缓存清理同框，体现"清理痕迹"用途）
+         * 与 OK/取消 不同排：这两个是破坏性操作，单独一行铺满内容宽度 */
         CreateWindowExW(0, L"BUTTON", tr(TR_CLN_DEL_FW),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            24, 262, 160, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_DELFW, NULL, NULL);
+            24, 252, 180, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_DELFW, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CLN_FACTORY),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            196, 262, 160, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_FACTORY, NULL, NULL);
+            216, 252, 180, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_FACTORY, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -13020,7 +13021,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, ThText());
         of = (HFONT)SelectObject(dc, g_font);
-        TextOutW(dc, 20, 192, g_clStatText, (int)wcslen(g_clStatText));
+        TextOutW(dc, 24, 190, g_clStatText, (int)wcslen(g_clStatText));
         SelectObject(dc, of);
         EndPaint(hwnd, &ps);
         return 0;
@@ -13038,7 +13039,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 /* scope: 0=失效播客 1=现有播客 2=全部；types 为 CL_* 组合 */
 static void ShowCleanCacheDialog(int scope, int types)
 {
-    int w = 380, h = 330;
+    int w = 420, h = 344;
 
     if (g_clDlg && IsWindow(g_clDlg)) { SetForegroundWindow(g_clDlg); return; }
     RegDlgClass(L"LTCleanCache", CleanDlgProc);
@@ -13359,6 +13360,7 @@ static BOOL FileDlg(HWND owner, int save, const wchar_t *title,
                     wchar_t *path, int pathMax);
 static char *ReadFileAll(const wchar_t *path, DWORD *lenOut);
 static int ImportOpmlText(const char *buf);
+static int ImportM3uText(char *buf);
 static int FeedUrlDup(const char *url);
 
 /* 添加订阅对话框内直接选 OPML 导入（与设置→导入同一套解析） */
@@ -13388,6 +13390,38 @@ static void DoOpmlPickImport(HWND h)
         DestroyWindow(h); /* 导入完成，关闭添加对话框（URL 留空即不添加） */
     } else {
         MessageBoxTh(h, tr(TR_IMP_OPML_NONE), tr(TR_IMP_TITLE),
+                     MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+/* 添加电台对话框内直接选 m3u 导入：与设置→导入同一套解析，成功后关闭弹窗 */
+static void DoM3uPickImport(HWND h)
+{
+    static const wchar_t *FILTER =
+        L"Playlist (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0All Files (*.*)\0*.*\0";
+    wchar_t path[MAX_PATH];
+    DWORD len;
+    char *buf;
+    int added;
+
+    if (!FileDlg(h, 0, tr(TR_EXP_M3U_CAP), FILTER, NULL, path, MAX_PATH)) return;
+    buf = ReadFileAll(path, &len);
+    if (!buf) {
+        MessageBoxTh(h, tr(TR_IMP_FAIL), L"LiteTune", MB_OK | MB_ICONERROR);
+        return;
+    }
+    added = ImportM3uText(buf);
+    free(buf);
+    if (added > 0) {
+        wchar_t msg[96];
+        g_ibResult = 0;
+        DestroyWindow(h);           /* 导入完成，关闭添加电台对话框 */
+        swprintf(msg, 96, tr(TR_IMP_M3U_OK_FMT), added);
+        MessageBoxTh(g_hwnd, msg, tr(TR_IMP_TITLE), MB_OK | MB_ICONINFORMATION);
+        if (g_activeTab == 1) FillRadioList();
+        else SwitchTab(1);
+    } else {
+        MessageBoxTh(h, tr(TR_IMP_M3U_NONE), tr(TR_IMP_TITLE),
                      MB_OK | MB_ICONINFORMATION);
     }
 }
@@ -13767,12 +13801,10 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             IbOkCancelButtons(h, btnStyle);
         } else if (g_ibMode == 0 || g_ibMode == 5) {
             /* 客户区 432px，margin 12px 两边 → 可用 408px
-             * OPML 160 靠左（仅订阅模式），确定/取消靠右成对 */
-            if (g_ibMode == 0) {
-                CreateWindowExW(0, L"BUTTON", tr(TR_IB_OPML),
-                    btnStyle | BS_PUSHBUTTON,
-                    12, 70, 160, 24, h, (HMENU)(INT_PTR)ID_IB_OPML, NULL, NULL);
-            }
+             * 左侧导入按钮（订阅=OPML / 电台=m3u），确定/取消靠右成对 */
+            CreateWindowExW(0, L"BUTTON", tr(g_ibMode == 0 ? TR_IB_OPML : TR_IB_M3U),
+                btnStyle | BS_PUSHBUTTON,
+                12, 70, 160, 24, h, (HMENU)(INT_PTR)ID_IB_OPML, NULL, NULL);
             IbOkCancelButtons(h, btnStyle);
             /* ListView：两列标题+作者；初始隐藏，仅在真正搜索后显示；
              * 原生滚动条由 PanelProc 的 WM_NCCALCSIZE 并回客户区，
@@ -13896,7 +13928,8 @@ static LRESULT CALLBACK InputBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             g_ibResult = 0;
             DestroyWindow(h);
         } else if (HIWORD(wp) == BN_CLICKED && LOWORD(wp) == ID_IB_OPML) {
-            DoOpmlPickImport(h);
+            if (g_ibMode == 5) DoM3uPickImport(h);
+            else DoOpmlPickImport(h);
         } else if (HIWORD(wp) == BN_CLICKED && LOWORD(wp) == ID_IB_BROWSE) {
             /* 选本地字幕文件，把路径填进输入框；确定时再按文件导入 */
             static const wchar_t *FILTER =

@@ -27,8 +27,10 @@
 [![LiteTune on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-dark.svg)](https://alternativeto.net/software/litetune/about/?utm_source=badge&utm_medium=referral)
 
 [![SourceForge Downloads](https://img.shields.io/sourceforge/dt/litetune.svg?style=for-the-badge&label=SourceForge%20Downloads&color=FF6600)](https://sourceforge.net/projects/litetune/)
+[![GitHub Downloads](https://img.shields.io/github/downloads/EARTH-CODE-42/LiteTune/total.svg?style=for-the-badge&label=GitHub%20Downloads&color=181717)](https://github.com/EARTH-CODE-42/LiteTune/releases)
 
 [![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
+[![Thaiware](https://img.shields.io/badge/Thaiware-listed-blue)](https://www.thaiware.com/software/9748/)
 
 ![LiteTune 界面：桌面端（暗色主题）与手机遥控网页](screenshot.png)
 
