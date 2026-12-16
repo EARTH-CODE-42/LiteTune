@@ -2141,34 +2141,18 @@ static BOOL CALLBACK MsgBoxBtnEnum(HWND btn, LPARAM lp)
     return TRUE;
 }
 
-/* 字号级别大于默认时，系统消息框（「关于 LiteTune」等）也跟着放大：
- * 子控件换 g_font，整窗与各控件按同一比例缩放，文字才不会被裁 */
-static BOOL CALLBACK MsgBoxScaleEnum(HWND c, LPARAM lp)
+/* 字号级别大于默认时，系统消息框（「关于 LiteTune」等）也换成本程序的字体：
+ * 只改字号，不动窗口尺寸（放大窗口会把弹窗撑得过大） */
+static BOOL CALLBACK MsgBoxFontEnum(HWND c, LPARAM lp)
 {
-    int pct = (int)lp;
-    RECT r;
+    (void)lp;
     if (g_font) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
-    if (!GetWindowRect(c, &r)) return TRUE;
-    MapWindowPoints(NULL, GetParent(c), (POINT*)&r, 2);
-    SetWindowPos(c, NULL,
-        MulDiv(r.left, pct, 100), MulDiv(r.top, pct, 100),
-        MulDiv(r.right - r.left, pct, 100),
-        MulDiv(r.bottom - r.top, pct, 100),
-        SWP_NOZORDER | SWP_NOACTIVATE);
     return TRUE;
 }
 
 static void MsgBoxFollowFont(HWND h)
 {
-    int pct = (g_fontLevel <= 0) ? 100 : (g_fontLevel == 1 ? 116 : 132);
-    RECT wr;
-    if (pct == 100 || !g_font) return;
-    EnumChildWindows(h, MsgBoxScaleEnum, (LPARAM)pct);
-    if (!GetWindowRect(h, &wr)) return;
-    SetWindowPos(h, NULL, wr.left, wr.top,
-        MulDiv(wr.right - wr.left, pct, 100),
-        MulDiv(wr.bottom - wr.top, pct, 100),
-        SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_fontLevel > 0 && g_font) EnumChildWindows(h, MsgBoxFontEnum, 0);
 }
 
 static LRESULT CALLBACK MsgBoxSubProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
@@ -3275,15 +3259,6 @@ static HFONT CreateUiFont(int pt, int weight)
     return CreateFontW(h, 0, 0, 0, weight, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
-}
-
-/* 设置类弹窗的布局缩放：以 8pt（字号级别 0）为 100%，每升一级整体放大。
- * 这些弹窗是固定像素坐标，坐标与尺寸都过一遍 DlgPx，大字号下才不会
- * 文字压控件、底部按钮被裁。 */
-static int DlgPx(int v)
-{
-    int pct = (g_fontLevel <= 0) ? 100 : (g_fontLevel == 1 ? 116 : 132);
-    return (v * pct + 50) / 100;
 }
 
 /* 把当前 g_font 应用到所有控件（改字号级别后也要重发 WM_SETFONT） */
@@ -12992,30 +12967,29 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         for (i = 0; i < 3; i++)
             CreateWindowExW(0, L"BUTTON", tr(radios[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                DlgPx(24), DlgPx(12) + i * DlgPx(28), DlgPx(372), DlgPx(24),
-                hwnd, (HMENU)(INT_PTR)(CL_RADIO_BASE + i), NULL, NULL);
+                24, 12 + i * 28, 372, 24, hwnd, (HMENU)(INT_PTR)(CL_RADIO_BASE + i), NULL, NULL);
         /* 6 个 checkbox：2 列 × 3 行，全部并排，不独占 */
         for (i = 0; i < 6; i++) {
-            int x = DlgPx((i % 2) ? 216 : 24);
-            int y = DlgPx(104) + (i / 2) * DlgPx(26);
+            int x = (i % 2) ? 216 : 24;
+            int y = 104 + (i / 2) * 26;
             CreateWindowExW(0, L"BUTTON", tr(chks[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                x, y, DlgPx(180), DlgPx(22), hwnd, (HMENU)(INT_PTR)(CL_CHK_BASE + i), NULL, NULL);
+                x, y, 180, 22, hwnd, (HMENU)(INT_PTR)(CL_CHK_BASE + i), NULL, NULL);
         }
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-            DlgPx(228), DlgPx(292), DlgPx(80), DlgPx(28), hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
+            228, 292, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            DlgPx(316), DlgPx(292), DlgPx(80), DlgPx(28), hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
+            316, 292, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
         /* 系统痕迹清理：删防火墙规则 / 恢复出厂设置（与缓存清理同框，体现"清理痕迹"用途）
          * 与 OK/取消 不同排：这两个是破坏性操作，单独一行铺满内容宽度 */
         CreateWindowExW(0, L"BUTTON", tr(TR_CLN_DEL_FW),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            DlgPx(24), DlgPx(252), DlgPx(180), DlgPx(28), hwnd, (HMENU)(INT_PTR)CL_BTN_DELFW, NULL, NULL);
+            24, 252, 180, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_DELFW, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CLN_FACTORY),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            DlgPx(216), DlgPx(252), DlgPx(180), DlgPx(28), hwnd, (HMENU)(INT_PTR)CL_BTN_FACTORY, NULL, NULL);
+            216, 252, 180, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_FACTORY, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -13071,7 +13045,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, ThText());
         of = (HFONT)SelectObject(dc, g_font);
-        TextOutW(dc, DlgPx(24), DlgPx(190), g_clStatText, (int)wcslen(g_clStatText));
+        TextOutW(dc, 24, 190, g_clStatText, (int)wcslen(g_clStatText));
         SelectObject(dc, of);
         EndPaint(hwnd, &ps);
         return 0;
@@ -13089,7 +13063,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 /* scope: 0=失效播客 1=现有播客 2=全部；types 为 CL_* 组合 */
 static void ShowCleanCacheDialog(int scope, int types)
 {
-    int w = DlgPx(420), h = DlgPx(344);
+    int w = 420, h = 344;
     /* CreateWindow 的宽高是整个窗口，不换算会把底部按钮切掉 */
     RECT rc = { 0, 0, w, h };
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
@@ -13192,7 +13166,7 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         for (i = 0; i < 4; i++) {
             HWND s = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_NOTICKS,
-                DlgPx(20), DlgPx(30) + i * DlgPx(52), DlgPx(340), DlgPx(22), hwnd,
+                20, 30 + i * 52, 340, 22, hwnd,
                 (HMENU)(INT_PTR)(PS_SLD_CAP + i), NULL, NULL);
             SetWindowSubclass(s, PsSliderProc, 0, 0);   /* 自绘，统一暗色 */
             SendMessageW(s, TBM_SETRANGEMIN, FALSE, mins[i]);
@@ -13201,10 +13175,10 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-            DlgPx(180), DlgPx(248), DlgPx(80), DlgPx(28), hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
+            180, 248, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            DlgPx(270), DlgPx(248), DlgPx(80), DlgPx(28), hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
+            270, 248, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -13264,19 +13238,19 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             const wchar_t *name = tr(labels[i]);
             wchar_t val[64];
             RECT vr;
-            int y = DlgPx(10) + i * DlgPx(52);
+            int y = 10 + i * 52;
             SetTextColor(dc, ThText());
-            TextOutW(dc, DlgPx(20), y, name, (int)wcslen(name));
+            TextOutW(dc, 20, y, name, (int)wcslen(name));
             PsValueText(i, val, 64);
-            vr.left = DlgPx(160); vr.right = DlgPx(360);
-            vr.top = y; vr.bottom = vr.top + DlgPx(18);
+            vr.left = 160; vr.right = 360;
+            vr.top = y; vr.bottom = vr.top + 18;
             SetTextColor(dc, ThDim());
             DrawTextW(dc, val, -1, &vr, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
         }
         SelectObject(dc, g_fontSmall ? g_fontSmall : g_font);
         {
             const wchar_t *hint = tr(TR_PS_HINT);
-            RECT hr = { DlgPx(20), DlgPx(218), DlgPx(360), DlgPx(240) };
+            RECT hr = { 20, 218, 360, 240 };
             DrawTextW(dc, hint, -1, &hr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         }
         SelectObject(dc, of);
@@ -13308,7 +13282,7 @@ static void ShowPlaybackSettings(void)
     g_psDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         L"LTPlaySettings", tr(TR_M_PLAYBACK),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, DlgPx(400), DlgPx(320), g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
+        0, 0, 400, 320, g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_psDlg) return;
     CenterDlg(g_psDlg);
     RunModalDlg(g_psDlg, g_psDlg, 0);
@@ -15129,7 +15103,14 @@ static void LayoutControls(HWND hwnd)
     /* 音量滑块压到 18px，下沿留出 4px 给电平条：电平条由父窗口自绘，
      * 不再依赖 trackbar 的通道几何（那里画不出来时无从排查） */
     MoveWindow(g_sldVol,   bx, gy, sw, 18, TRUE);
-    SetRect(&g_meterRect, bx, gy + 19, bx + sw, gy + 23);
+    {
+        /* 电平条左右边界取滑块的通道矩形（与蓝条同一几何），否则起点会偏；
+         * 纵向放在滑块下沿之外，避免被滑块子窗口盖住 */
+        RECT ch;
+        SendMessageW(g_sldVol, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
+        if (ch.right <= ch.left) SetRect(&ch, 0, 0, sw, 18);
+        SetRect(&g_meterRect, bx + ch.left, gy + 19, bx + ch.right, gy + 23);
+    }
     MoveWindow(g_stVol,    bx + sw + 4, gy + 4, volW, 16, TRUE);
     MoveWindow(g_stFormat, fmtX, gy + 4, gx + gw - fmtX, 16, TRUE);
 
