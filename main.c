@@ -429,6 +429,7 @@ static HWND     g_sldVol, g_stVol, g_stFormat;
 static volatile LONG g_pcmPeak = 0;
 static int      g_meterLevel = 0;    /* 平滑后的显示值 */
 static int      g_meterShown = -1;   /* 上次重绘的值，相等就不重绘 */
+static RECT     g_meterRect;         /* 电平条在父窗口里的位置（布局时写入，父窗口自绘） */
 static HWND     g_listPod, g_listEp, g_editDesc;
 static HWND     g_editFilter;      /* 剧集标题即时过滤框 */
 static RECT     g_rcFilterFrame;   /* 过滤框外圈 1px 细边（父窗口绘制） */
@@ -1564,7 +1565,7 @@ static const wchar_t *tr(int id)
         L"松开鼠标即把字幕挂到当前选中的剧集",
         L"松开鼠标即导入",
         L"章节",
-        L"清理缓存与程序痕迹", L"已删除 %d 个无用缓存文件",
+        L"清理缓存与程序痕迹...", L"已删除 %d 个无用缓存文件",
         L"（本集没有章节信息）", L"（本集没有字幕）",
         L"清理缓存与痕迹", L"失效的播客（已删除订阅）", L"现有播客的缓存", L"全部缓存文件",
         L"音频", L"字幕", L"章节", L"封面", L"订阅信息", L"电台历史",
@@ -1584,7 +1585,7 @@ static const wchar_t *tr(int id)
         L"曲目", L"时间",
         L"正在播放", L"码率", L"格式", L"类型",
         L"采样率", L"声道", L"刷新 %d 个播客", L"删除 %d 个播客的缓存文件",
-        L"播放缓冲与重连", L"%d 秒", L"%d 次", L"无限", L"播放设置已更新",
+        L"播放缓冲与重连...", L"%d 秒", L"%d 次", L"无限", L"播放设置已更新",
         L"缓冲容量", L"预缓冲", L"重连延迟", L"重连次数",
         L"%d%%（%d.%d 秒）", L"%d.%d 秒",
         L"预缓冲只在开播和卡顿后生效；播放中可一直缓存到容量上限",
@@ -1744,7 +1745,7 @@ static const wchar_t *tr(int id)
         L"Release to attach the subtitle to the selected episode",
         L"Release to import",
         L"Chapters",
-        L"Clean cache & traces", L"Removed %d unused cache file(s)",
+        L"Clean cache & traces...", L"Removed %d unused cache file(s)",
         L"(No chapters for this episode)", L"(No subtitles for this episode)",
         L"Clean cache & traces", L"Invalid podcasts (unsubscribed)", L"Cache of current podcasts", L"All cache files",
         L"Audio", L"Subtitles", L"Chapters", L"Covers", L"Feed info", L"Radio history",
@@ -1765,7 +1766,7 @@ static const wchar_t *tr(int id)
         L"Now Playing", L"Bitrate", L"Format", L"Genre",
         L"Sample rate", L"Channels", L"Refresh %d podcasts",
         L"Delete cache files of %d podcasts",
-        L"Playback & Reconnect", L"%d s", L"%d tries", L"Unlimited",
+        L"Playback & Reconnect...", L"%d s", L"%d tries", L"Unlimited",
         L"Playback settings updated",
         L"Buffer capacity", L"Prebuffer", L"Reconnect delay", L"Reconnect retries",
         L"%d%% (%d.%d s)", L"%d.%d s",
@@ -2140,6 +2141,36 @@ static BOOL CALLBACK MsgBoxBtnEnum(HWND btn, LPARAM lp)
     return TRUE;
 }
 
+/* 字号级别大于默认时，系统消息框（「关于 LiteTune」等）也跟着放大：
+ * 子控件换 g_font，整窗与各控件按同一比例缩放，文字才不会被裁 */
+static BOOL CALLBACK MsgBoxScaleEnum(HWND c, LPARAM lp)
+{
+    int pct = (int)lp;
+    RECT r;
+    if (g_font) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+    if (!GetWindowRect(c, &r)) return TRUE;
+    MapWindowPoints(NULL, GetParent(c), (POINT*)&r, 2);
+    SetWindowPos(c, NULL,
+        MulDiv(r.left, pct, 100), MulDiv(r.top, pct, 100),
+        MulDiv(r.right - r.left, pct, 100),
+        MulDiv(r.bottom - r.top, pct, 100),
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    return TRUE;
+}
+
+static void MsgBoxFollowFont(HWND h)
+{
+    int pct = (g_fontLevel <= 0) ? 100 : (g_fontLevel == 1 ? 116 : 132);
+    RECT wr;
+    if (pct == 100 || !g_font) return;
+    EnumChildWindows(h, MsgBoxScaleEnum, (LPARAM)pct);
+    if (!GetWindowRect(h, &wr)) return;
+    SetWindowPos(h, NULL, wr.left, wr.top,
+        MulDiv(wr.right - wr.left, pct, 100),
+        MulDiv(wr.bottom - wr.top, pct, 100),
+        SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 static LRESULT CALLBACK MsgBoxSubProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR ref)
 {
@@ -2177,6 +2208,7 @@ static LRESULT CALLBACK MsgBoxHookProc(int code, WPARAM wp, LPARAM lp)
             return CallNextHookEx(NULL, code, wp, lp);
         SetWindowSubclass(h, MsgBoxSubProc, 1, 0);   /* 同 id 重装即更新 */
         EnumChildWindows(h, MsgBoxBtnEnum, 0);
+        MsgBoxFollowFont(h);   /* 「关于」等系统消息框也跟随字号级别 */
         ApplyDarkTitlebar(h, g_darkMode);   /* 弹窗标题栏跟随暗色（Win10 1809+） */
         /* ApplyDarkMenus 已废弃：弹窗菜单很少，且有 ApplyMenuTheme 在 TrackPopupMenu 时处理 */
         /* 子类化前弹窗可能已按系统配色画过一遍（底部按钮区尤甚），
@@ -2595,7 +2627,7 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
     HBRUSH bg, tb, acb;
     HPEN edge, oldPen_p;
     HGDIOBJ oldPen, oldBr;
-    int pos, cy;
+    int pos, cy, barH;
 
     bg = CreateSolidBrush(ThWinBg());
     FillRect(hdc, &rc, bg);
@@ -2604,11 +2636,22 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
     SendMessageW(sld, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
     SendMessageW(sld, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
 
-    /* 统一滑槽：以滑道垂直中心固定 4px 高，不依赖控件内部 channel 高度
-     * （channel 过薄时圆角矩形会退化成虚线） */
+    /* 统一滑槽：以滑道垂直中心固定高度，不依赖控件内部 channel 高度
+     * （channel 过薄时圆角矩形会退化成虚线）。音量条不画把手，加粗成实心条
+     * （仿 xmplay），进度条仍 4px 细条 + 把手 */
+    barH = (sld == g_sldVol) ? 8 : 4;
     cy = (ch.top + ch.bottom) / 2;
-    tr.left = ch.left; tr.right = ch.right;
-    tr.top = cy - 2; tr.bottom = cy + 2;
+    /* 横向范围必须和点击定位的换算一致，否则靠近两端时蓝色末端与鼠标错位：
+     * 音量条没有把手，按整条轨道换算；进度条按把手中心的行程换算 */
+    if (sld == g_sldVol) {
+        tr.left = ch.left; tr.right = ch.right;
+    } else {
+        int tw = th.right - th.left;
+        tr.left = ch.left + tw / 2;
+        tr.right = ch.right - tw / 2;
+        if (tr.right - tr.left < 8) { tr.left = ch.left; tr.right = ch.right; }
+    }
+    tr.top = cy - barH / 2; tr.bottom = tr.top + barH;
 
     /* 电台：进度条没有时间线含义，改成缓冲槽——蓝色填充=余量，
      * 细刻度=预缓冲阈值；余量数值由 ShowTimeLabel 在时间标签里显示。
@@ -2623,14 +2666,16 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
         oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
         tb = CreateSolidBrush(ThTrack());
         oldBr = SelectObject(hdc, tb);
-        RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 4, 4);
+        RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, barH, barH);
 
         fillW = (int)((long long)(tr.right - tr.left) *
                       (g_bufMs < capMs ? g_bufMs : capMs) / capMs);
         if (fillW > 2) {
+            HGDIOBJ ofb;
             fb = CreateSolidBrush(col);
-            SelectObject(hdc, fb);
-            RoundRect(hdc, tr.left, tr.top, tr.left + fillW, tr.bottom, 4, 4);
+            ofb = SelectObject(hdc, fb);
+            RoundRect(hdc, tr.left, tr.top, tr.left + fillW, tr.bottom, barH, barH);
+            SelectObject(hdc, ofb);       /* 先换出再删，选中的对象删不掉会泄漏 GDI 句柄 */
             DeleteObject(fb);
         }
         if (thrMs > 0 && thrMs < capMs) {
@@ -2651,14 +2696,14 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
     oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
     tb = CreateSolidBrush(ThTrack());
     oldBr = SelectObject(hdc, tb);
-    RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 4, 4);
+    RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, barH, barH);
 
     /* 进度条语义：蓝色只表示“已缓冲”的部分（不再是滑块左侧全部）。
      * 边下边播按已下载比例画；整段已缓存则整条都是已缓冲。
      * 音量条仍按原样填充已调部分。 */
     if (sld == g_sldSeek && g_pbHasPlayer) {
         HBRUSH bb = CreateSolidBrush(ThAccent());
-        SelectObject(hdc, bb);
+        HGDIOBJ obb = SelectObject(hdc, bb);
         if (g_sc) {
             int i;
             /* 所有已下载区间都保持蓝色；定位不会清掉旧缓冲 */
@@ -2679,54 +2724,49 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
             }
             LeaveCriticalSection(&g_sc->cs);
         } else if (g_dur100ns > 0) {
-            RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 4, 4);
+            RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, barH, barH);
         }
+        SelectObject(hdc, obb);
         DeleteObject(bb);
     } else {
         /* 音量条：已调部分填充（进度、音量统一；量程用 TBM_GETRANGE，
          * 进度条 0-1000、音量条 0-100 都正确） */
         int mn = 0, mx = 0, span;
-        pos = (int)SendMessageW(sld, TBM_GETPOS, 0, 0);
+        /* 音量条直接用 g_volume（权威值），不依赖 trackbar 内部位置缓存 */
+        pos = (sld == g_sldVol) ? g_volume : (int)SendMessageW(sld, TBM_GETPOS, 0, 0);
         mn = (int)SendMessageW(sld, TBM_GETRANGEMIN, 0, 0);
         mx = (int)SendMessageW(sld, TBM_GETRANGEMAX, 0, 0);
         span = mx - mn;
         if (span > 0 && pos > mn) {
+            HGDIOBJ oab;
             pf = tr;
             pf.right = tr.left + (int)((long)(tr.right - tr.left) * (pos - mn) / span);
-            if (pf.right > pf.left + 4) {
-                acb = CreateSolidBrush(ThAccent());
-                SelectObject(hdc, acb);
-                RoundRect(hdc, pf.left, pf.top, pf.right, pf.bottom, 4, 4);
-                DeleteObject(acb);
-            }
+            if (pf.right < pf.left + 6) pf.right = pf.left + 6;   /* 低音量也留一小段可见 */
+            acb = CreateSolidBrush(ThAccent());
+            oab = SelectObject(hdc, acb);
+            RoundRect(hdc, pf.left, pf.top, pf.right, pf.bottom, barH, barH);
+            SelectObject(hdc, oab);
+            DeleteObject(acb);
         }
     }
-    /* 音量条底部 2px 电平指示：真实输出峰值，与“已调音量”的填充区分开 */
-    if (sld == g_sldVol && g_meterLevel > 0) {
-        RECT mr;
-        HBRUSH mb;
-        mr = tr;
-        mr.top = tr.bottom + 1;
-        mr.bottom = mr.top + 2;
-        mr.right = tr.left + (int)((long long)(tr.right - tr.left) * g_meterLevel / 100);
-        if (mr.right > mr.left) {
-            mb = CreateSolidBrush(ThBlue());
-            FillRect(hdc, &mr, mb);
-            DeleteObject(mb);
-        }
-    }
+    /* 电平条不在滑块里画：父窗口按 g_meterRect 自绘（见 WM_PAINT），
+     * 这里只负责音量/进度条本身 */
     SelectObject(hdc, oldBr);
     DeleteObject(tb);
 
-    /* 把手：主题色圆角块 + 浅边，保证在蓝色进度上也能看清 */
-    acb = CreateSolidBrush(ThAccent());
-    SelectObject(hdc, acb);
-    edge = CreatePen(PS_SOLID, 1, ThSliderEdge());
-    oldPen_p = SelectObject(hdc, edge);
-    RoundRect(hdc, th.left, th.top, th.right, th.bottom, 3, 3);
-    SelectObject(hdc, oldPen_p);
-    DeleteObject(edge);
-    DeleteObject(acb);
+    /* 把手：进度条专用；音量条不画把手，整条就是刻度 */
+    if (sld != g_sldVol) {
+        HGDIOBJ oab;
+        acb = CreateSolidBrush(ThAccent());
+        oab = SelectObject(hdc, acb);
+        edge = CreatePen(PS_SOLID, 1, ThSliderEdge());
+        oldPen_p = SelectObject(hdc, edge);
+        RoundRect(hdc, th.left, th.top, th.right, th.bottom, 3, 3);
+        SelectObject(hdc, oldPen_p);
+        SelectObject(hdc, oab);      /* 先换出再删，选中的对象删不掉会泄漏 GDI 句柄 */
+        DeleteObject(edge);
+        DeleteObject(acb);
+    }
 
     SelectObject(hdc, oldPen);
     return 1;
@@ -3235,6 +3275,15 @@ static HFONT CreateUiFont(int pt, int weight)
     return CreateFontW(h, 0, 0, 0, weight, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
+}
+
+/* 设置类弹窗的布局缩放：以 8pt（字号级别 0）为 100%，每升一级整体放大。
+ * 这些弹窗是固定像素坐标，坐标与尺寸都过一遍 DlgPx，大字号下才不会
+ * 文字压控件、底部按钮被裁。 */
+static int DlgPx(int v)
+{
+    int pct = (g_fontLevel <= 0) ? 100 : (g_fontLevel == 1 ? 116 : 132);
+    return (v * pct + 50) / 100;
 }
 
 /* 把当前 g_font 应用到所有控件（改字号级别后也要重发 WM_SETFONT） */
@@ -12943,29 +12992,30 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         for (i = 0; i < 3; i++)
             CreateWindowExW(0, L"BUTTON", tr(radios[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                24, 12 + i * 28, 372, 24, hwnd, (HMENU)(INT_PTR)(CL_RADIO_BASE + i), NULL, NULL);
+                DlgPx(24), DlgPx(12) + i * DlgPx(28), DlgPx(372), DlgPx(24),
+                hwnd, (HMENU)(INT_PTR)(CL_RADIO_BASE + i), NULL, NULL);
         /* 6 个 checkbox：2 列 × 3 行，全部并排，不独占 */
         for (i = 0; i < 6; i++) {
-            int x = (i % 2) ? 216 : 24;
-            int y = 104 + (i / 2) * 26;
+            int x = DlgPx((i % 2) ? 216 : 24);
+            int y = DlgPx(104) + (i / 2) * DlgPx(26);
             CreateWindowExW(0, L"BUTTON", tr(chks[i]),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                x, y, 180, 22, hwnd, (HMENU)(INT_PTR)(CL_CHK_BASE + i), NULL, NULL);
+                x, y, DlgPx(180), DlgPx(22), hwnd, (HMENU)(INT_PTR)(CL_CHK_BASE + i), NULL, NULL);
         }
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-            228, 292, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
+            DlgPx(228), DlgPx(292), DlgPx(80), DlgPx(28), hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            316, 292, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
+            DlgPx(316), DlgPx(292), DlgPx(80), DlgPx(28), hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
         /* 系统痕迹清理：删防火墙规则 / 恢复出厂设置（与缓存清理同框，体现"清理痕迹"用途）
          * 与 OK/取消 不同排：这两个是破坏性操作，单独一行铺满内容宽度 */
         CreateWindowExW(0, L"BUTTON", tr(TR_CLN_DEL_FW),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            24, 252, 180, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_DELFW, NULL, NULL);
+            DlgPx(24), DlgPx(252), DlgPx(180), DlgPx(28), hwnd, (HMENU)(INT_PTR)CL_BTN_DELFW, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CLN_FACTORY),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            216, 252, 180, 28, hwnd, (HMENU)(INT_PTR)CL_BTN_FACTORY, NULL, NULL);
+            DlgPx(216), DlgPx(252), DlgPx(180), DlgPx(28), hwnd, (HMENU)(INT_PTR)CL_BTN_FACTORY, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -13021,7 +13071,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, ThText());
         of = (HFONT)SelectObject(dc, g_font);
-        TextOutW(dc, 24, 190, g_clStatText, (int)wcslen(g_clStatText));
+        TextOutW(dc, DlgPx(24), DlgPx(190), g_clStatText, (int)wcslen(g_clStatText));
         SelectObject(dc, of);
         EndPaint(hwnd, &ps);
         return 0;
@@ -13039,7 +13089,11 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 /* scope: 0=失效播客 1=现有播客 2=全部；types 为 CL_* 组合 */
 static void ShowCleanCacheDialog(int scope, int types)
 {
-    int w = 420, h = 344;
+    int w = DlgPx(420), h = DlgPx(344);
+    /* CreateWindow 的宽高是整个窗口，不换算会把底部按钮切掉 */
+    RECT rc = { 0, 0, w, h };
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
 
     if (g_clDlg && IsWindow(g_clDlg)) { SetForegroundWindow(g_clDlg); return; }
     RegDlgClass(L"LTCleanCache", CleanDlgProc);
@@ -13048,10 +13102,12 @@ static void ShowCleanCacheDialog(int scope, int types)
     g_clDone = 0;
     g_clFiles = 0;
     g_clStatText[0] = 0;
-    g_clDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+    AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+    g_clDlg = CreateWindowExW(exStyle,
         L"LTCleanCache", tr(TR_CLN_TITLE),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, w, h, g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
+        style,
+        0, 0, rc.right - rc.left, rc.bottom - rc.top,
+        g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_clDlg) return;
     CenterDlg(g_clDlg);
     RunModalDlg(g_clDlg, g_clDlg, 0);
@@ -13136,7 +13192,7 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         for (i = 0; i < 4; i++) {
             HWND s = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_NOTICKS,
-                20, 30 + i * 52, 340, 22, hwnd,
+                DlgPx(20), DlgPx(30) + i * DlgPx(52), DlgPx(340), DlgPx(22), hwnd,
                 (HMENU)(INT_PTR)(PS_SLD_CAP + i), NULL, NULL);
             SetWindowSubclass(s, PsSliderProc, 0, 0);   /* 自绘，统一暗色 */
             SendMessageW(s, TBM_SETRANGEMIN, FALSE, mins[i]);
@@ -13145,10 +13201,10 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         CreateWindowExW(0, L"BUTTON", tr(TR_OK),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-            180, 248, 80, 28, hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
+            DlgPx(180), DlgPx(248), DlgPx(80), DlgPx(28), hwnd, (HMENU)(INT_PTR)IDOK, NULL, NULL);
         CreateWindowExW(0, L"BUTTON", tr(TR_CANCEL),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            270, 248, 80, 28, hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
+            DlgPx(270), DlgPx(248), DlgPx(80), DlgPx(28), hwnd, (HMENU)(INT_PTR)IDCANCEL, NULL, NULL);
         {   /* 统一字体 */
             HWND c = GetWindow(hwnd, GW_CHILD);
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
@@ -13208,18 +13264,19 @@ static LRESULT CALLBACK PlaySetDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             const wchar_t *name = tr(labels[i]);
             wchar_t val[64];
             RECT vr;
+            int y = DlgPx(10) + i * DlgPx(52);
             SetTextColor(dc, ThText());
-            TextOutW(dc, 20, 10 + i * 52, name, (int)wcslen(name));
+            TextOutW(dc, DlgPx(20), y, name, (int)wcslen(name));
             PsValueText(i, val, 64);
-            vr.left = 160; vr.right = 360;
-            vr.top = 10 + i * 52; vr.bottom = vr.top + 18;
+            vr.left = DlgPx(160); vr.right = DlgPx(360);
+            vr.top = y; vr.bottom = vr.top + DlgPx(18);
             SetTextColor(dc, ThDim());
             DrawTextW(dc, val, -1, &vr, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
         }
         SelectObject(dc, g_fontSmall ? g_fontSmall : g_font);
         {
             const wchar_t *hint = tr(TR_PS_HINT);
-            RECT hr = { 20, 218, 360, 240 };
+            RECT hr = { DlgPx(20), DlgPx(218), DlgPx(360), DlgPx(240) };
             DrawTextW(dc, hint, -1, &hr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         }
         SelectObject(dc, of);
@@ -13251,7 +13308,7 @@ static void ShowPlaybackSettings(void)
     g_psDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         L"LTPlaySettings", tr(TR_M_PLAYBACK),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, 400, 320, g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
+        0, 0, DlgPx(400), DlgPx(320), g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_psDlg) return;
     CenterDlg(g_psDlg);
     RunModalDlg(g_psDlg, g_psDlg, 0);
@@ -14478,6 +14535,21 @@ static POINT g_podDragDown;       /* 按下时光标（屏幕坐标） */
 static int   g_sldClickPm = -1;
 static DWORD g_sldClickTick;
 
+/* 音量条换算：整条轨道 0..100（无把手，与自绘填充同一几何） */
+static void SetVolFromClientX(HWND h, int x)
+{
+    RECT ch;
+    int left, right, v;
+    SendMessageW(h, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
+    left = ch.left;
+    right = ch.right;
+    if (right <= left) return;
+    if (x <= left) v = 0;
+    else if (x >= right) v = 100;
+    else v = (int)(((long long)(x - left) * 100 + (right - left) / 2) / (right - left));
+    if (v != g_volume) SetVolumeValue(v);
+}
+
 static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     WNDPROC old = (hwnd == g_sldSeek) ? g_oldSeekProc : g_oldVolProc;
@@ -14485,12 +14557,25 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
      * 这里直接吞掉 WM_ERASEBKGND：滑块整条自绘（CDRF_SKIPDEFAULT 覆盖全区域），
      * 内容在 WM_PAINT 里一次画完，不再有空帧 */
     if (msg == WM_ERASEBKGND) return 1;
-    /* 点击轨道直接跳到该位置：原生 trackbar 点轨道只做翻页，
-     * 媒体播放器需要“点哪播哪”。定位后按把手中心坐标交给原生处理，
-     * 后续拖动照旧，也不会被原生翻页再改一次位置 */
+    /* 音量条没有把手：点击与拖动都自己按整条轨道换算，不和原生 trackbar
+     * （按把手行程换算）纠缠，蓝条末端就正好落在鼠标处 */
+    if (hwnd == g_sldVol && msg == WM_LBUTTONDOWN) {
+        SetCapture(hwnd);
+        SetVolFromClientX(hwnd, GET_X_LPARAM(lp));
+        return 0;
+    }
+    if (hwnd == g_sldVol && msg == WM_MOUSEMOVE && GetCapture() == hwnd) {
+        SetVolFromClientX(hwnd, GET_X_LPARAM(lp));
+        return 0;
+    }
+    if (hwnd == g_sldVol && msg == WM_LBUTTONUP) {
+        if (GetCapture() == hwnd) ReleaseCapture();
+        return 0;
+    }
+    /* 进度条：点击轨道直接跳到该位置（原生只做翻页）。
+     * 定位后按把手中心坐标交给原生处理，后续拖动照旧 */
     if (msg == WM_LBUTTONDOWN) {
-        int isVol = (hwnd == g_sldVol);
-        int maxPos = isVol ? 100 : 1000;
+        int maxPos = 1000;
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         RECT ch, th;
         int left, right, v;
@@ -14503,16 +14588,13 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (x >= right) v = maxPos;
         else v = (int)(((long long)(x - left) * maxPos + (right - left) / 2) / (right - left));
         SendMessageW(hwnd, TBM_SETPOS, TRUE, v);
-        /* 直接落实：音量立即设值、进度立即定位（不等原生翻页/ENDTRACK） */
-        if (isVol) {
-            SetVolumeValue(v);
-        } else if (g_dur100ns > 0) {
+        if (g_dur100ns > 0) {
             PlayerSeekToFrac(v);
             g_sldClickPm = v;              /* 记下来，原生随后补发的 ENDTRACK 不再重复 seek */
             g_sldClickTick = GetTickCount();
         }
         return CallWindowProcW(old, hwnd, msg, wp,
-            MAKELPARAM(left + (right - left) * v / (maxPos > 0 ? maxPos : 1), y));
+            MAKELPARAM(left + (right - left) * v / maxPos, y));
     }
     if (msg == WM_MOUSEWHEEL) {
         /* Ctrl+滚轮：调全局字号（普通滚轮才是调滑块） */
@@ -15044,7 +15126,10 @@ static void LayoutControls(HWND hwnd)
     MoveWindow(g_btnMute,     bx, gy, 24, 24, TRUE); bx += 26;
     /* 音量滑块固定宽 + 数字；格式串右靠齐，占满剩余空间 */
     fmtX = bx + sw + 4 + volW + 8;
-    MoveWindow(g_sldVol,   bx, gy, sw, 24, TRUE);
+    /* 音量滑块压到 18px，下沿留出 4px 给电平条：电平条由父窗口自绘，
+     * 不再依赖 trackbar 的通道几何（那里画不出来时无从排查） */
+    MoveWindow(g_sldVol,   bx, gy, sw, 18, TRUE);
+    SetRect(&g_meterRect, bx, gy + 19, bx + sw, gy + 23);
     MoveWindow(g_stVol,    bx + sw + 4, gy + 4, volW, 16, TRUE);
     MoveWindow(g_stFormat, fmtX, gy + 4, gx + gw - fmtX, 16, TRUE);
 
@@ -15327,12 +15412,18 @@ static POINT g_barDragStart = {0,0};
 static POINT g_barDragWin   = {0,0};
 static int   g_barMoved = 0;
 static int   g_barHoverBtn = -1;   /* 悬停的控制条按钮，-1=无 */
+static int   g_barShow = 0;        /* 光标在控制区内：显示控制条（音量条也算） */
+static int   g_barVolDrag = 0;     /* 正在拖音量条，此时按下/移动不移动窗口 */
 static int   g_barTracking = 0;    /* 已在等 WM_MOUSELEAVE */
 
-/* 悬停控制条：⏯ / -15s / +15s / ✕，右上角一排（方形按钮） */
-#define BAR_BTN_N 4
-#define BAR_BTN_W 24
-#define BAR_BTN_H 24
+/* 悬停控制条（迷你播放器）：音量 + -15 / +15 / ⏯ / ★ / ✕，右上角一排；
+ * 音量条在按钮左侧，宽度固定，避免把整条拉满盖住字幕 */
+#define BAR_BTN_N    5
+#define BAR_BTN_W    24
+#define BAR_BTN_H    24
+#define BAR_VOL_ICON 14   /* 扬声器图标宽度 */
+#define BAR_VOL_H    8    /* 音量条粗细（与主界面音量条同款实心圆角条） */
+#define BAR_VOL_W    64   /* 音量条宽度上限 */
 
 /* 圆角填充小按钮，避免方块底色看起来"被拉长" */
 static void FillRoundRect(HDC dc, const RECT *b, COLORREF fill, int rad)
@@ -15373,6 +15464,134 @@ static int BarBtnAt(const RECT *rc, POINT pt)
         if (PtInRect(&b, pt)) return i;
     }
     return -1;
+}
+
+/* 音量条：按钮左侧固定宽度一段，与按钮同高居中对齐；窗口太窄时返回空矩形（不画也不响应） */
+static RECT BarVolRect(const RECT *rc)
+{
+    RECT b = BarBtnRect(rc, 0), r;
+    int x0 = rc->left + 8 + BAR_VOL_ICON + 4;
+    int x1 = b.left - 10;
+    SetRectEmpty(&r);
+    if (x1 - x0 < 20) return r;
+    if (x1 - x0 > BAR_VOL_W) x0 = x1 - BAR_VOL_W;   /* 上限 64px，不铺满整条 */
+    r.left = x0;
+    r.right = x1;
+    r.top = b.top + BAR_BTN_H / 2 - BAR_VOL_H / 2;
+    r.bottom = r.top + BAR_VOL_H;
+    return r;
+}
+
+/* 悬停控制区整体范围：光标落在其中就显示控制条（含音量条与扬声器图标） */
+static RECT BarCtrlRect(const RECT *rc)
+{
+    RECT b = BarBtnRect(rc, 0), v = BarVolRect(rc), r;
+    SetRect(&r, rc->left + 6, b.top - 2, rc->right - 2, b.bottom + 2);
+    if (!IsRectEmpty(&v) && v.left - 24 < r.left) r.left = v.left - 24;   /* 含扬声器图标 */
+    return r;
+}
+
+/* 命中音量条（纵向放宽，便于抓取） */
+static int BarVolAt(const RECT *rc, POINT pt)
+{
+    RECT v = BarVolRect(rc), z;
+    if (IsRectEmpty(&v)) return 0;
+    z = v;
+    InflateRect(&z, 4, 7);
+    return PtInRect(&z, pt);
+}
+
+/* 按横坐标把音量映射到 0..100；走 SetVolumeValue 统一路径（解除静音、同步滑块） */
+static void BarSetVolFromX(const RECT *rc, int x)
+{
+    RECT v = BarVolRect(rc);
+    int span = v.right - v.left;
+    int val;
+    if (span <= 0) return;
+    val = (int)((long long)(x - v.left) * 100 / span);
+    if (val < 0) val = 0;
+    if (val > 100) val = 100;
+    if (val != g_volume) SetVolumeValue(val);
+}
+
+/* 小扬声器图标：提示左侧这段是可拖动的音量条 */
+static void DrawSpkIcon(HDC dc, const RECT *b, COLORREF col)
+{
+    int cy = (b->top + b->bottom) / 2;
+    int w = b->right - b->left;
+    POINT p[6];
+    HBRUSH br = CreateSolidBrush(col);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    p[0].x = b->left;              p[0].y = cy - 2;
+    p[1].x = b->left + w / 3;      p[1].y = cy - 2;
+    p[2].x = b->left + w * 2 / 3;  p[2].y = cy - 6;
+    p[3].x = b->left + w * 2 / 3;  p[3].y = cy + 6;
+    p[4].x = b->left + w / 3;      p[4].y = cy + 2;
+    p[5].x = b->left;              p[5].y = cy + 2;
+    Polygon(dc, p, 6);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(br);
+}
+
+/* 控制条星标的目标剧集：正在播放优先，否则选中的那集；
+ * 已缓存视图只有本地文件，按哈希找回原剧集才能对上收藏表 */
+static Episode* BarFavEp(Podcast **outPod)
+{
+    Podcast *p = NULL;
+    Episode *e = PlayingEpisode(&p);
+    if (!e) e = SelectedEpisode(&p);
+    if (!e) return NULL;
+    if (e->localFile) {
+        Episode *src = e->cacheHash ? FindEpByCacheHash(e->cacheHash, &p) : NULL;
+        if (!src) return NULL;
+        e = src;
+    }
+    if (!p || !p->feedUrl || !e->url) return NULL;
+    if (outPod) *outPod = p;
+    return e;
+}
+
+/* 当前星标状态：1=已收藏 0=未收藏（没有可收藏的剧集时也返回 0，星标画成空心） */
+static int BarFavOn(void)
+{
+    Podcast *p = NULL;
+    Episode *e = BarFavEp(&p);
+    return (e && FavHas(LastEpHash(p->feedUrl), e->url)) ? 1 : 0;
+}
+
+/* 星标点击：收藏/取消收藏当前剧集，与列表右键同一套收藏表 */
+static void ToggleBarFav(void)
+{
+    Podcast *p = NULL;
+    Episode *e = BarFavEp(&p);
+    unsigned int h;
+    int on;
+    if (!e) return;
+    h = LastEpHash(p->feedUrl);
+    on = FavHas(h, e->url);
+    FavSet(h, e->url, on ? 0 : 1);
+    SetStatusTemp(tr(on ? TR_FAV_OFF : TR_FAV_ON));
+    if (g_favOnly) {
+        FillEpisodeList();
+        SyncScrollBar(g_vsEp);
+    } else if (g_curPod >= 0 && g_curPod < g_podCount && &g_pods[g_curPod] == p) {
+        /* 列表标题的 ★ 前缀要跟着变：只在当前视图正显示该播客时刷那一行 */
+        int i, row = -1;
+        for (i = 0; i < p->epCount; i++)
+            if (&p->eps[i] == e) break;
+        if (i < p->epCount) row = RowOfEpIdx(i);
+        if (row >= 0) {
+            LVITEMW li;
+            ZeroMemory(&li, sizeof(li));
+            li.mask = LVIF_TEXT;
+            li.iItem = row;
+            li.iSubItem = 0;
+            li.pszText = (wchar_t*)EpListTitle(p, i);
+            SendMessageW(g_listEp, LVM_SETITEMW, 0, (LPARAM)&li);
+        }
+    }
 }
 
 /* 拿到要显示的字幕文本：当前条目；字幕间隙时沿用上一条，不要跳回第一条 */
@@ -15504,16 +15723,51 @@ static LRESULT CALLBACK SubBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             SelectObject(hdc, old);
             DeleteObject(hf);
         }
-        if (g_barHoverBtn >= 0) {
-            /* 悬停时右上角出现控制条：⏯ / -15s / +15s / ✕ */
+        if (g_barShow) {
+            /* 悬停时右上角出现迷你控制条：音量 + -15 / +15 / ⏯ / ★ / ✕ */
+            RECT vr = BarVolRect(&rc);
             int i;
+            if (!IsRectEmpty(&vr)) {
+                RECT ir;
+                HBRUSH tb, ab;
+                HGDIOBJ ob, op;
+                int fill;
+                /* 扬声器图标紧贴音量条左侧（不是窗口左缘），否则中间一长段空白 */
+                SetRect(&ir, vr.left - 6 - BAR_VOL_ICON, vr.top - 3,
+                        vr.left - 6, vr.bottom + 3);
+                DrawSpkIcon(hdc, &ir, ThText());
+                tb = CreateSolidBrush(ThTrack());
+                ob = SelectObject(hdc, tb);
+                op = SelectObject(hdc, GetStockObject(NULL_PEN));
+                RoundRect(hdc, vr.left, vr.top, vr.right, vr.bottom, BAR_VOL_H, BAR_VOL_H);
+                fill = vr.left + (int)((long long)(vr.right - vr.left) * g_volume / 100);
+                if (fill > vr.left + 4) {
+                    ab = CreateSolidBrush(ThAccent());
+                    SelectObject(hdc, ab);
+                    RoundRect(hdc, vr.left, vr.top, fill, vr.bottom, BAR_VOL_H, BAR_VOL_H);
+                    DeleteObject(ab);
+                }
+                SelectObject(hdc, op);
+                SelectObject(hdc, ob);
+                DeleteObject(tb);
+            }
             for (i = 0; i < BAR_BTN_N; i++) {
                 RECT b = BarBtnRect(&rc, i);
                 int cx, cy;
                 if (i == g_barHoverBtn) FillRoundRect(hdc, &b, ThFlyHover(), 10);
                 cx = (b.left + b.right) / 2;
                 cy = (b.top + b.bottom) / 2;
-                if (i == 0) {
+                if (i == 0 || i == 1) {
+                    /* -15 / +15 秒：文字按钮 */
+                    HFONT f = CreateFontW(-10, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                                          DEFAULT_CHARSET, 0, 0, DEFAULT_QUALITY, 0, L"Segoe UI");
+                    HFONT of = (HFONT)SelectObject(hdc, f);
+                    SetTextColor(hdc, ThText());
+                    DrawTextW(hdc, i == 0 ? L"-15" : L"+15", -1, &b,
+                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(hdc, of);
+                    DeleteObject(f);
+                } else if (i == 2) {
                     HBRUSH pb = CreateSolidBrush(ThText());
                     if (g_playState == 1) {   /* 播放中 → 暂停图标 */
                         RECT r1, r2;
@@ -15531,15 +15785,33 @@ static LRESULT CALLBACK SubBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                         SelectObject(hdc, obr);
                     }
                     DeleteObject(pb);
-                } else if (i == 1 || i == 2) {
-                    HFONT f = CreateFontW(-10, 0, 0, 0, FW_NORMAL, 0, 0, 0,
-                                          DEFAULT_CHARSET, 0, 0, DEFAULT_QUALITY, 0, L"Segoe UI");
-                    HFONT of = (HFONT)SelectObject(hdc, f);
-                    SetTextColor(hdc, ThText());
-                    DrawTextW(hdc, i == 1 ? L"-15" : L"+15", -1, &b,
-                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    SelectObject(hdc, of);
-                    DeleteObject(f);
+                } else if (i == 3) {
+                    /* 星标：已收藏黄色实心，未收藏镂空（与主界面收藏开关同一个黄） */
+                    static const COLORREF STAR_ON = RGB(255, 190, 60);
+                    int on = BarFavOn();
+                    POINT sp[10];
+                    HPEN pen = CreatePen(PS_SOLID, 1, on ? STAR_ON : ThDim());
+                    HGDIOBJ op = SelectObject(hdc, pen);
+                    int k;
+                    for (k = 0; k < 10; k++) {
+                        double a = (-90.0 + k * 36.0) * 3.14159265358979 / 180.0;
+                        int rad = (k & 1) ? 3 : 8;
+                        sp[k].x = cx + (int)(rad * cos(a));
+                        sp[k].y = cy + (int)(rad * sin(a));
+                    }
+                    if (on) {
+                        HBRUSH sb = CreateSolidBrush(STAR_ON);
+                        HGDIOBJ ob = SelectObject(hdc, sb);
+                        Polygon(hdc, sp, 10);
+                        SelectObject(hdc, ob);
+                        DeleteObject(sb);
+                    } else {
+                        HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                        Polygon(hdc, sp, 10);
+                        SelectObject(hdc, ob);
+                    }
+                    SelectObject(hdc, op);
+                    DeleteObject(pen);
                 } else {
                     HPEN pen = CreatePen(PS_SOLID, 2, ThText());
                     HGDIOBJ op = SelectObject(hdc, pen);
@@ -15559,7 +15831,21 @@ static LRESULT CALLBACK SubBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_RBUTTONUP:
         PauseResume();           /* 右键：暂停/继续 */
         return 0;
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
+        POINT cur;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        cur.x = GET_X_LPARAM(lParam);
+        cur.y = GET_Y_LPARAM(lParam);
+        if (g_barShow && BarVolAt(&rc, cur)) {
+            /* 音量条：按下即设值、拖动连续调；这段不参与窗口拖动 */
+            g_barVolDrag = 1;
+            g_barMoved = 1;
+            SetCapture(hwnd);
+            BarSetVolFromX(&rc, cur.x);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         SetCapture(hwnd);
         GetCursorPos(&g_barDragStart);
         {
@@ -15569,17 +15855,28 @@ static LRESULT CALLBACK SubBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         }
         g_barMoved = 0;
         return 0;
+    }
     case WM_MOUSEMOVE:
+        if (g_barVolDrag) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            BarSetVolFromX(&rc, (int)(short)LOWORD(lParam));
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         if (!(wParam & MK_LBUTTON)) {
             POINT cur;
-            RECT rc;
-            int hov;
+            RECT rc, band;
+            int hov, show;
             GetCursorPos(&cur);
             ScreenToClient(hwnd, &cur);
             GetClientRect(hwnd, &rc);
-            hov = BarBtnAt(&rc, cur);
-            if (hov != g_barHoverBtn) {
+            band = BarCtrlRect(&rc);
+            show = PtInRect(&band, cur) ? 1 : 0;
+            hov = show ? BarBtnAt(&rc, cur) : -1;
+            if (hov != g_barHoverBtn || show != g_barShow) {
                 g_barHoverBtn = hov;
+                g_barShow = show;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             if (!g_barTracking) {
@@ -15606,12 +15903,22 @@ static LRESULT CALLBACK SubBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     case WM_MOUSELEAVE:
         g_barTracking = 0;
-        if (g_barHoverBtn >= 0) { g_barHoverBtn = -1; InvalidateRect(hwnd, NULL, FALSE); }
+        /* 拖音量时鼠标移出窗口仍在捕获中，控制条不能收起，否则拖到一半就断 */
+        if (!g_barVolDrag && (g_barHoverBtn >= 0 || g_barShow)) {
+            g_barHoverBtn = -1;
+            g_barShow = 0;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
         return 0;
     case WM_LBUTTONUP: {
         POINT cur;
         RECT rc;
         int btn;
+        if (g_barVolDrag) {   /* 音量拖动结束：不再走按钮/拖动判定 */
+            g_barVolDrag = 0;
+            ReleaseCapture();
+            return 0;
+        }
         ReleaseCapture();
         GetCursorPos(&cur);
         ScreenToClient(hwnd, &cur);
@@ -15619,18 +15926,20 @@ static LRESULT CALLBACK SubBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         btn = BarBtnAt(&rc, cur);
         if (!g_barMoved && btn >= 0) {
             if (btn == 0) {
-                PauseResume();
-            } else if (btn == 1) {
                 PostMessageW(g_hwnd, WM_APP_REMOTE_SEEK, 0, 0);   /* 后退 15s */
-            } else if (btn == 2) {
+            } else if (btn == 1) {
                 PostMessageW(g_hwnd, WM_APP_REMOTE_SEEK, 1, 0);   /* 前进 15s */
+            } else if (btn == 2) {
+                PauseResume();
+            } else if (btn == 3) {
+                ToggleBarFav();   /* 星标：收藏/取消收藏当前剧集 */
             } else {
                 /* 点叉叉：关闭外挂字幕（等同关闭按钮） */
                 ShowWindow(hwnd, SW_HIDE);
                 g_subEnabled = 0;
                 if (g_btnSubOn) SetWindowTextW(g_btnSubOn, tr(TR_SUB_OFF));
             }
-            InvalidateRect(hwnd, NULL, TRUE);   /* 播放/暂停图标随状态刷新 */
+            InvalidateRect(hwnd, NULL, TRUE);   /* 播放/暂停、星标随状态刷新 */
         } else if (!g_barMoved && g_subCurIdx >= 0 && g_subCurIdx < g_subCueCount) {
             PlayerSeekToSec(g_subCues[g_subCurIdx].start);
         }
@@ -15638,20 +15947,40 @@ static LRESULT CALLBACK SubBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        {
+            /* 光标在音量条上：滚轮调音量（每次 5） */
+            POINT cur;
+            RECT rc;
+            GetCursorPos(&cur);
+            ScreenToClient(hwnd, &cur);
+            GetClientRect(hwnd, &rc);
+            if (BarVolAt(&rc, cur)) {
+                int v = g_volume + (delta > 0 ? 5 : -5);
+                if (v < 0) v = 0;
+                if (v > 100) v = 100;
+                if (v != g_volume) {
+                    SetVolumeValue(v);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return 0;
+            }
+        }
         /* 滚轮切换上/下一条字幕并跳转。
          * 锚点用“上次显示的那条”：两条字幕之间的空隙里 g_subCurIdx 是 -1，
          * 若按 0 起算，上滚会把 idx 夹到 0 而 seek 到第 1 条（通常是 00:00），
          * 表现为莫名跳回音频开头。 */
-        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        int idx = g_subCurIdx >= 0 ? g_subCurIdx : g_subShownIdx;
-        if (idx < 0 || idx >= g_subCueCount) return 0;
-        idx += (delta > 0) ? -1 : 1;
-        if (idx < 0) idx = 0;
-        if (idx >= g_subCueCount) idx = g_subCueCount - 1;
-        g_subCurIdx = idx; g_subShownIdx = idx;
-        g_subSeekTick = GetTickCount();
-        PlayerSeekToSec(g_subCues[idx].start);
-        InvalidateRect(hwnd, NULL, TRUE);
+        {
+            int idx = g_subCurIdx >= 0 ? g_subCurIdx : g_subShownIdx;
+            if (idx < 0 || idx >= g_subCueCount) return 0;
+            idx += (delta > 0) ? -1 : 1;
+            if (idx < 0) idx = 0;
+            if (idx >= g_subCueCount) idx = g_subCueCount - 1;
+            g_subCurIdx = idx; g_subShownIdx = idx;
+            g_subSeekTick = GetTickCount();
+            PlayerSeekToSec(g_subCues[idx].start);
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
         return 0;
     }
     case WM_EXITSIZEMOVE: {
@@ -16665,6 +16994,8 @@ static void ApplyLanguage(void)
         SetWindowTextW(g_stFormat, fi);
     }
     /* 简介/字幕 tab 与开关文案 */
+    if (g_btnTabPod)   SetWindowTextW(g_btnTabPod,   tr(TR_PODCAST_TAB));
+    if (g_btnTabRadio) SetWindowTextW(g_btnTabRadio, tr(TR_RADIO_TAB));
     if (g_btnSubView) SetWindowTextW(g_btnSubView, tr(TR_SUB_VIEW_DESC));
     if (g_btnSubTab)  SetWindowTextW(g_btnSubTab,  tr(TR_SUB_VIEW_LIST));
     if (g_btnSubChap) SetWindowTextW(g_btnSubChap, tr(TR_SUB_VIEW_CHAPTERS));
@@ -17162,9 +17493,11 @@ typedef struct MenuItemDataS {
 #define MENU_ARROW_COL_W  40
 #define MENU_RIGHT_PAD     6
 
-/* 系统标准菜单字体（懒创建，全程序复用） */
+/* 菜单字体：跟随界面字号（设置里的字号级别也放大菜单），
+ * 没有 g_font 时退回系统菜单字体 */
 static HFONT MenuFont(void)
 {
+    if (g_font) return g_font;
     if (!g_menuFont) {
         NONCLIENTMETRICSW ncm;
         ncm.cbSize = sizeof(ncm);
@@ -17395,9 +17728,7 @@ static void OnSettingsButton(void)
 
     MenuAdd(menu, 0, 1, tr(TR_M_OPEN_CACHE));
     MenuAdd(menu, 0, 2, tr(TR_M_CHANGE_CACHE));
-    /* 恢复默认目录已并入“更改缓存目录”弹窗里的按钮；自动清理取消，
-     * 只保留手动清理（清理失效/无用缓存） */
-    MenuAdd(menu, 0, 34, tr(TR_M_CLEAN_ORPHAN));
+    /* 自动清理已取消，只保留手动清理；清理入口下移到菜单底部（破坏性操作单独成区） */
     {
         /* 自动刷新：关 / 30 / 60 / 120 / 360 分钟，单选勾选 */
         static const int arms[] = { 30, 60, 120, 360 };
@@ -17444,6 +17775,8 @@ static void OnSettingsButton(void)
         g_fontLevel == 0 ? tr(TR_FONT_S) : g_fontLevel == 1 ? tr(TR_FONT_M) : tr(TR_FONT_L));
     MenuAdd(menu, 0, 6, fontItem);
     MenuAddSep(menu);
+    /* 清理缓存与程序痕迹：会删文件和防火墙规则，与普通设置隔开放在最下方 */
+    MenuAdd(menu, 0, 34, tr(TR_M_CLEAN_ORPHAN));
     MenuAdd(menu, 0, 51, tr(TR_M_LISTENBRAINZ));   /* ListenBrainz 放在关于前面 */
     MenuAdd(menu, 0, 7, tr(TR_M_ABOUT));
 
@@ -19758,6 +20091,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 DrawEdge(hdc, &b, EDGE_SUNKEN, BF_RECT);
             }
         }
+        /* 音量电平：滑块下沿一条 4px 圆头指示（父窗口自绘，简单可控） */
+        if (g_meterRect.right > g_meterRect.left) {
+            RECT mr = g_meterRect;
+            int mw = (int)((long long)(mr.right - mr.left) * g_meterLevel / 100);
+            FillRect(hdc, &mr, g_bgBrush ? g_bgBrush : GetSysColorBrush(COLOR_BTNFACE));
+            if (mw > 4) {
+                HBRUSH mb = CreateSolidBrush(ThBlue());
+                HGDIOBJ ob = SelectObject(hdc, mb);
+                HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+                RoundRect(hdc, mr.left, mr.top, mr.left + mw, mr.bottom, 4, 4);
+                SelectObject(hdc, op);
+                SelectObject(hdc, ob);
+                DeleteObject(mb);
+            }
+        }
+
         /* 过滤输入框外圈 1px：让输入框与右侧两个开关在视觉上成组 */
         if (g_editFilter && g_rcFilterFrame.right > g_rcFilterFrame.left) {
             HBRUSH fb = CreateSolidBrush(ThBtnBorder());
@@ -20724,7 +21073,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_meterLevel < 2) g_meterLevel = 0;
             if (g_meterLevel != g_meterShown) {
                 g_meterShown = g_meterLevel;
-                if (g_sldVol) InvalidateRect(g_sldVol, NULL, FALSE);
+                if (g_meterRect.right > g_meterRect.left)
+                    InvalidateRect(g_hwnd, &g_meterRect, FALSE);
             }
         }
         if (g_playState == 1 && !g_seeking && g_pbHasPlayer) {
