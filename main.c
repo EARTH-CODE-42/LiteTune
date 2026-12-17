@@ -524,6 +524,7 @@ typedef struct StreamCache {
     long long maxEnd;             /* 已下载数据的最远结尾（长度未知时兜底） */
     long long seekTo;             /* >=0：下载线程改从该绝对偏移重新开始 */
     int failed, abort;
+    volatile LONG seekEpoch;      /* 定位代次：>0 时打断正在等待的 ScEnsureFrom */
     HINTERNET hReq;               /* 当前下载请求：用于打断阻塞读 */
 } StreamCache;
 
@@ -924,7 +925,9 @@ static int ScCoversAbs(StreamCache *sc, long long off)
 {
     long long end, total, dlp;
     int failed;
+    LONG epoch;
     if (!sc || off < 0) return 0;
+    epoch = InterlockedCompareExchange(&sc->seekEpoch, 0, 0);
     EnterCriticalSection(&sc->cs);
     end = ScContigEndLocked(sc, off);
     total = sc->total;
@@ -939,6 +942,9 @@ static int ScCoversAbs(StreamCache *sc, long long off)
     }
     for (;;) {
         if (stop && *stop) return 0;
+        /* 又来了新的定位：放弃这次等待，让解码线程去处理更新的目标；
+         * 否则旧目标没等到数据，声音与预缓冲就一直挂在已经被放弃的位置上 */
+        if (InterlockedCompareExchange(&sc->seekEpoch, 0, 0) != epoch) return 0;
         EnterCriticalSection(&sc->cs);
         end = ScContigEndLocked(sc, off);
         total = sc->total;
@@ -2684,8 +2690,9 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
 
     /* 进度条语义：蓝色只表示“已缓冲”的部分（不再是滑块左侧全部）。
      * 边下边播按已下载比例画；整段已缓存则整条都是已缓冲。
-     * 音量条仍按原样填充已调部分。 */
-    if (sld == g_sldSeek && g_pbHasPlayer) {
+     * 注意：续播还没真正开播时 g_sc 尚未建立，这里必须什么都不画——
+     * 旧代码在这时掉进音量条分支，按续播位置从左边填了一整段蓝。 */
+    if (sld == g_sldSeek) {
         HBRUSH bb = CreateSolidBrush(ThAccent());
         HGDIOBJ obb = SelectObject(hdc, bb);
         if (g_sc) {
@@ -2707,7 +2714,7 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
                 }
             }
             LeaveCriticalSection(&g_sc->cs);
-        } else if (g_dur100ns > 0) {
+        } else if (g_pbHasPlayer && g_dur100ns > 0) {
             RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, barH, barH);
         }
         SelectObject(hdc, obb);
@@ -22139,6 +22146,7 @@ struct PbPlayer {
     volatile LONG mute;
     volatile LONG seekReq;
     volatile LONG seekMs;
+    volatile LONG seekGen;        /* 定位代次：解码线程据此放弃过期的定位结果 */
     volatile LONG canSeek;       /* 本地且解码器支持随机定位 */
     int       isRadio;
     wchar_t  *url;
@@ -23424,6 +23432,7 @@ static int PumpSession(PbPlayer *p)
 
             /* seek 请求 */
             if (InterlockedExchange(&p->seekReq, 0)) {
+                LONG gen = InterlockedCompareExchange(&p->seekGen, 0, 0);
                 long long ms = (LONG)InterlockedCompareExchange(&p->seekMs, 0, 0);
                 long long tf = ms * (long long)p->srcRate / 1000;
                 ma_uint64 total = 0;
@@ -23449,9 +23458,15 @@ static int PumpSession(PbPlayer *p)
                 } else {
                     ma_decoder_get_length_in_pcm_frames(&dec, &total);
                 }
+                /* 等待期间又来了新定位：本次结果作废，回到循环去处理新目标。
+                 * 不丢弃的话，声音会先跳到旧目标、预缓冲也继续挂在旧位置上 */
+                if (InterlockedCompareExchange(&p->seekGen, 0, 0) != gen)
+                    continue;
                 if (!done) {
                     if (total > 0 && (ma_uint64)tf > total) tf = (long long)total;
                     done = (ma_decoder_seek_to_pcm_frame(&dec, (ma_uint64)tf) == MA_SUCCESS);
+                    if (InterlockedCompareExchange(&p->seekGen, 0, 0) != gen)
+                        continue;
                 }
                 if (done) {
                     ClearRing(p);
@@ -23661,6 +23676,14 @@ void PbSeekMs(PbPlayer *p, long long ms)
     InterlockedExchange(&p->seekMs, (LONG)ms);
     InterlockedExchange(&p->posMs, (LONG)ms);
     InterlockedExchange(&p->seekReq, 1);
+    InterlockedIncrement(&p->seekGen);   /* 让解码线程放弃正在处理的旧目标 */
+    if (p->sc) {
+        /* 打断解码线程里可能还卡着的“等旧目标数据”：唤醒 60ms 轮询并
+         * 改代次，ScEnsureFrom 会立刻返回，随后按新目标重来 */
+        StreamCache *sc = (StreamCache*)p->sc;
+        InterlockedIncrement(&sc->seekEpoch);
+        if (sc->ev) SetEvent(sc->ev);
+    }
     ClearRing(p);
 }
 
