@@ -429,6 +429,7 @@ static HWND     g_sldVol, g_stVol, g_stFormat;
 static volatile LONG g_pcmPeak = 0;
 static int      g_meterLevel = 0;    /* 平滑后的显示值 */
 static int      g_meterShown = -1;   /* 上次重绘的值，相等就不重绘 */
+static HWND     g_hoverBtn = NULL;   /* 当前鼠标悬停的 owner-draw 按钮（悬停底色用） */
 static HWND     g_listPod, g_listEp, g_editDesc;
 static HWND     g_editFilter;      /* 剧集标题即时过滤框 */
 static RECT     g_rcFilterFrame;   /* 过滤框外圈 1px 细边（父窗口绘制） */
@@ -1352,7 +1353,7 @@ enum {
     TR_F_COPYRIGHT, TR_F_FEEDURL, TR_F_PUBDATE, TR_F_LOCALFILE, TR_F_LINK,
     TR_TIP_PODCAST_FMT, TR_TIP_PUBDATE_FMT, TR_TIP_DUR_FMT,
     TR_CACHE_VIEW_DESC,
-    TR_INPUT_TITLE, TR_OK, TR_CANCEL, TR_IB_OPML, TR_IB_M3U,
+    TR_INPUT_TITLE, TR_OK, TR_CANCEL, TR_YES, TR_NO, TR_IB_OPML, TR_IB_M3U,
     TR_DUP_FEED, TR_MAX_FEEDS,
     TR_M_OPEN_CACHE, TR_M_CHANGE_CACHE, TR_M_DEFAULT_CACHE,
     TR_M_CACHE_CLEAN, TR_CC_OFF, TR_CC_DAYS_FMT, TR_CC_SET_FMT,
@@ -1467,7 +1468,7 @@ static const wchar_t *tr(int id)
         L"【已缓存】\r\n本地缓存音频共 %d 个，无需联网即可播放。\r\n\r\n"
             L"缓存内容来自各播客已播放（自动下载）的音频；更改缓存目录请用右上角设置按钮。",
         L"添加播客订阅",
-        L"确定", L"取消", L"从 OPML 文件导入...", L"从 m3u 文件导入...",
+        L"确定", L"取消", L"是", L"否", L"从 OPML 文件导入...", L"从 m3u 文件导入...",
         L"该订阅地址已存在", L"订阅数量已达上限",
         L"打开缓存目录", L"更改缓存目录...", L"恢复默认目录",
         L"自动清理缓存", L"关", L"%d 天", L"自动清理缓存：%s",
@@ -1630,7 +1631,7 @@ static const wchar_t *tr(int id)
             L"Audio is cached automatically when played. Use the Settings button "
             L"at the top-right to change the cache folder.",
         L"Add Podcast Feed",
-        L"OK", L"Cancel", L"Import from OPML file...", L"Import from m3u file...",
+        L"OK", L"Cancel", L"Yes", L"No", L"Import from OPML file...", L"Import from m3u file...",
         L"This feed already exists", L"Maximum number of feeds reached",
         L"Open Cache Folder", L"Change Cache Folder...", L"Restore Default Folder",
         L"Auto-Clean Cache", L"Off", L"%d days", L"Auto-clean cache: %s",
@@ -1830,6 +1831,7 @@ static COLORREF ThAccent(void)  { return RGB(0,120,215);  }                     
 static COLORREF ThBtnBg(void)       { return g_darkMode ? RGB(50,50,58) : RGB(240,240,242); }
 static COLORREF ThBtnPressed(void)  { return g_darkMode ? RGB(24,24,28) : RGB(205,205,210); }
 static COLORREF ThBtnBorder(void)   { return g_darkMode ? RGB(86,86,96) : RGB(160,160,166); }
+static COLORREF ThHover(void)       { return g_darkMode ? RGB(46,46,52) : RGB(232,240,250); }  /* 按钮悬停底 */
 
 /* ---- 表头主题（DrawHeaderItem / HeaderProc WM_PAINT 补白） ---- */
 static COLORREF ThHeaderBg(void)     { return g_darkMode ? RGB(46,46,52) : RGB(240,240,242); }
@@ -2128,6 +2130,15 @@ static BOOL CALLBACK MsgBoxBtnEnum(HWND btn, LPARAM lp)
     wchar_t cls[16];
     (void)lp;
     if (GetClassNameW(btn, cls, 16) && _wcsicmp(cls, L"Button") == 0) {
+        /* 系统消息框的按钮文字跟随系统语言（中文系统上是“确定/是/否”），
+         * 界面切到 English 时必须按控件 ID 换成当前语言的文案 */
+        int id = GetDlgCtrlID(btn);
+        const wchar_t *label = (id == IDOK)     ? tr(TR_OK)
+                             : (id == IDCANCEL) ? tr(TR_CANCEL)
+                             : (id == IDYES)    ? tr(TR_YES)
+                             : (id == IDNO)     ? tr(TR_NO)
+                             : NULL;
+        if (label) SetWindowTextW(btn, label);
         /* 去掉按钮类型低 4 位改自绘；默认键身份由对话框模板的 defID 保留，
          * 绘制时用 ODS_DEFAULT 补主色描边 */
         SetWindowLongPtrW(btn, GWL_STYLE,
@@ -10685,12 +10696,33 @@ static void SetEpisodeColumns(int cached)
     int widths[3], i;
     if (cached) {
         RECT rc;
+        int need = 46;
+        /* 已缓存视图的列宽是算出来的，不受用户拖拽控制：时长列要同时装下
+         * 表头文字（Duration / 时长）和 "01:51:36" 这种值，否则会被硬裁 */
+        {
+            HDC dc = GetDC(g_listEp);
+            if (dc) {
+                HFONT f = (HFONT)SendMessageW(g_listEp, WM_GETFONT, 0, 0);
+                HGDIOBJ oldf;
+                SIZE sz;
+                if (!f) f = g_font;
+                oldf = SelectObject(dc, f);
+                GetTextExtentPoint32W(dc, L"01:51:36", 8, &sz);
+                need = sz.cx + 22;
+                GetTextExtentPoint32W(dc, titles[2], (int)wcslen(titles[2]), &sz);
+                if (need < sz.cx + 22) need = sz.cx + 22;
+                SelectObject(dc, oldf);
+                ReleaseDC(g_listEp, dc);
+            }
+        }
         GetClientRect(g_listEp, &rc);
         widths[0] = 84;
-        widths[2] = 46;
+        widths[2] = need;
         widths[1] = (rc.right - rc.left) - widths[0] - widths[2] - 24;
         if (widths[1] < 60) widths[1] = 60;
     } else {
+        /* 普通视图三列完全按用户拖出来的宽度（退出时回写 g_colW）；
+         * 超出可视区时用自绘的 g_hsEp 横向滚动，不自动改列宽 */
         widths[0] = g_colW[0]; widths[1] = g_colW[1]; widths[2] = g_colW[2];
     }
     while (SendMessageW(g_listEp, LVM_DELETECOLUMN, 0, 0)) {}
@@ -10742,6 +10774,16 @@ static int RowOfEpIdx(int ep)
     for (i = 0; i < g_epMapCount; i++)
         if (g_epMap[i] == ep) return i;
     return -1;
+}
+
+/* 列表日期列只显示到天（"YYYY/MM/DD"），完整时分看行悬停提示 */
+static const wchar_t* EpListDateShort(const wchar_t *full)
+{
+    static wchar_t buf[16];
+    if (!full || !*full) return L"";
+    wcsncpy(buf, full, 10);
+    buf[10] = 0;
+    return buf;
 }
 
 /* 列表标题：订阅视图里已收藏的剧集加 ★ 前缀（静态缓冲，插入即被 ListView 复制） */
@@ -10807,7 +10849,7 @@ static void FillEpisodeList(void)
         lvi.iSubItem = 1;
         lvi.pszText = g_viewCached
             ? p->eps[i].title
-            : (p->eps[i].dateKey ? p->eps[i].dateText : L"");
+            : (wchar_t*)EpListDateShort(p->eps[i].dateKey ? p->eps[i].dateText : L"");
         SendMessageW(g_listEp, LVM_SETITEMW, 0, (LPARAM)&lvi);
 
         FmtTime(p->eps[i].durationSec, dur, 16);
@@ -12880,6 +12922,9 @@ static int  g_clFiles = 0;
 static int  g_clDone = 0;
 static wchar_t g_clStatText[96];
 
+/* 扁平按钮底（定义在主窗口绘制段，这里先声明） */
+static void DrawFlatBtnBase(const DRAWITEMSTRUCT *di, int active, int borderless);
+
 static void ClRefreshStats(HWND hwnd)
 {
     int files = 0;
@@ -12899,9 +12944,7 @@ static void ClDrawItem(const DRAWITEMSTRUCT *di)
     GetWindowTextW(di->hwndItem, txt, 64);
     if (di->CtlID == IDOK || di->CtlID == IDCANCEL ||
         di->CtlID == CL_BTN_DELFW || di->CtlID == CL_BTN_FACTORY) {
-        int pressed = (di->itemState & ODS_SELECTED) != 0;
-        FillRectColor(di->hDC, &rc, pressed ? ThBtnPressed() : ThPanel());
-        DrawEdge(di->hDC, &rc, pressed ? EDGE_SUNKEN : EDGE_RAISED, BF_RECT);
+        DrawFlatBtnBase(di, 0, 0);   /* 扁平按钮：与主窗口一致，不再画 3D 边 */
         SetBkMode(di->hDC, TRANSPARENT);
         SetTextColor(di->hDC, ThText());
         of = (HFONT)SelectObject(di->hDC, g_font);
@@ -14708,9 +14751,42 @@ static void TrackTipHide(HWND tip, HWND hwnd)
 
 /* 内容面板与按钮共用：Ctrl+滚轮调字号。
  * 滚动条暗色由 33ms 定时器统一兜底，这里不拦截任何消息。 */
+/* 是否是 owner-draw 按钮：PanelProc 也挂在列表/编辑框上，
+ * 不能按样式位一律当按钮处理（ListBox 的低 4 位会与 BS_* 撞车） */
+static int IsOwnerdrawButton(HWND h)
+{
+    wchar_t cls[16];
+    if (!h) return 0;
+    if (GetClassNameW(h, cls, 16) <= 0) return 0;
+    if (lstrcmpiW(cls, L"Button") != 0) return 0;
+    return (GetWindowLongW(h, GWL_STYLE) & 0xF) == BS_OWNERDRAW;
+}
+
 static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     WNDPROC old;
+    /* owner-draw 按钮悬停：只维护一个全局和两次失效，具体配色由 WM_DRAWITEM 决定 */
+    if (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE) {
+        if (IsOwnerdrawButton(hwnd)) {
+            if (msg == WM_MOUSEMOVE) {
+                if (g_hoverBtn != hwnd) {
+                    HWND prev = g_hoverBtn;
+                    TRACKMOUSEEVENT tme;
+                    g_hoverBtn = hwnd;
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    tme.dwHoverTime = 0;
+                    TrackMouseEvent(&tme);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    if (prev) InvalidateRect(prev, NULL, FALSE);
+                }
+            } else if (g_hoverBtn == hwnd) {
+                g_hoverBtn = NULL;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+        }
+    }
     /* 暗色拖动窗口时，擦背景会被单独呈现成一帧空屏，再画内容 → “消失又出现”。
      * 吞掉 WM_ERASEBKGND：列表/编辑框/按钮的 WM_PAINT 自身会铺满更新区，
      * 背景与内容在同一帧内完成，不再有空帧 */
@@ -16682,17 +16758,46 @@ static void DrawGlyph(HDC hdc, const RECT *rc, int kind, COLORREF col, int fill,
     DeleteObject(br);
 }
 
-/* 开关型按钮统一风格：关=灰色镂空图标+凸起边，开=主色实心图标+凹陷边
- * （反转边框阴影，表达"按下/激活"态） */
-static void DrawIconButton(DRAWITEMSTRUCT *di, int kind, int on)
+/* 扁平按钮底：常态无边框（工具栏图标钮）或 1px 细边（页签/弹窗按钮），
+ * 悬停浅底 + 主色细边，按下更深，激活（开关打开/页签选中）浅强调底。
+ * borderless=1 用于工具栏图标钮：常态与背景同色，不再画 3D 立体边 */
+static void DrawFlatBtnBase(const DRAWITEMSTRUCT *di, int active, int borderless)
 {
     RECT rc = di->rcItem;
-    FillRectColor(di->hDC, &rc, ThWinBg());
-    if (di->itemState & ODS_SELECTED || on)
-        DrawEdge(di->hDC, &rc, EDGE_SUNKEN, BF_RECT);
-    else
-        DrawEdge(di->hDC, &rc, EDGE_RAISED, BF_RECT);
-    DrawGlyph(di->hDC, &rc, kind, on ? ThAccent() : ThDim(), on, 0);
+    int pressed = (di->itemState & ODS_SELECTED) != 0;
+    int hover = (!pressed && di->hwndItem && g_hoverBtn == di->hwndItem);
+    COLORREF bg, edge;
+    HPEN pen;
+    HGDIOBJ op, ob;
+
+    if (pressed)     bg = ThBtnPressed();
+    else if (active) bg = ThSel();
+    else if (hover)  bg = ThHover();
+    else             bg = borderless ? ThWinBg() : ThPanel();
+    FillRectColor(di->hDC, &rc, bg);
+
+    if (pressed)          edge = ThBtnBorder();
+    else if (active)      edge = ThAccent();
+    else if (hover)       edge = ThAccent();
+    else if (!borderless) edge = ThBtnBorder();
+    else return;
+
+    pen = CreatePen(PS_SOLID, 1, edge);
+    op = SelectObject(di->hDC, pen);
+    ob = SelectObject(di->hDC, GetStockObject(NULL_BRUSH));
+    Rectangle(di->hDC, rc.left, rc.top, rc.right, rc.bottom);
+    SelectObject(di->hDC, ob);
+    SelectObject(di->hDC, op);
+    DeleteObject(pen);
+}
+
+/* 开关型按钮统一风格：常态灰色镂空图标，悬停文字色，开=主色实心图标+浅强调底 */
+static void DrawIconButton(DRAWITEMSTRUCT *di, int kind, int on)
+{
+    COLORREF ic = on ? ThAccent()
+                     : (di->hwndItem && g_hoverBtn == di->hwndItem) ? ThText() : ThDim();
+    DrawFlatBtnBase(di, on, 1);
+    DrawGlyph(di->hDC, &di->rcItem, kind, ic, on, 0);
 }
 
 /* 控件 ID → 图标种类；*on 返回是否按下态，不认识返回 -1 */
@@ -19429,6 +19534,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SubclassForFontWheel(g_btnDir);
         SubclassForFontWheel(g_btnCache);
         SubclassForFontWheel(g_btnPhone);
+        SubclassForFontWheel(g_btnSpeed);
         SubclassForFontWheel(g_editFilter);
         SubclassForFontWheel(g_btnFavOnly);
         SubclassForFontWheel(g_btnSubView);
@@ -19606,9 +19712,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                        : (di->CtlID == IDC_BTN_CHAPTERS) ? (g_subInDesc == 2)
                        : (di->CtlID == IDC_BTN_TABPOD) ? (g_activeTab == 0)
                        : (g_activeTab == 1);
-                int active = pressed || on;   /* 鼠标按下 OR 逻辑激活 → sunken */
-                FillRectColor(di->hDC, &rc, active ? ThBtnPressed() : ThPanel());
-                DrawEdge(di->hDC, &rc, active ? EDGE_SUNKEN : EDGE_RAISED, BF_RECT);
+                int active = pressed || on;   /* 鼠标按下 OR 逻辑激活 */
+                DrawFlatBtnBase(di, on, 0);
+                if (active) {
+                    /* 激活页签底部 2px 强调条，替代原来的“凹陷边”表达 */
+                    RECT bar = rc;
+                    bar.top = bar.bottom - 2;
+                    bar.left += 1;
+                    bar.right -= 1;
+                    FillRectColor(di->hDC, &bar, ThAccent());
+                }
                 GetWindowTextW(di->hwndItem, txt, 32);
                 SetBkMode(di->hDC, TRANSPARENT);
                 SetTextColor(di->hDC, ThText());
@@ -19620,15 +19733,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             /* 方形字幕开关：画一个字幕条图标，开=主色实心，关=灰边+斜线 */
             if (di->CtlID == IDC_BTN_SUBON) {
                 RECT rc = di->rcItem;
-                int pressed = (di->itemState & ODS_SELECTED) != 0;
                 int on = g_subEnabled;
-                int active = pressed || on;
                 int cx = (rc.left + rc.right) / 2, cy = (rc.top + rc.bottom) / 2;
                 RECT ir = { cx - 8, cy - 4, cx + 8, cy + 4 };
                 HPEN pen, oldPen;
                 HBRUSH br, oldBr;
-                FillRectColor(di->hDC, &rc, active ? ThBtnPressed() : ThPanel());
-                DrawEdge(di->hDC, &rc, active ? EDGE_SUNKEN : EDGE_RAISED, BF_RECT);
+                DrawFlatBtnBase(di, on, 0);
                 if (on) {
                     br = CreateSolidBrush(ThAccent());
                     oldBr = SelectObject(di->hDC, br);
@@ -19656,11 +19766,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 RECT trc;
                 HFONT oldf;
                 wchar_t txt[16];
-                FillRectColor(di->hDC, &rc, ThWinBg());
-                if (di->itemState & ODS_SELECTED)
-                    DrawEdge(di->hDC, &rc, EDGE_SUNKEN, BF_RECT);
-                else
-                    DrawEdge(di->hDC, &rc, EDGE_RAISED, BF_RECT);
+                DrawFlatBtnBase(di, 0, 0);
                 SpeedText(txt, 16);
                 SetBkMode(di->hDC, TRANSPARENT);
                 SetTextColor(di->hDC, ThText());   /* 普通文字色：蓝色在暗底上看不清 */
@@ -19699,11 +19805,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 POINT star[10];
                 HPEN pen;
                 HGDIOBJ oldPen, oldBrush;
-                FillRectColor(di->hDC, &rc, ThWinBg());
-                if (di->itemState & ODS_SELECTED || g_favOnly)
-                    DrawEdge(di->hDC, &rc, EDGE_SUNKEN, BF_RECT);
-                else
-                    DrawEdge(di->hDC, &rc, EDGE_RAISED, BF_RECT);
+                DrawFlatBtnBase(di, g_favOnly, 1);
                 for (i = 0; i < 10; i++) {
                     double a = (-90.0 + i * 36.0) * 3.14159265358979 / 180.0;
                     int r = (i & 1) ? 4 : 9;
