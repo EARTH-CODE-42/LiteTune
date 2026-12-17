@@ -9140,26 +9140,26 @@ static void StartBatchCache(void)
         g_batch = bc;
     }
 
-    /* 入队：跳过队列已有（去重）和本地已存在的缓存文件 */
+    /* 入队：跳过队列已有（去重）和本地已存在的缓存文件。
+     * 队列跨批次累计：边下边播之后，所有右键下载（单选或多选）都进同一个队列，
+     * 计数按“本次会话已入队总数”显示（0/2、1/2…），不再每批清零——
+     * 原来上一批自然下完就清空 count/head，导致第二次下载又从 0/1 开始 */
     EnterCriticalSection(&bc->cs);
-    /* 上一批已自然下完、线程睡在 CV 上：清空旧 URL、计数归零，
-     * 使本批进度只统计新选剧集（旧文件仍在盘上，下面双检会跳过）。
-     * 重置后条件 head>=count 仍成立，线程不会因伪唤醒提前行动 */
-    if (bc->thread && bc->head >= bc->count) {
-        for (int j = 0; j < bc->count; j++) {
-            free(bc->urls[j]);
-            if (bc->names) free(bc->names[j]);
-        }
-        if (bc->pct) memset(bc->pct, 0, (size_t)bc->cap * sizeof(int));
-        bc->count = bc->head = bc->okCount = bc->doneCount = 0;
-        bc->cur = -1;
-        bc->truncated = 0;
+    {
+        /* 上一批已下完（线程睡在 CV 上）：本轮是“新一批”，
+         * 超上限提示只在真正超上限的那一批里出现 */
+        int wasIdle = (bc->thread != NULL && bc->head >= bc->count);
+        if (wasIdle) bc->truncated = 0;
     }
     for (i = 0; i < total; i++) {
         Episode *e = &p->eps[indices[i]];
         int j, dup = 0;
+        /* 只在“还没处理完”的区间里判重：队列跨批次累计后，
+         * 历史已完成项留在数组里，若仍参与判重，删掉缓存文件后
+         * 再右键下载会被当成重复项而加不进去 */
+        int j0 = (bc->cur >= 0 && bc->cur < bc->count) ? bc->cur : bc->head;
         if (!e->url) continue;
-        for (j = 0; j < bc->count; j++)
+        for (j = j0; j < bc->count; j++)
             if (bc->urls[j] && wcscmp(bc->urls[j], e->url) == 0) { dup = 1; break; }
         if (dup) continue;
         if (e->localFile || EpisodeIsCached(e)) continue;
