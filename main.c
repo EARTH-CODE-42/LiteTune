@@ -7483,6 +7483,7 @@ static void SbAddf(StrBuf *sb, const char *fmt, ...)
 /* 配置里的 lasttab（上次选中的分类哈希）：整份配置读完再解析，顺序无关 */
 static unsigned int g_lastTabHash = 0;
 static int g_lastTabApplied = 0;   /* 首次整表加载时应用一次，避免被后续刷新覆盖 */
+static void TabRawLog(const char *line);   /* 临时诊断 */
 
 /* 解析单行配置（就地修改缓冲）：key=value 或 [feeds] 段的裸 URL */
 static void ParseConfigLine(char *line)
@@ -7496,6 +7497,7 @@ static void ParseConfigLine(char *line)
     while (n > 0 && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ' || s[n-1] == '\t'))
         s[--n] = 0;
     if (*s == 0 || *s == '#' || *s == ';' || *s == '[') return;
+    if (strstr(s, "lastcat")) TabRawLog(s);   /* 临时诊断 */
 
     eq = strchr(s, '=');
     if (eq) {
@@ -7628,8 +7630,9 @@ static void ParseConfigLine(char *line)
                 if (fh != 0 && th != 0) PodTabBindSet(fh, th);
             }
         }
-        else if (strcmp(s, "lasttab") == 0) {
-            /* 上次选中的分类：只记哈希，整份配置读完再解析（顺序无关） */
+        else if (strcmp(s, "lastcat") == 0) {
+            /* 上次选中的分类：只记哈希，整份配置读完再解析（顺序无关）。
+             * 注意键名不能用 lasttab —— 那个已经是“上次的播客/电台页” */
             g_lastTabHash = (unsigned int)strtoul(val, NULL, 16);
         }
         else if (strcmp(s, "cachedir") == 0) {
@@ -7725,11 +7728,33 @@ static void ParseConfigLine(char *line)
     }
 }
 
+/* 临时诊断：把 lasttab 解析结果写 exe 同目录（定位完就删） */
+static void TabDebugLog(const char *what)
+{
+    FILE *f = _wfopen(L"lt_tab_debug.log", L"a");
+    if (f) {
+        fprintf(f, "%s: lasttab=%x tabs=%d cur=%d\n", what, g_lastTabHash,
+                g_tabCount, g_curTab);
+        fclose(f);
+    }
+}
+
+/* 临时诊断：原样记下含 lasttab 的配置行（看清楚到底读到什么） */
+static void TabRawLog(const char *line)
+{
+    FILE *f = _wfopen(L"lt_tab_debug.log", L"a");
+    if (f) {
+        fprintf(f, "raw: [%s]\n", line);
+        fclose(f);
+    }
+}
+
 /* 整份文本读完后再解析 lasttab（分类行可能在前也可能在后） */
 static void PodTabResolveLast(void)
 {
     g_curTab = PodTabIndexByHash(g_lastTabHash);
     if (g_curTab > g_tabCount) g_curTab = 0;
+    TabDebugLog("resolve");
 }
 
 /* 解析内存中的整份配置文本（exe 尾部载荷），按 \n 拆行复用 ParseConfigLine */
@@ -8133,8 +8158,9 @@ static char *BuildConfigText(DWORD *lenOut)
             SbAddf(&sb, "podtab=%x,%x\n",
                    g_podTabBinds[ti].feed, g_podTabBinds[ti].tab);
         }
-        /* 记住上次选中的分类（0 = 全部，也写出来便于排查） */
-        SbAddf(&sb, "lasttab=%x\n",
+        /* 记住上次选中的分类（键名 lastcat：0 = 全部，也写出来便于排查） */
+        TabDebugLog("save");
+        SbAddf(&sb, "lastcat=%x\n",
                (g_curTab >= 1 && g_curTab <= g_tabCount)
                    ? g_tabs[g_curTab - 1].hash : 0);
     }
@@ -15371,9 +15397,9 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ChipSnapScroll();
             return 0;
         }
-        /* 列表框在按下的瞬间会把 Ctrl 多选收成一行：这里按快照恢复，
-         * 拖动过程中那几行要保持蓝底 */
-        if (g_podSelFix) {
+        /* 列表框在按下的瞬间会把 Ctrl 多选收成一行：只有真正开始拖拽时才按快照
+         * 恢复（否则普通单击也会被“救回来”，导致永远取消不掉多选） */
+        if (g_podSelFix && g_podDragStarted) {
             g_podSelFix = 0;
             if (g_podDragSelN > 1) LbSelectPods(hwnd, g_podDragSelPods, g_podDragSelN);
         }
@@ -22928,6 +22954,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (!g_lastTabApplied) {
             g_lastTabApplied = 1;
             PodTabResolveLast();
+            TabDebugLog("feeds_done");
             if (g_activeTab == 0) {
                 FillPodcastsFromMemory();
                 ChipEnsureVisible();
