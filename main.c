@@ -749,6 +749,8 @@ static int ScDownloadRange(StreamCache *sc, long long start, long long limit)
         }
         EnterCriticalSection(&sc->cs);
         if (sc->abort) { LeaveCriticalSection(&sc->cs); ret = 0; break; }
+        /* 有新的定位：立刻放弃这段旧 Range，让下载线程按新锚点重来 */
+        if (sc->seekTo >= 0) { LeaveCriticalSection(&sc->cs); ret = 0; break; }
         if (total > 0 && pos + use > total) use = total - pos;
         if (limit > 0 && pos + use > limit) use = limit - pos;
         if (use > 0 && !ScAppendLocked(sc, pos, buf, (int)use)) {
@@ -907,6 +909,26 @@ static void ScRestartFrom(StreamCache *sc, long long abs)
     LeaveCriticalSection(&sc->cs);
     if (r) WinHttpCloseHandle(r);   /* 打断正在进行的读 */
     if (sc->ev) SetEvent(sc->ev);
+}
+
+/* 定位后把下载锚点对准“播放位置”：目标已缓冲 → 从该连续段末尾续拉；
+ * 未缓冲 → 从目标前一点开始补。每次定位都显式调用，不依赖别的分支“顺手”纠正。
+ * 这样无论旧的下载跑到了哪里，都会立刻让位给以播放位置为起点的新请求。 */
+static void ScAnchorPlayback(StreamCache *sc, long long off)
+{
+    long long end, dlp, total;
+    if (!sc || off < 0) return;
+    EnterCriticalSection(&sc->cs);
+    end = ScContigEndLocked(sc, off);
+    dlp = sc->dlPos;
+    total = sc->total;
+    LeaveCriticalSection(&sc->cs);
+    if (end <= off) {   /* 目标还没缓冲：从目标前一点拉，留出帧头对齐余量 */
+        ScRestartFrom(sc, off > SC_SEEK_BACK ? off - SC_SEEK_BACK : 0);
+        return;
+    }
+    if (total > 0 && end >= total) return;   /* 已下到片尾，没有可补的空档 */
+    if (dlp != end) ScRestartFrom(sc, end);  /* 只补到下一个空档之前 */
 }
 
 /* 绝对偏移 off 是否已在某段缓冲里（判断定位目标是否“热数据”） */
@@ -23470,6 +23492,9 @@ static int PumpSession(PbPlayer *p)
                 }
                 if (done) {
                     ClearRing(p);
+                    /* 锚点跟着播放位置走：拖回已缓冲处时，预缓冲从这段的末尾继续；
+                     * 不再让旧目标（或它旁边已跑远的下载）继续往后拉 */
+                    if (byte >= 0) ScAnchorPlayback((StreamCache*)p->sc, byte);
                     WsolaReset(&ws, tf);
                     p->seekBaseFrames = tf;
                     InterlockedExchange64(&p->playedFrames, 0);
