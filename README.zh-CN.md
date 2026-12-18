@@ -224,7 +224,7 @@ https://example.com/feed2.xml
     -o LiteTune.exe main.c build\faad\libfaad.a resource32.o `
     -lwinhttp -lwinmm -lole32 -luuid -lshlwapi -lcomctl32 -lshell32 `
     -lpropsys -lws2_32 -liphlpapi -lgdiplus -ladvapi32 -lcomdlg32 `
-    -lmf -lmfplat -lmfreadwrite -ldsound -lmsimg32
+    -lmf -lmfplat -lmfreadwrite -ldsound
 ```
 
 若用其它 MinGW-w64 32 位工具链，同样参数即可（注意选 msvcrt 而非 ucrt 运行时，否则 Win7 上缺 ucrtbase.dll 无法启动）。

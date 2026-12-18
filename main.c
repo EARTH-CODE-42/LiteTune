@@ -367,9 +367,8 @@ static int    g_podCacheRow = -1;     /* “已缓存”虚拟行（-1=无） */
 
 /* chip 条状态（绘制/命中等实现在布局段，PanelProc 的拖拽定时器也要用） */
 #define CHIP_PAD     10
-#define CHIP_GAP     6
+#define CHIP_GAP     4
 #define CHIP_MINW    44
-#define CHIP_FADE    14
 static RECT g_rcChip = {0,0,0,0};   /* chip 条客户区（在播客面板内） */
 static int  g_chipScroll = 0;       /* 横向滚动偏移 */
 static int  g_chipMaxScroll = 0;
@@ -377,10 +376,15 @@ static int  g_chipHover = -1;       /* 悬停中的 chip */
 static int  g_chipDownIdx = -1;     /* 按下未抬起（用于区分点击/拖动） */
 static int  g_chipDownX = 0;
 static int  g_chipDragActive = 0;   /* 正在拖动 chip 排序 */
-static int  g_chipDragTo = -1;      /* 拖动落点 chip */
+#define CHIP_DRAG_TIMER  0x4457     /* 拖 chip 时边缘匀速滚动 */
 static int  g_podTabDrop = -1;      /* 拖播客时悬停的 chip（>=0 表示松手就归类） */
 static DWORD g_chipClickTick = 0;   /* 双击检测 */
 static int  g_chipClickIdx = -1;
+/* 拖动中的落点（松手才真正改数据，拖动期间只画插入标记） */
+static int  g_chipDropSlot = -1;    /* chip 插入槽位：1..g_tabCount+1 */
+static int  g_podDropSlot = -1;     /* 播客行插入槽位（行号） */
+static int  g_podDropLineY = 0;     /* 插入线在列表客户区的 y */
+static int  g_podDropOutside = 0;   /* 1=光标已拖出播客面板（分类视图里=移出分类） */
 
 /* 电台：与播客完全独立的数据模型（界面相似，内容/代码路径不互通） */
 #define MAX_RADIOS      64
@@ -1675,9 +1679,9 @@ static const wchar_t *tr(int id)
         L"已录制的电台 (%d)", L"还没有录音。播放电台时右键选择「录制当前电台」，录完会出现在这里。",
         L"双击任意一行即可播放；录音文件保存在缓存目录的 radio_rec 文件夹。",
         L"全部", L"分类名称", L"新建分类", L"重命名分类",
-        L"删除分类", L"清空分类（只解绑，不删播客）",
+        L"删除分类", L"清空分类",
         L"删除分类“%s”？该分类下的播客会回到“全部”。", L"最多只能建 8 个分类",
-        L"该分类下还没有播客：把播客拖到这个分类上，或右键归类",
+        L"该分类下还没有播客，可拖入",
         L"归入分类", L"移出分类（回到全部）", L"%d 个播客已归入“%s”",
         L"已移出分类", L"分类已清空，播客都还在“全部”里"
     };
@@ -1865,9 +1869,9 @@ static const wchar_t *tr(int id)
         L"Recorded (%d)", L"No recordings yet. Play a station and choose \"Record this station\"; recordings appear here.",
         L"Double-click any row to play. Files are kept in the radio_rec folder of the cache directory.",
         L"All", L"Category name", L"New category", L"Rename category",
-        L"Delete category", L"Clear category (unbind only)",
+        L"Delete category", L"Clear category",
         L"Delete category \"%s\"? Its podcasts go back to \"All\".", L"Up to 8 categories",
-        L"No podcasts in this category yet: drag one onto the chip, or right-click to assign",
+        L"No podcasts yet - drag one in",
         L"Move to category", L"Remove from category (back to All)",
         L"%d podcasts moved to \"%s\"", L"Removed from category",
         L"Category cleared; podcasts are still under \"All\""
@@ -14629,7 +14633,8 @@ static int AskInputBox(const wchar_t *title, int mode)
     RunModalDlg(d, NULL, 1);
     /* mode=2（字幕地址）允许空输入（留空 = 清除覆盖）；
      * 其他 mode 必须非空（订阅 URL、定时分钟数都不能空） */
-    return g_ibResult && (g_ibMode == 2 || g_ibBuf[0]);
+    return g_ibResult && (g_ibMode == 2 || g_ibMode == 4 || g_ibMode == 6 ||
+                          g_ibBuf[0]);
 }
 
 /* 弹出输入框；确认后追加订阅并自动刷新 */
@@ -14874,6 +14879,8 @@ static int  g_podDragIdx = -1;    /* 被拖行当前下标 */
 static int  g_podDragCount = 0;   /* 按下时的条目数（中途重建列表则中止） */
 static int  g_podDragRadio = 0;   /* 1=拖的是电台，0=播客 */
 static POINT g_podDragDown;       /* 按下时光标（屏幕坐标） */
+static int  g_podDragSelN = 0;    /* 按下时的选中条数（1=单选，拖完清掉误选的行） */
+static int  g_podDragSelRows[MAX_PODCASTS];  /* 按下时选中的行（拖拽期间列表框会自己改选区） */
 
 /* ================= 滑块滚轮修正 ================= */
 /* trackbar 默认滚轮方向是反的（向上滚反而减小），子类化后自己处理 */
@@ -15070,6 +15077,8 @@ static int IsOwnerdrawButton(HWND h)
 
 /* 分类 chip 条（实现在布局段）：PanelProc 的拖动定时器要用命中测试 */
 static int  ChipHit(int x);
+static void ChipBandUpdate(void);
+static void ChipSnapScroll(void);
 static void ChipEnsureVisible(void);
 
 static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -15118,6 +15127,21 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 FillRect(mem, &rc, br);
                 DeleteObject(br);
                 SendMessageW(hwnd, WM_PRINTCLIENT, (WPARAM)mem, PRF_CLIENT);
+                /* 拖动排序只画插入线，松手才真正调序（避免边拖边重排） */
+                if (hwnd == g_listPod && g_podDragStarted && g_podDropSlot >= 0 &&
+                    g_podTabDrop < 0 && !g_podDropOutside) {
+                    RECT ln;
+                    HBRUSH lb;
+                    ln.left = 0;
+                    ln.right = rc.right;
+                    ln.top = g_podDropLineY - 1;
+                    ln.bottom = g_podDropLineY + 1;
+                    if (ln.top < 0) { ln.top = 0; ln.bottom = 2; }
+                    if (ln.bottom > rc.bottom) { ln.bottom = rc.bottom; ln.top = rc.bottom - 2; }
+                    lb = CreateSolidBrush(ThAccent());
+                    FillRect(mem, &ln, lb);
+                    DeleteObject(lb);
+                }
                 BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
                        ps.rcPaint.right - ps.rcPaint.left,
                        ps.rcPaint.bottom - ps.rcPaint.top,
@@ -15149,6 +15173,12 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_podDragOn = 1;
             g_podDragStarted = 0;
             g_podDragIdx = (int)LOWORD(v);
+            g_podDragSelN = (int)SendMessageW(hwnd, LB_GETSELCOUNT, 0, 0);
+            if (g_podDragSelN > 1) {
+                int sn = g_podDragSelN < MAX_PODCASTS ? g_podDragSelN : MAX_PODCASTS;
+                SendMessageW(hwnd, LB_GETSELITEMS, sn, (LPARAM)g_podDragSelRows);
+                g_podDragSelN = sn;
+            }
             g_podDragCount = cnt;
             g_podDragRadio = (g_activeTab == 1);
             GetCursorPos(&g_podDragDown);
@@ -15162,49 +15192,97 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             (g_podDragRadio ? 0 : (g_activeTab == 1))) {
             g_podDragOn = g_podDragStarted = 0;   /* 列表被重建/切 tab 等异常，中止 */
             g_podDragIdx = -1;
+            g_podDropSlot = -1;
+            g_podDropOutside = 0;
             if (g_podTabDrop >= 0) { g_podTabDrop = -1; InvalidateRect(g_hwnd, &g_rcChip, FALSE); }
+            InvalidateRect(hwnd, NULL, FALSE);
             KillTimer(hwnd, POD_DRAG_TIMER);
             return 0;
         }
         if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {   /* 松开 = 结束 */
             int drop = g_podTabDrop;
             int dragIdx = g_podDragIdx;
+            int slot = g_podDropSlot;
+            int outside = g_podDropOutside;
+            int started = g_podDragStarted;
             g_podDragOn = g_podDragStarted = 0;
             g_podTabDrop = -1;
+            g_podDropSlot = -1;
+            g_podDropOutside = 0;
             g_podDragIdx = -1;
             KillTimer(hwnd, POD_DRAG_TIMER);
             SyncScrollBar(g_vsPod);
-            /* 落在分类 chip 上 = 把播客归入该分类（多选时批量） */
-            if (drop >= 1 && drop <= g_tabCount && !g_podDragRadio) {
-                unsigned int th = g_tabs[drop - 1].hash;
-                int cnt2 = (int)SendMessageW(g_listPod, LB_GETSELCOUNT, 0, 0);
-                int moved = 0;
-                if (cnt2 > 1) {
-                    int *ids = (int*)malloc(cnt2 * sizeof(int));
-                    if (ids) {
-                        SendMessageW(g_listPod, LB_GETSELITEMS, cnt2, (LPARAM)ids);
-                        moved = PodTabAssignRows(ids, cnt2, th);
-                        free(ids);
-                    }
-                } else if (PodIdxOfRow(dragIdx) >= 0) {
-                    PodTabAssignOne(PodIdxOfRow(dragIdx), th);
-                    moved = 1;
+            if (started && !g_podDragRadio) {
+                /* 用按下时抓到的选中行：拖拽期间列表框可能把扫过的行也加进选区 */
+                int rows[MAX_PODCASTS], rn = 0, k;
+                if (g_podDragSelN > 1) {
+                    for (k = 0; k < g_podDragSelN; k++) rows[rn++] = g_podDragSelRows[k];
+                } else if (dragIdx >= 0) {
+                    rows[rn++] = dragIdx;
                 }
-                if (moved > 0) {
-                    wchar_t msg[128];
-                    RefillPodsKeepSel();
-                    swprintf(msg, 128, tr(TR_TAB_MOVED_FMT), moved, g_tabs[drop - 1].name);
-                    SetStatusTemp(msg);
+                if (drop >= 1 && drop <= g_tabCount) {
+                    /* 落在分类 chip 上 = 把播客归入该分类（多选时批量） */
+                    unsigned int th = g_tabs[drop - 1].hash;
+                    int moved = 0;
+                    if (rn > 1) {
+                        moved = PodTabAssignRows(rows, rn, th);
+                    } else if (rn == 1 && PodIdxOfRow(rows[0]) >= 0) {
+                        PodTabAssignOne(PodIdxOfRow(rows[0]), th);
+                        moved = 1;
+                    }
+                    if (moved > 0) {
+                        wchar_t msg[128];
+                        RefillPodsKeepSel();
+                        swprintf(msg, 128, tr(TR_TAB_MOVED_FMT), moved,
+                                 g_tabs[drop - 1].name);
+                        SetStatusTemp(msg);
+                    }
+                } else if (slot >= 0) {
+                    /* 松手才调序：插入槽位 → 播客下标（移除后下标前移一位） */
+                    int from = PodIdxOfRow(dragIdx), to;
+                    if (from >= 0) {
+                        to = (slot >= curCnt)
+                             ? (curCnt > 0 ? PodIdxOfRow(curCnt - 1) + 1 : 0)
+                             : PodIdxOfRow(slot);
+                        if (to > from) to--;
+                        if (to < 0) to = 0;
+                        if (to >= g_podCount) to = g_podCount - 1;
+                        if (to != from) MovePodcastTo(from, to);
+                    }
+                } else if (outside && g_curTab > 0) {
+                    /* 拖出播客面板（分类视图里）= 从当前分类移除，多选批量 */
+                    int moved = 0;
+                    if (rn > 1) {
+                        moved = PodTabAssignRows(rows, rn, 0);
+                    } else if (rn == 1 && PodIdxOfRow(rows[0]) >= 0) {
+                        PodTabAssignOne(PodIdxOfRow(rows[0]), 0);
+                        moved = 1;
+                    }
+                    if (moved > 0) {
+                        RefillPodsKeepSel();
+                        SetStatusTemp(tr(TR_TAB_UNMOVED));
+                    }
                 }
             }
             InvalidateRect(g_hwnd, &g_rcChip, FALSE);
+            InvalidateRect(hwnd, NULL, FALSE);
+            /* 列表框在被拖期间会把光标扫过的行也加进选中（蓝底），
+             * 单选场景下松手后清回一行 */
+            if (g_podDragSelN <= 1 && !g_podDragRadio && g_curPod >= 0) {
+                int r = RowOfPod(g_curPod);
+                if (r >= 0) LbSelectOne(hwnd, r);
+            }
+            ChipSnapScroll();
             return 0;
         }
         if (!g_podDragStarted) {
             POINT pt;
             GetCursorPos(&pt);
+            /* 横向也要算：拖出播客面板（分类视图里=移出分类）往往是横着拖的 */
             if (pt.y > g_podDragDown.y + POD_DRAG_THRESH ||
-                g_podDragDown.y > pt.y + POD_DRAG_THRESH)
+                g_podDragDown.y > pt.y + POD_DRAG_THRESH ||
+                pt.x > g_podDragDown.x + POD_DRAG_THRESH ||
+                g_podDragDown.x > pt.x + POD_DRAG_THRESH)
                 g_podDragStarted = 1;   /* 超过阈值，开始拖 */
         }
         if (g_podDragStarted) {
@@ -15215,21 +15293,89 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             cp = pt;
             ScreenToClient(g_hwnd, &cp);
             ScreenToClient(hwnd, &pt);
-            /* 拖到 chip 条上：高亮落点分类，松手归类，不再做行排序 */
+            /* 电台没有分类语义：沿用原来的即时排序 */
+            if (g_podDragRadio) {
+                GetClientRect(hwnd, &rc);
+                if (!PtInRect(&rc, pt)) {
+                    int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
+                    if (pt.y < rc.top) {
+                        if (top > 0) {
+                            SendMessageW(hwnd, LB_SETTOPINDEX, top - 1, 0);
+                            SyncScrollBar(g_vsPod);
+                        }
+                    } else {
+                        SendMessageW(hwnd, LB_SETTOPINDEX, top + 1, 0);
+                        SyncScrollBar(g_vsPod);
+                    }
+                }
+                {
+                    DWORD v = (DWORD)SendMessageW(hwnd, LB_ITEMFROMPOINT, 0,
+                                                   MAKELPARAM(pt.x, pt.y));
+                    int tgt = (int)LOWORD(v);
+                    if (tgt < 0) tgt = 0;
+                    if (tgt > curCnt - 1) tgt = curCnt - 1;
+                    if (tgt != g_podDragIdx) {
+                        MoveRadioTo(g_podDragIdx, tgt);
+                        g_radioSel = tgt;
+                        g_podDragIdx = tgt;
+                    }
+                }
+                return 0;
+            }
+            /* 拖到 chip 条上：按鼠标横坐标滚动 chip，并高亮目标分类 */
             if (g_activeTab == 0 && g_rcChip.bottom > g_rcChip.top &&
                 cp.y >= g_rcChip.top && cp.y < g_rcChip.bottom) {
+                int avail = g_rcChip.right - g_rcChip.left;
+                if (g_chipMaxScroll > 0 && avail > 0) {
+                    int rel = cp.x - g_rcChip.left, ns;
+                    if (rel < 0) rel = 0;
+                    if (rel > avail) rel = avail;
+                    ns = rel * g_chipMaxScroll / avail;
+                    if (ns != g_chipScroll) {
+                        g_chipScroll = ns;
+                        ChipBandUpdate();
+                    }
+                }
                 chip = ChipHit(cp.x);
                 if (chip == 0 || chip == g_tabCount + 1) chip = -1;   /* “全部”/“+”不是落点 */
             }
             if (chip != g_podTabDrop) {
                 g_podTabDrop = chip;
-                InvalidateRect(g_hwnd, &g_rcChip, FALSE);
+                ChipBandUpdate();
             }
-            if (g_podTabDrop >= 0) return 0;
+            if (g_podTabDrop >= 0) {
+                if (g_podDropSlot >= 0) {
+                    g_podDropSlot = -1;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return 0;
+            }
+            /* 悬在 chip 条空白处：既不归类也不排序，别画插入线 */
+            if (g_activeTab == 0 && g_rcChip.bottom > g_rcChip.top &&
+                cp.y >= g_rcChip.top && cp.y < g_rcChip.bottom) {
+                if (g_podDropSlot >= 0) {
+                    g_podDropSlot = -1;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return 0;
+            }
+            /* 拖出播客面板：分类视图里松手 = 移出分类 */
+            {
+                RECT pn = g_rcPanel[0];
+                int outside = (cp.x < pn.left || cp.x >= pn.right ||
+                               cp.y < pn.top || cp.y >= pn.bottom);
+                if (outside != g_podDropOutside) {
+                    g_podDropOutside = outside;
+                    g_podDropSlot = -1;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                if (outside) return 0;
+            }
             GetClientRect(hwnd, &rc);
-            if (!PtInRect(&rc, pt)) {   /* 出界自动滚一行 */
+            /* 上下 18px 边缘区自动滚（每拍滚一行，指针停着也继续滚） */
+            if (pt.y < rc.top + 18 || pt.y > rc.bottom - 18) {
                 int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
-                if (pt.y < rc.top) {
+                if (pt.y < rc.top + 18) {
                     if (top > 0) {
                         SendMessageW(hwnd, LB_SETTOPINDEX, top - 1, 0);
                         SyncScrollBar(g_vsPod);
@@ -15239,21 +15385,29 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     SyncScrollBar(g_vsPod);
                 }
             }
-            /* 光标所在行 = 目标位置（夹到真实条目范围） */
+            /* 计算插入槽位并画分隔线，不动数据 */
             {
                 DWORD v = (DWORD)SendMessageW(hwnd, LB_ITEMFROMPOINT, 0,
                                                MAKELPARAM(pt.x, pt.y));
-                int tgt = (int)LOWORD(v);
-                if (tgt < 0) tgt = 0;
-                if (tgt > curCnt - 1) tgt = curCnt - 1;
-                if (g_podDragRadio) {
-                    MoveRadioTo(g_podDragIdx, tgt);
-                    g_radioSel = tgt;
+                int r = (int)LOWORD(v), slot, lineY;
+                RECT ir;
+                if (!HIWORD(v) && r >= 0 && r < curCnt) {
+                    SendMessageW(hwnd, LB_GETITEMRECT, r, (LPARAM)&ir);
+                    if (pt.y < (ir.top + ir.bottom) / 2) { slot = r; lineY = ir.top; }
+                    else { slot = r + 1; lineY = ir.bottom; }
+                } else if (curCnt > 0) {
+                    SendMessageW(hwnd, LB_GETITEMRECT, curCnt - 1, (LPARAM)&ir);
+                    slot = curCnt;
+                    lineY = ir.bottom;
                 } else {
-                    int mf = PodIdxOfRow(g_podDragIdx), mt = PodIdxOfRow(tgt);
-                    if (mf >= 0 && mt >= 0) MovePodcastTo(mf, mt);
+                    slot = 0;
+                    lineY = 0;
                 }
-                g_podDragIdx = tgt;
+                if (slot != g_podDropSlot || lineY != g_podDropLineY) {
+                    g_podDropSlot = slot;
+                    g_podDropLineY = lineY;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
             }
         }
         return 0;
@@ -15549,33 +15703,38 @@ static int ChipHit(int x)
     return ret;
 }
 
-/* 两端渐隐：AlphaBlend 思路用 GradientFill 把 chip 融进条带底色（系统 DLL，非第三方） */
-static void ChipFadeEdge(HDC dc, int rightSide)
-{
-    TRIVERTEX v[2];
-    GRADIENT_RECT g;
-    COLORREF c = ThHeaderBg();
-    int x0 = rightSide ? g_rcChip.right - CHIP_FADE : g_rcChip.left;
-    int x1 = rightSide ? g_rcChip.right : g_rcChip.left + CHIP_FADE;
-    v[0].x = x0; v[0].y = g_rcChip.top;
-    v[0].Red = (COLOR16)(GetRValue(c) << 8);
-    v[0].Green = (COLOR16)(GetGValue(c) << 8);
-    v[0].Blue = (COLOR16)(GetBValue(c) << 8);
-    v[0].Alpha = 0;                     /* 外缘全透明：看到被裁掉的 chip */
-    v[1].x = x1; v[1].y = g_rcChip.bottom;
-    v[1].Red = v[0].Red; v[1].Green = v[0].Green; v[1].Blue = v[0].Blue;
-    v[1].Alpha = 0xFF00;                /* 内缘完全不透明：就是条带底色 */
-    g.UpperLeft = rightSide ? 1 : 0;
-    g.LowerRight = rightSide ? 0 : 1;
-    GradientFill(dc, v, 2, &g, 1, GRADIENT_FILL_RECT_H);
-}
+/* 两端渐隐已去掉（用户反馈：看起来像有东西挡住 chip 文字） */
 
-/* 画整条 chip 带（由主窗口 WM_PAINT 调用） */
+/* 画整条 chip 带（由主窗口 WM_PAINT 调用）。
+ * 离屏双缓冲：位置映射滚动时每秒要重画几十次，直接往屏幕画会闪 */
 static void DrawChipStrip(HDC dc)
 {
     int left[MAX_TABS + 2], w[MAX_TABS + 2], n, i, total, avail, saved;
     RECT rc = g_rcChip, sep;
+    HDC mem;
+    HBITMAP bmp;
+    HGDIOBJ obmp;
+    int bw, bh;
+    HDC dst = dc;
     if (g_activeTab != 0 || rc.right <= rc.left) return;
+    bw = rc.right - rc.left;
+    bh = rc.bottom - rc.top;
+    if (bw <= 0 || bh <= 0) return;
+    mem = CreateCompatibleDC(dc);
+    bmp = mem ? CreateCompatibleBitmap(dc, bw, bh) : NULL;
+    if (!mem || !bmp) {                     /* 兜底：退回直接画 */
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        mem = NULL;
+    }
+    if (mem) {
+        obmp = SelectObject(mem, bmp);
+        SetViewportOrgEx(mem, -rc.left, -rc.top, NULL);
+        dc = mem;
+    } else {
+        obmp = NULL;
+    }
+
     FillRectColor(dc, &rc, ThHeaderBg());
     sep = rc;
     sep.top = sep.bottom - 1;
@@ -15596,7 +15755,7 @@ static void DrawChipStrip(HDC dc)
         int isPlus = (i == g_tabCount + 1);
         /* 溢出时不做悬停高亮：位置映射会让 chip 在光标下移动，高亮会乱跳 */
         int hot = (i == g_chipHover && g_chipMaxScroll == 0 && !g_chipDragActive);
-        int drop = (i == g_podTabDrop);
+        int drop = (i == g_podTabDrop);     /* 拖着播客悬在这个分类上 */
         HBRUSH bg;
         HPEN pen;
         HGDIOBJ ob, op, of;
@@ -15606,10 +15765,9 @@ static void DrawChipStrip(HDC dc)
         cr.top = rc.top + 2;
         cr.bottom = rc.bottom - 2;
         if (cr.right <= rc.left || cr.left >= rc.right) continue;
-        /* 拖动排序时给落点画一圈强调色 */
-        if (g_chipDragActive && i == g_chipDragTo) drop = 1;
         bg = CreateSolidBrush(on ? ThSel() : (hot ? ThHover() : ThHeaderBg()));
-        pen = CreatePen(PS_SOLID, 1, (on || drop) ? ThAccent() : ThBtnBorder());
+        /* 选中/悬停/落点都靠强调色描边区分（底色在暗色下差别太小） */
+        pen = CreatePen(PS_SOLID, 1, (on || drop || hot) ? ThAccent() : ThBtnBorder());
         ob = SelectObject(dc, bg);
         op = SelectObject(dc, pen);
         RoundRect(dc, cr.left, cr.top, cr.right, cr.bottom, 8, 8);
@@ -15622,20 +15780,116 @@ static void DrawChipStrip(HDC dc)
           : isPlus ? L"+"
           : g_tabs[i - 1].name;
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, on ? ThAccent() : (isPlus ? ThDim() : ThHeaderText()));
+        /* 文字一律用正文色：暗色下主色/灰字压在深底上看不清（用户反馈） */
+        SetTextColor(dc, ThText());
         of = SelectObject(dc, g_font);
         DrawTextW(dc, t, -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, of);
     }
+    /* 拖 chip 排序：只在目标位置画一道竖线，松手才真正调序 */
+    if (g_chipDragActive && g_chipDropSlot >= 1) {
+        int lx = (g_chipDropSlot > g_tabCount)
+                 ? rc.left + left[n - 1] + w[n - 1] - g_chipScroll
+                 : rc.left + left[g_chipDropSlot] - g_chipScroll - CHIP_GAP / 2;
+        if (lx < rc.left) lx = rc.left;
+        if (lx > rc.right - 2) lx = rc.right - 2;
+        FillRectColor(dc, &(RECT){lx, rc.top + 2, lx + 2, rc.bottom - 2}, ThAccent());
+    }
     RestoreDC(dc, saved);
-    /* 两端渐隐：让人知道左右还有被裁掉的 chip */
-    if (g_chipMaxScroll > 0) {
-        if (g_chipScroll > 0) ChipFadeEdge(dc, 0);
-        if (g_chipScroll < g_chipMaxScroll) ChipFadeEdge(dc, 1);
+
+    if (mem) {   /* 一帧上屏 */
+        SetViewportOrgEx(mem, 0, 0, NULL);
+        BitBlt(dst, rc.left, rc.top, bw, bh, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, obmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
     }
 }
 
-/* 让当前选中分类可见（鼠标离开 chip 条时收回滚动） */
+/* 光标 x ⇒ chip 插入槽位（1..g_tabCount+1，表示插在第几个分类之前） */
+static int ChipSlotAt(int x)
+{
+    int left[MAX_TABS + 2], w[MAX_TABS + 2], n, i;
+    HDC dc;
+    if (g_tabCount <= 0) return 1;
+    dc = GetDC(g_hwnd);
+    if (!dc) return 1;
+    n = ChipLayout(dc, left, w, MAX_TABS + 2);
+    ReleaseDC(g_hwnd, dc);
+    (void)n;
+    for (i = 1; i <= g_tabCount; i++) {
+        int l = g_rcChip.left + left[i] - g_chipScroll;
+        if (x < l + w[i] / 2) return i;
+    }
+    return g_tabCount + 1;
+}
+
+/* 立即重画整条 chip 带：滚动/悬停路径直接上屏，不等 WM_PAINT 的更新区
+ * （更新区被切成几块时会出现“只重画了一半”的闪） */
+static void ChipBandUpdate(void)
+{
+    HDC dc;
+    if (g_activeTab != 0 || g_rcChip.right <= g_rcChip.left) return;
+    dc = GetDC(g_hwnd);
+    if (!dc) return;
+    DrawChipStrip(dc);
+    ReleaseDC(g_hwnd, dc);
+}
+
+/* 滚动偏移对齐到最近的 chip 左边界：停手时不会出现半个字被切掉 */
+static void ChipSnapScroll(void)
+{
+    int left[MAX_TABS + 2], w[MAX_TABS + 2], n, i, best = 0, bd = 0x7fffffff;
+    HDC dc;
+    if (g_activeTab != 0 || g_rcChip.right <= g_rcChip.left) return;
+    dc = GetDC(g_hwnd);
+    if (!dc) return;
+    n = ChipLayout(dc, left, w, MAX_TABS + 2);
+    ReleaseDC(g_hwnd, dc);
+    if (n <= 0) return;
+    for (i = 0; i < n; i++) {
+        int d = left[i] - g_chipScroll;
+        if (d < 0) d = -d;
+        if (d < bd) { bd = d; best = left[i]; }
+    }
+    if (best > g_chipMaxScroll) best = g_chipMaxScroll;
+    if (best < 0) best = 0;
+    if (best != g_chipScroll) {
+        g_chipScroll = best;
+        ChipBandUpdate();
+    }
+}
+
+/* 拖 chip 排序时：靠近左右边缘匀速滚动，同时更新落点竖线 */
+static void ChipDragTick(void)
+{
+    POINT p;
+    int changed = 0, slot;
+    if (!g_chipDragActive) return;
+    GetCursorPos(&p);
+    ScreenToClient(g_hwnd, &p);
+    if (p.x < g_rcChip.left + 24) {
+        if (g_chipScroll > 0) {
+            g_chipScroll -= 14;
+            if (g_chipScroll < 0) g_chipScroll = 0;
+            changed = 1;
+        }
+    } else if (p.x > g_rcChip.right - 24) {
+        if (g_chipScroll < g_chipMaxScroll) {
+            g_chipScroll += 14;
+            if (g_chipScroll > g_chipMaxScroll) g_chipScroll = g_chipMaxScroll;
+            changed = 1;
+        }
+    }
+    slot = ChipSlotAt(p.x);
+    if (slot != g_chipDropSlot) {
+        g_chipDropSlot = slot;
+        changed = 1;
+    }
+    if (changed) ChipBandUpdate();
+}
+
+/* 让当前选中分类可见（新建分类后调用，不参与鼠标离开等高频路径） */
 static void ChipEnsureVisible(void)
 {
     int left[MAX_TABS + 2], w[MAX_TABS + 2], n, avail;
@@ -15912,7 +16166,8 @@ static void LayoutControls(HWND hwnd)
             int hh = (g_activeTab == 0) ? EpHeaderH() : 0;
             g_rcChip.left = x + 2;
             g_rcChip.top = by + 30;
-            g_rcChip.right = x + w1 - 2 - sbw;
+            /* 条子铺到面板右缘：竖向滚动条从条子下沿才开始，不切掉 chip 条 */
+            g_rcChip.right = x + w1 - 2;
             g_rcChip.bottom = by + 30 + hh;
             MoveWindow(g_listPod, x + 2, by + 30 + hh, w1 - sbw - 4, bh - 32 - hh, TRUE);
             if (g_vsPod) MoveWindow(g_vsPod, x + w1 - 2 - sbw, by + 30 + hh,
@@ -20000,12 +20255,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_MOUSELEAVE:
         if (g_capHover >= 0) { g_capHover = -1; RepaintCaption(hwnd); }
         CapTipHide();
-        /* 鼠标离开主窗口：chip 条收回滚动，让当前分类重新可见 */
+        /* 鼠标离开主窗口：只清悬停；滚动偏移对齐到 chip 边界，避免留下半个字 */
         if (g_chipHover >= 0) {
             g_chipHover = -1;
-            InvalidateRect(hwnd, &g_rcChip, FALSE);
+            ChipBandUpdate();
         }
-        if (g_activeTab == 0) ChipEnsureVisible();
+        if (g_activeTab == 0 && g_chipDownIdx < 0) ChipSnapScroll();
         break;
     case WM_SETTEXT: {
         LRESULT lr = DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -20854,7 +21109,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_chipDownIdx = ci;
                 g_chipDownX = pt.x;
                 g_chipDragActive = 0;
-                g_chipDragTo = -1;
+                g_chipDropSlot = -1;
                 SetCapture(hwnd);
                 return 0;
             }
@@ -20924,22 +21179,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             int inBand = (pt.y >= g_rcChip.top && pt.y < g_rcChip.bottom);
             if (g_chipDownIdx >= 0) {
+                /* 越过阈值才算拖动；之后交给 50ms 定时器滚边缘 + 更新落点竖线，
+                 * 鼠标停在边缘不动也能继续滚 */
                 if (!g_chipDragActive && abs(pt.x - g_chipDownX) > 6 &&
-                    g_chipDownIdx >= 1 && g_chipDownIdx <= g_tabCount)
+                    g_chipDownIdx >= 1 && g_chipDownIdx <= g_tabCount) {
                     g_chipDragActive = 1;
-                if (g_chipDragActive) {
-                    int t = ChipHit(pt.x);
-                    if (t < 1) t = 1;
-                    if (t > g_tabCount) t = g_tabCount;
-                    if (t != g_chipDragTo) {
-                        g_chipDragTo = t;
-                        InvalidateRect(hwnd, &g_rcChip, FALSE);
-                    }
+                    g_chipDropSlot = ChipSlotAt(pt.x);
+                    SetTimer(hwnd, CHIP_DRAG_TIMER, 50, NULL);
+                    ChipDragTick();
+                } else if (g_chipDragActive) {
+                    ChipDragTick();
                 }
                 return 0;
             }
             if (inBand && !g_podDragStarted) {
-                int avail = g_rcChip.right - g_rcChip.left;
+                int avail = g_rcChip.right - g_rcChip.left, dirty = 0;
                 if (g_chipMaxScroll > 0 && avail > 0) {
                     int rel = pt.x - g_rcChip.left, ns;
                     if (rel < 0) rel = 0;
@@ -20947,14 +21201,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     ns = rel * g_chipMaxScroll / avail;
                     if (ns != g_chipScroll) {
                         g_chipScroll = ns;
-                        InvalidateRect(hwnd, &g_rcChip, FALSE);
+                        dirty = 1;
                     }
                 }
                 {
                     int hc = ChipHit(pt.x);
                     if (hc != g_chipHover) {
                         g_chipHover = hc;
-                        InvalidateRect(hwnd, &g_rcChip, FALSE);
+                        dirty = 1;
                     }
                 }
                 {
@@ -20965,11 +21219,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     tme.hwndTrack = hwnd;
                     TrackMouseEvent(&tme);
                 }
+                if (dirty) ChipBandUpdate();   /* 整条一次上屏，避免半帧闪烁 */
                 return 0;
             }
             if (g_chipHover >= 0) {
                 g_chipHover = -1;
-                InvalidateRect(hwnd, &g_rcChip, FALSE);
+                ChipBandUpdate();
+                ChipSnapScroll();
             }
         }
         break;
@@ -21024,11 +21280,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ReleaseCapture();
             g_chipDownIdx = -1;
             if (g_chipDragActive) {
-                int t = g_chipDragTo;
+                /* 槽位 → 最终下标：插在自己右边时下标要减一 */
+                int slot = g_chipDropSlot;
+                int from = ci, to;
                 g_chipDragActive = 0;
-                g_chipDragTo = -1;
-                if (t >= 1 && ci >= 1 && t != ci) ChipMoveTo(ci, t);
-                InvalidateRect(hwnd, &g_rcChip, FALSE);
+                g_chipDropSlot = -1;
+                KillTimer(hwnd, CHIP_DRAG_TIMER);
+                if (slot >= 1 && from >= 1) {
+                    to = (slot > from) ? slot - 1 : slot;
+                    if (to < 1) to = 1;
+                    if (to > g_tabCount) to = g_tabCount;
+                    if (to != from) ChipMoveTo(from, to);
+                }
+                ChipBandUpdate();
             } else if (ci == g_tabCount + 1) {
                 ChipNew();                      /* “+” 新建分类 */
             } else {
@@ -21451,21 +21715,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         free(fu);
                     }
                 } else if (cmd == 230 || (cmd >= 231 && cmd < 231 + g_tabCount)) {
-                    /* 归类：230=移出分类，231+i=第 i 个分类 */
+                    /* 归类：230=移出分类，231+i=第 i 个分类。
+                     * 再点一次“它已经在这个分类里”的那一项 = 移出该分类 */
                     unsigned int th = (cmd == 230) ? 0 : g_tabs[cmd - 231].hash;
+                    int ids[MAX_PODCASTS];
+                    int n = 0, k, moved = 0, allIn = 1;
                     int cnt2 = (int)SendMessageW(g_listPod, LB_GETSELCOUNT, 0, 0);
-                    int moved = 0;
                     if (cnt2 > 1) {
-                        int *idx = (int*)malloc(cnt2 * sizeof(int));
-                        if (idx) {
-                            SendMessageW(g_listPod, LB_GETSELITEMS, cnt2, (LPARAM)idx);
-                            moved = PodTabAssignRows(idx, cnt2, th);
-                            free(idx);
-                        }
+                        n = cnt2 < MAX_PODCASTS ? cnt2 : MAX_PODCASTS;
+                        SendMessageW(g_listPod, LB_GETSELITEMS, n, (LPARAM)ids);
                     } else {
-                        PodTabAssignOne(pod, th);
-                        moved = 1;
+                        ids[0] = (int)SendMessageW(g_listPod, LB_GETCURSEL, 0, 0);
+                        n = 1;
                     }
+                    for (k = 0; k < n; k++) {
+                        int q = PodIdxOfRow(ids[k]);
+                        if (q < 0) continue;
+                        if (PodTabOfIdx(q) != th) allIn = 0;
+                    }
+                    if (th && n > 0 && allIn) th = 0;   /* 再点当前分类 = 移出 */
+                    moved = PodTabAssignRows(ids, n, th);
                     if (moved > 0) {
                         RefillPodsKeepSel();
                         InvalidateRect(g_listPod, NULL, TRUE);
@@ -22041,6 +22310,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (wParam == PRIME_TIMER) {
             PrimeTick();   /* 边下边播：首块数据就绪即开播，不阻塞 UI */
+            return 0;
+        }
+        if (wParam == CHIP_DRAG_TIMER) {
+            ChipDragTick();   /* 拖 chip 到边缘时继续滚 */
             return 0;
         }
         if (wParam == 6) {
