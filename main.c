@@ -1209,6 +1209,7 @@ static void ScCleanStale(void)
 /* 工具提示 */
 static HWND     g_hwndTip = NULL;        /* 系统 tooltip：按钮 */
 static HWND     g_hwndCapTip = NULL;     /* 标题栏按钮的 tracking tooltip */
+static HWND     g_hwndChipTip = NULL;    /* 分类 chip 的 tracking tooltip（名称+播客数） */
 static HWND     g_hwndPodTip = NULL;     /* 自定义 tooltip：播客封面+标题+作者 */
 static HWND     g_hwndEpTip = NULL;      /* 剧集列表 tracking tooltip（不依赖标题截断） */
 static HWND     g_hwndSubTip = NULL;     /* 字幕列表 tracking tooltip（悬停显示整条字幕） */
@@ -1515,6 +1516,7 @@ enum {
     TR_TAB_DELETE, TR_TAB_CLEAR, TR_TAB_DEL_ASK_FMT, TR_TAB_MAX,
     TR_TAB_EMPTY_HINT, TR_TAB_MOVE_TO, TR_TAB_ALL_ONLY, TR_TAB_MOVED_FMT,
     TR_TAB_UNMOVED, TR_TAB_CLEARED,
+    TR_OPML_IMPORT_TAB_FMT, TR_OPML_EXPORT_GROUP, TR_OPML_UNGROUPED,
     TR_N
 };
 
@@ -1554,7 +1556,7 @@ static const wchar_t *tr(int id)
         L"正在关机…（60 秒内可取消）",
         L"切换字号（当前：%s）", L"小", L"中", L"大",
         L"关于 LiteTune",
-        L"LiteTune  版本 1.9.0\r\n\r\n"
+        L"LiteTune  版本 2.0.0\r\n\r\n"
             L"轻量级播客播放器：订阅 RSS、自动缓存、离线收听。\r\n\r\n"
             L"纯 C + Win32 API 编写，单文件绿色便携，\r\n不依赖任何第三方 DLL。",
         L"夜间模式已开启", L"夜间模式已关闭", L"字号已切换",
@@ -1591,7 +1593,7 @@ static const wchar_t *tr(int id)
         L"加载失败的订阅",
         L"无法获取或解析，按 × 按钮可删除；刷新可重试",
         L"刷新失败，显示缓存内容",
-        L"导入...", L"导出", L"OPML 订阅列表", L"配置文件 (feeds.ini)",
+        L"导入...", L"导出", L"OPML 订阅列表 (opml)", L"配置文件 (feeds.ini)",
         L"导入", L"导出 OPML", L"导出配置",
         L"已导出", L"无法写入文件",
         L"电台列表 (m3u)", L"导出电台列表", L"已从 m3u 导入 %d 个电台",
@@ -1683,7 +1685,9 @@ static const wchar_t *tr(int id)
         L"删除分类“%s”？该分类下的播客会回到“全部”。", L"最多只能建 8 个分类",
         L"该分类下还没有播客，可拖入",
         L"归入分类", L"移出分类（回到全部）", L"%d 个播客已归入“%s”",
-        L"已移出分类", L"分类已清空，播客都还在“全部”里"
+        L"已移出分类", L"分类已清空，播客都还在“全部”里",
+        L"把新导入的订阅放进分类“%s”？", L"按分类导出为分组 outline？",
+        L"未分类",
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1723,7 +1727,7 @@ static const wchar_t *tr(int id)
         L"Shutting down... (cancel within 60s)",
         L"Font Size (Current: %s)", L"Small", L"Medium", L"Large",
         L"About LiteTune",
-        L"LiteTune  version 1.9.0\r\n\r\n"
+        L"LiteTune  version 2.0.0\r\n\r\n"
             L"A lightweight podcast player: subscribe to RSS feeds,\r\n"
             L"auto-cache episodes and listen offline.\r\n\r\n"
             L"Written in pure C with Win32 API. One portable executable,\r\n"
@@ -1768,7 +1772,7 @@ static const wchar_t *tr(int id)
         L"Failed to load feed",
         L"Cannot fetch or parse. Click \u00d7 to remove, Refresh to retry",
         L"Refresh failed, showing cached data",
-        L"Import...", L"Export", L"OPML feed list", L"Configuration (feeds.ini)",
+        L"Import...", L"Export", L"OPML feed list (opml)", L"Configuration (feeds.ini)",
         L"Import", L"Export OPML", L"Export Configuration",
         L"Exported", L"Cannot write the file",
         L"Radio list (m3u)", L"Export radio list", L"Imported %d radio station(s) from m3u",
@@ -1874,7 +1878,10 @@ static const wchar_t *tr(int id)
         L"No podcasts yet - drag one in",
         L"Move to category", L"Remove from category (back to All)",
         L"%d podcasts moved to \"%s\"", L"Removed from category",
-        L"Category cleared; podcasts are still under \"All\""
+        L"Category cleared; podcasts are still under \"All\"",
+        L"Put the imported feeds into \"%s\"?",
+        L"Export grouped by category?",
+        L"Uncategorized"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -2411,11 +2418,11 @@ static void ThemeTipSubclass(HWND tip)
  * 文字就会被裁掉——表现为必须重启程序才正常。 */
 static void ApplyFontsToTooltips(void)
 {
-    HWND tips[] = { g_hwndTip, g_hwndEpTip, g_hwndSubTip, g_hwndCapTip };
+    HWND tips[] = { g_hwndTip, g_hwndEpTip, g_hwndSubTip, g_hwndCapTip, g_hwndChipTip };
     /* 单行按钮提示关折行（-1）；剧集 / 字幕多行限宽 */
-    static const int maxw[] = { -1, 400, 520, -1 };
+    static const int maxw[] = { -1, 400, 520, -1, -1 };
     int k;
-    for (k = 0; k < 4; k++) {
+    for (k = 0; k < 5; k++) {
         if (!tips[k]) continue;
         if (g_font) SendMessageW(tips[k], WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(tips[k], TTM_SETMAXTIPWIDTH, 0, maxw[k]);
@@ -2672,9 +2679,9 @@ static void ApplyTheme(void)
     /* ApplyMenuTheme 在 TrackPopupMenu 调用点才应用（需要具体 HMENU） */
     /* 系统 tooltip 统一主题色（g_ibTip 在 InputBox 初始化处设置，因为定义在本函数之后） */
     {
-        HWND tips[] = { g_hwndTip, g_hwndEpTip, g_hwndSubTip, g_hwndCapTip };
+        HWND tips[] = { g_hwndTip, g_hwndEpTip, g_hwndSubTip, g_hwndCapTip, g_hwndChipTip };
         int k;
-        for (k = 0; k < 4; k++)
+        for (k = 0; k < 5; k++)
             if (tips[k]) ThemeTipSubclass(tips[k]);
     }
     ApplyFontsToTooltips();
@@ -3564,7 +3571,7 @@ static HINTERNET WinHttpOpenUser(void)
     ZeroMemory(&ie, sizeof(ie));
     if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
         if (ie.lpszProxy && ie.lpszProxy[0]) {
-            s = WinHttpOpen(L"LiteTune/1.9", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            s = WinHttpOpen(L"LiteTune/2.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                 ie.lpszProxy, ie.lpszProxyBypass, 0);
         }
         if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
@@ -3572,7 +3579,7 @@ static HINTERNET WinHttpOpenUser(void)
         if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
     }
     if (s) return s;
-    return WinHttpOpen(L"LiteTune/1.9",
+    return WinHttpOpen(L"LiteTune/2.0",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 }
@@ -6227,6 +6234,16 @@ static void PodTabBindSet(unsigned int feedHash, unsigned int tabHash)
     }
 }
 
+/* 按 feed 哈希查它属于哪个分类（0=未分类） */
+static unsigned int PodTabBindGet(unsigned int feedHash)
+{
+    int i;
+    if (!feedHash) return 0;
+    for (i = 0; i < g_podTabBindN; i++)
+        if (g_podTabBinds[i].feed == feedHash) return g_podTabBinds[i].tab;
+    return 0;
+}
+
 /* 按哈希找分类，返回 1..g_tabCount；找不到 0 */
 static int PodTabIndexByHash(unsigned int hash)
 {
@@ -6260,6 +6277,22 @@ static void PodViewSyncIdentity(void)
     for (i = 0; i < g_podCount && i < MAX_PODCASTS; i++) g_podView[i] = i;
 }
 
+/* 按播客下标批量重设选中态：拖拽期间列表框会自己改选区，
+ * 松手后用按下时的快照恢复（单选=一行，多选=多行） */
+static void LbSelectPods(HWND lb, const int *pods, int n)
+{
+    int i;
+    g_lbQuiet++;
+    SendMessageW(lb, LB_SETSEL, FALSE, (LPARAM)-1);
+    for (i = 0; i < n; i++) {
+        int r = RowOfPod(pods[i]);
+        if (r < 0) continue;
+        SendMessageW(lb, LB_SETSEL, TRUE, (LPARAM)r);
+        SendMessageW(lb, LB_SETCARETINDEX, (WPARAM)r, MAKELPARAM(TRUE, 0));
+    }
+    g_lbQuiet--;
+}
+
 /* 把某个播客归入分类（tabHash=0 表示移出分类，只出现在“全部”） */
 static void PodTabAssignOne(int pod, unsigned int tabHash)
 {
@@ -6275,6 +6308,18 @@ static int PodTabAssignRows(const int *rows, int n, unsigned int tabHash)
         int pod = PodIdxOfRow(rows[i]);
         if (pod < 0 || !g_pods[pod].feedUrl) continue;
         PodTabAssignOne(pod, tabHash);
+        done++;
+    }
+    return done;
+}
+
+/* 批量归类：pods 为播客下标（拖拽用快照下标，右键用行号转出来的） */
+static int PodTabAssignPods(const int *pods, int n, unsigned int tabHash)
+{
+    int i, done = 0;
+    for (i = 0; i < n; i++) {
+        if (pods[i] < 0 || pods[i] >= g_podCount || !g_pods[pods[i]].feedUrl) continue;
+        PodTabAssignOne(pods[i], tabHash);
         done++;
     }
     return done;
@@ -7435,6 +7480,10 @@ static void SbAddf(StrBuf *sb, const char *fmt, ...)
     sb->p[sb->len] = 0;
 }
 
+/* 配置里的 lasttab（上次选中的分类哈希）：整份配置读完再解析，顺序无关 */
+static unsigned int g_lastTabHash = 0;
+static int g_lastTabApplied = 0;   /* 首次整表加载时应用一次，避免被后续刷新覆盖 */
+
 /* 解析单行配置（就地修改缓冲）：key=value 或 [feeds] 段的裸 URL */
 static void ParseConfigLine(char *line)
 {
@@ -7579,6 +7628,10 @@ static void ParseConfigLine(char *line)
                 if (fh != 0 && th != 0) PodTabBindSet(fh, th);
             }
         }
+        else if (strcmp(s, "lasttab") == 0) {
+            /* 上次选中的分类：只记哈希，整份配置读完再解析（顺序无关） */
+            g_lastTabHash = (unsigned int)strtoul(val, NULL, 16);
+        }
         else if (strcmp(s, "cachedir") == 0) {
             wchar_t *w = U8ToW(val);
             if (w) { wcsncpy(g_cacheDir, w, MAX_PATH - 1); g_cacheDir[MAX_PATH - 1] = 0; free(w); }
@@ -7672,10 +7725,16 @@ static void ParseConfigLine(char *line)
     }
 }
 
+/* 整份文本读完后再解析 lasttab（分类行可能在前也可能在后） */
+static void PodTabResolveLast(void)
+{
+    g_curTab = PodTabIndexByHash(g_lastTabHash);
+    if (g_curTab > g_tabCount) g_curTab = 0;
+}
+
 /* 解析内存中的整份配置文本（exe 尾部载荷），按 \n 拆行复用 ParseConfigLine */
 static void ParseConfigMem(char *buf)
-{
-    char *p = buf;
+{    char *p = buf;
     while (p && *p) {
         char *nl = strchr(p, '\n');
         if (nl) *nl = 0;
@@ -7683,6 +7742,7 @@ static void ParseConfigMem(char *buf)
         if (!nl) break;
         p = nl + 1;
     }
+    PodTabResolveLast();
 }
 
 /* 检查配置文本开头是否为 "; LiteTune config" 标记（本程序导出/保存的 ini）。
@@ -7873,6 +7933,7 @@ static void LoadConfig(void)
             while (fgets(line, sizeof(line), f)) ParseConfigLine(line);
             fclose(f);
         }
+        PodTabResolveLast();
     } else if ((tailCfg = CfgTailRead()) != NULL) {
         /* 2) 无 ini，有内嵌尾部 = 内嵌模式 */
         g_cfgExternal = 0;
@@ -8072,6 +8133,10 @@ static char *BuildConfigText(DWORD *lenOut)
             SbAddf(&sb, "podtab=%x,%x\n",
                    g_podTabBinds[ti].feed, g_podTabBinds[ti].tab);
         }
+        /* 记住上次选中的分类（0 = 全部，也写出来便于排查） */
+        SbAddf(&sb, "lasttab=%x\n",
+               (g_curTab >= 1 && g_curTab <= g_tabCount)
+                   ? g_tabs[g_curTab - 1].hash : 0);
     }
 
     /* 电台：radio=<名>\t<地址>；曲目历史另存 cache\radio_hist.txt */
@@ -12103,7 +12168,7 @@ static DWORD WINAPI RadioNameThread(LPVOID param)
     wcsncpy(host, uc.lpszHostName, uc.dwHostNameLength); host[uc.dwHostNameLength] = 0;
     wcsncpy(path, uc.lpszUrlPath, uc.dwUrlPathLength);   path[uc.dwUrlPathLength] = 0;
 
-    hSes = WinHttpOpen(L"LiteTune/1.0 +Icy-MetaData",
+    hSes = WinHttpOpen(L"LiteTune/2.0 +Icy-MetaData",
                        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSes) goto done;
@@ -12746,7 +12811,8 @@ static void TryResumePlayback(void)
     if (pod >= 0) {
         g_resumeSeek100ns = ResumeSeek100ns(g_resumeSec);
         if (g_activeTab != 0) SwitchTab(0);   /* 续播播客：界面切回播客页 */
-        if (g_curTab > 0) g_curTab = 0;       /* 分类过滤会藏起目标项，回“全部” */
+        /* 不再强制回“全部”：保留上次分类（lasttab），目标不在当前分类时
+         * 只是不画选中行，剧集列表与播放照常 */
         FillPodcastsFromMemory();
         if (RowOfPod(pod) >= 0) LbSelectOne(g_listPod, RowOfPod(pod));
         SelectPodcast(pod);
@@ -13771,6 +13837,30 @@ static int ImportOpmlText(const char *buf);
 static int ImportM3uText(char *buf);
 static int FeedUrlDup(const char *url);
 
+/* 新导入的订阅是否放进当前分类（只有停在某个分类时才问，默认“否”） */
+static unsigned int AskImportTabHash(void)
+{
+    wchar_t msg[256];
+    if (g_curTab < 1 || g_curTab > g_tabCount) return 0;
+    swprintf(msg, 256, tr(TR_OPML_IMPORT_TAB_FMT), g_tabs[g_curTab - 1].name);
+    if (MessageBoxTh(g_hwnd, msg, L"LiteTune",
+                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+        return g_tabs[g_curTab - 1].hash;
+    return 0;
+}
+
+/* 把 [from, g_feedUrlCount) 这段新导入的订阅归入当前分类 */
+static void ImportBindNewToTab(int from)
+{
+    unsigned int th;
+    int i;
+    if (from < 0 || from >= g_feedUrlCount) return;
+    th = AskImportTabHash();
+    if (!th) return;
+    for (i = from; i < g_feedUrlCount; i++)
+        PodTabBindSet(LastEpHash(g_feedUrls[i]), th);
+}
+
 /* 添加订阅对话框内直接选 OPML 导入（与设置→导入同一套解析） */
 static void DoOpmlPickImport(HWND h)
 {
@@ -13779,7 +13869,7 @@ static void DoOpmlPickImport(HWND h)
     wchar_t path[MAX_PATH];
     DWORD len;
     char *buf;
-    int added;
+    int added, before;
 
     if (!FileDlg(h, 0, tr(TR_IMP_TITLE), FILTER, NULL, path, MAX_PATH)) return;
     buf = ReadFileAll(path, &len);
@@ -13787,10 +13877,12 @@ static void DoOpmlPickImport(HWND h)
         MessageBoxTh(h, tr(TR_IMP_FAIL), L"LiteTune", MB_OK | MB_ICONERROR);
         return;
     }
+    before = g_feedUrlCount;
     added = ImportOpmlText(buf);
     free(buf);
     if (added > 0) {
         wchar_t msg[96];
+        ImportBindNewToTab(before);
         swprintf(msg, 96, tr(TR_IMP_OPML_OK_FMT), added);
         MessageBoxTh(h, msg, tr(TR_IMP_TITLE), MB_OK | MB_ICONINFORMATION);
         ReloadFeeds(0);   /* 新订阅无缓存联网拉取，老订阅走缓存秒开 */
@@ -14880,7 +14972,10 @@ static int  g_podDragCount = 0;   /* 按下时的条目数（中途重建列表�
 static int  g_podDragRadio = 0;   /* 1=拖的是电台，0=播客 */
 static POINT g_podDragDown;       /* 按下时光标（屏幕坐标） */
 static int  g_podDragSelN = 0;    /* 按下时的选中条数（1=单选，拖完清掉误选的行） */
-static int  g_podDragSelRows[MAX_PODCASTS];  /* 按下时选中的行（拖拽期间列表框会自己改选区） */
+static int  g_podDragSelPods[MAX_PODCASTS];  /* 按下时选中的播客下标（拖拽期间列表框会自己改选区） */
+static int  g_podEdgeAcc = 0;     /* 拖拽滚边缘的累加器（1/100 行） */
+static int  g_podSelFix = 0;      /* 1=按下后要把多选恢复回来（列表框按下会收成单选） */
+static int  g_chipMenuOpen = 0;   /* chip 右键菜单弹着：期间不要对齐滚动，否则条子会错位 */
 
 /* ================= 滑块滚轮修正 ================= */
 /* trackbar 默认滚轮方向是反的（向上滚反而减小），子类化后自己处理 */
@@ -15174,10 +15269,18 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_podDragStarted = 0;
             g_podDragIdx = (int)LOWORD(v);
             g_podDragSelN = (int)SendMessageW(hwnd, LB_GETSELCOUNT, 0, 0);
+            g_podEdgeAcc = 0;
             if (g_podDragSelN > 1) {
+                int rws[MAX_PODCASTS];
                 int sn = g_podDragSelN < MAX_PODCASTS ? g_podDragSelN : MAX_PODCASTS;
-                SendMessageW(hwnd, LB_GETSELITEMS, sn, (LPARAM)g_podDragSelRows);
+                int k;
+                SendMessageW(hwnd, LB_GETSELITEMS, sn, (LPARAM)rws);
+                for (k = 0; k < sn; k++) g_podDragSelPods[k] = PodIdxOfRow(rws[k]);
                 g_podDragSelN = sn;
+                g_podSelFix = 1;   /* 列表框按下会把多选收成一行，下一拍恢复 */
+            } else {
+                g_podDragSelN = 1;
+                g_podDragSelPods[0] = PodIdxOfRow(g_podDragIdx);
             }
             g_podDragCount = cnt;
             g_podDragRadio = (g_activeTab == 1);
@@ -15206,40 +15309,40 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int outside = g_podDropOutside;
             int started = g_podDragStarted;
             g_podDragOn = g_podDragStarted = 0;
+            g_podSelFix = 0;
             g_podTabDrop = -1;
             g_podDropSlot = -1;
             g_podDropOutside = 0;
             g_podDragIdx = -1;
             KillTimer(hwnd, POD_DRAG_TIMER);
+            if (GetCapture() == hwnd) ReleaseCapture();
             SyncScrollBar(g_vsPod);
             if (started && !g_podDragRadio) {
-                /* 用按下时抓到的选中行：拖拽期间列表框可能把扫过的行也加进选区 */
-                int rows[MAX_PODCASTS], rn = 0, k;
+                /* 一律用按下时抓到的播客快照：拖拽期间列表框会自己改选区，
+                 * 实时查询会把扫过的行也当成选中 */
+                int pods[MAX_PODCASTS], pn = 0, k;
                 if (g_podDragSelN > 1) {
-                    for (k = 0; k < g_podDragSelN; k++) rows[rn++] = g_podDragSelRows[k];
-                } else if (dragIdx >= 0) {
-                    rows[rn++] = dragIdx;
+                    for (k = 0; k < g_podDragSelN; k++) pods[pn++] = g_podDragSelPods[k];
+                } else if (g_podDragSelPods[0] >= 0) {
+                    pods[pn++] = g_podDragSelPods[0];
                 }
                 if (drop >= 1 && drop <= g_tabCount) {
                     /* 落在分类 chip 上 = 把播客归入该分类（多选时批量） */
                     unsigned int th = g_tabs[drop - 1].hash;
                     int moved = 0;
-                    if (rn > 1) {
-                        moved = PodTabAssignRows(rows, rn, th);
-                    } else if (rn == 1 && PodIdxOfRow(rows[0]) >= 0) {
-                        PodTabAssignOne(PodIdxOfRow(rows[0]), th);
-                        moved = 1;
-                    }
+                    if (pn > 1) moved = PodTabAssignPods(pods, pn, th);
+                    else if (pn == 1) { PodTabAssignOne(pods[0], th); moved = 1; }
                     if (moved > 0) {
                         wchar_t msg[128];
                         RefillPodsKeepSel();
+                        LbSelectPods(hwnd, pods, pn);
                         swprintf(msg, 128, tr(TR_TAB_MOVED_FMT), moved,
                                  g_tabs[drop - 1].name);
                         SetStatusTemp(msg);
                     }
                 } else if (slot >= 0) {
                     /* 松手才调序：插入槽位 → 播客下标（移除后下标前移一位） */
-                    int from = PodIdxOfRow(dragIdx), to;
+                    int from = pn == 1 ? pods[0] : PodIdxOfRow(dragIdx), to;
                     if (from >= 0) {
                         to = (slot >= curCnt)
                              ? (curCnt > 0 ? PodIdxOfRow(curCnt - 1) + 1 : 0)
@@ -15252,28 +15355,27 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 } else if (outside && g_curTab > 0) {
                     /* 拖出播客面板（分类视图里）= 从当前分类移除，多选批量 */
                     int moved = 0;
-                    if (rn > 1) {
-                        moved = PodTabAssignRows(rows, rn, 0);
-                    } else if (rn == 1 && PodIdxOfRow(rows[0]) >= 0) {
-                        PodTabAssignOne(PodIdxOfRow(rows[0]), 0);
-                        moved = 1;
-                    }
+                    if (pn > 1) moved = PodTabAssignPods(pods, pn, 0);
+                    else if (pn == 1) { PodTabAssignOne(pods[0], 0); moved = 1; }
                     if (moved > 0) {
                         RefillPodsKeepSel();
+                        LbSelectPods(hwnd, pods, pn);
                         SetStatusTemp(tr(TR_TAB_UNMOVED));
                     }
                 }
+                /* 恢复按下时的选中态（单选=一行；多选=多行） */
+                if (pn > 0) LbSelectPods(hwnd, pods, pn);
             }
             InvalidateRect(g_hwnd, &g_rcChip, FALSE);
             InvalidateRect(hwnd, NULL, FALSE);
-            /* 列表框在被拖期间会把光标扫过的行也加进选中（蓝底），
-             * 单选场景下松手后清回一行 */
-            if (g_podDragSelN <= 1 && !g_podDragRadio && g_curPod >= 0) {
-                int r = RowOfPod(g_curPod);
-                if (r >= 0) LbSelectOne(hwnd, r);
-            }
             ChipSnapScroll();
             return 0;
+        }
+        /* 列表框在按下的瞬间会把 Ctrl 多选收成一行：这里按快照恢复，
+         * 拖动过程中那几行要保持蓝底 */
+        if (g_podSelFix) {
+            g_podSelFix = 0;
+            if (g_podDragSelN > 1) LbSelectPods(hwnd, g_podDragSelPods, g_podDragSelN);
         }
         if (!g_podDragStarted) {
             POINT pt;
@@ -15372,17 +15474,39 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (outside) return 0;
             }
             GetClientRect(hwnd, &rc);
-            /* 上下 18px 边缘区自动滚（每拍滚一行，指针停着也继续滚） */
-            if (pt.y < rc.top + 18 || pt.y > rc.bottom - 18) {
-                int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
-                if (pt.y < rc.top + 18) {
-                    if (top > 0) {
-                        SendMessageW(hwnd, LB_SETTOPINDEX, top - 1, 0);
-                        SyncScrollBar(g_vsPod);
+            /* 上下 48px 边缘区自动滚：越贴边越快（线性），刚进入时几乎不动。
+             * 用 1/100 行的累加器，避免“一进边缘就跳一行” */
+            {
+                const int zone = 48;
+                int dt = pt.y - rc.top, db = rc.bottom - pt.y, inc = 0, dir = 0;
+                if (dt < zone) {
+                    if (dt < 0) dt = 0;
+                    inc = (zone - dt) * 50 / zone;   /* 0..50 = 0.5 行/拍 */
+                    dir = -1;
+                } else if (db < zone) {
+                    if (db < 0) db = 0;
+                    inc = (zone - db) * 50 / zone;
+                    dir = 1;
+                }
+                if (inc > 0) {
+                    g_podEdgeAcc += inc;
+                    if (g_podEdgeAcc >= 100) {
+                        int n = g_podEdgeAcc / 100, i2;
+                        g_podEdgeAcc -= n * 100;
+                        {
+                            int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
+                            for (i2 = 0; i2 < n; i2++) {
+                                if (dir < 0) {
+                                    if (top > 0) top--;
+                                    else break;
+                                } else top++;
+                            }
+                            SendMessageW(hwnd, LB_SETTOPINDEX, top, 0);
+                            SyncScrollBar(g_vsPod);
+                        }
                     }
                 } else {
-                    SendMessageW(hwnd, LB_SETTOPINDEX, top + 1, 0);
-                    SyncScrollBar(g_vsPod);
+                    g_podEdgeAcc = 0;
                 }
             }
             /* 计算插入槽位并画分隔线，不动数据 */
@@ -15415,11 +15539,21 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     /* 播客列表悬停 → 显示封面+标题+作者提示 */
     if (hwnd == g_listPod) {
         if (msg == WM_MOUSEMOVE) {
-            if (g_podDragStarted) {          /* 拖拽中不弹提示 */
+            /* 按下期间一律不给列表框：它会把扫过的行加进选区（蓝底乱闪），
+             * 松手时还会按释放点扩选。拖拽判定由 POD_DRAG_TIMER 负责。 */
+            if (GetKeyState(VK_LBUTTON) & 0x8000) {
                 ShowWindow(g_hwndPodTip, SW_HIDE);
                 return 0;
             }
             TrackHover(hwnd);
+        } else if (msg == WM_LBUTTONUP) {
+            /* 真正拖动过才吞松手：让列表框按释放点重新扩选的行为失效；
+             * 普通点击仍然交给它，保持原生手感 */
+            if (g_podDragStarted) {
+                ShowWindow(g_hwndPodTip, SW_HIDE);
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
         } else if (msg == WM_MOUSEHOVER) {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             if (!g_podDragStarted)
@@ -15753,8 +15887,8 @@ static void DrawChipStrip(HDC dc)
         RECT cr;
         int on = (i == g_curTab);
         int isPlus = (i == g_tabCount + 1);
-        /* 溢出时不做悬停高亮：位置映射会让 chip 在光标下移动，高亮会乱跳 */
-        int hot = (i == g_chipHover && g_chipMaxScroll == 0 && !g_chipDragActive);
+        /* 悬停高亮：用户要求溢出时也要有（位置映射会让 chip 移动，接受这点跳动） */
+        int hot = (i == g_chipHover && !g_chipDragActive);
         int drop = (i == g_podTabDrop);     /* 拖着播客悬在这个分类上 */
         HBRUSH bg;
         HPEN pen;
@@ -15860,26 +15994,31 @@ static void ChipSnapScroll(void)
     }
 }
 
-/* 拖 chip 排序时：靠近左右边缘匀速滚动，同时更新落点竖线 */
+/* 拖 chip 排序时：靠近左右边缘匀速滚，越贴边越快（线性），同时更新落点竖线 */
 static void ChipDragTick(void)
 {
     POINT p;
-    int changed = 0, slot;
+    int changed = 0, slot, sp = 0;
+    const int zone = 48;
     if (!g_chipDragActive) return;
     GetCursorPos(&p);
     ScreenToClient(g_hwnd, &p);
-    if (p.x < g_rcChip.left + 24) {
-        if (g_chipScroll > 0) {
-            g_chipScroll -= 14;
-            if (g_chipScroll < 0) g_chipScroll = 0;
-            changed = 1;
-        }
-    } else if (p.x > g_rcChip.right - 24) {
-        if (g_chipScroll < g_chipMaxScroll) {
-            g_chipScroll += 14;
-            if (g_chipScroll > g_chipMaxScroll) g_chipScroll = g_chipMaxScroll;
-            changed = 1;
-        }
+    {
+        int dl = p.x - g_rcChip.left;
+        int dr = g_rcChip.right - p.x;
+        if (dl < 0) dl = 0;          /* 已经拖到条子外面：按贴边算 */
+        if (dr < 0) dr = 0;
+        if (dl < zone) sp = -((zone - dl) * 10 / zone);        /* 1..10 px/拍 */
+        else if (dr < zone) sp = (zone - dr) * 10 / zone;
+    }
+    if (sp < 0 && g_chipScroll > 0) {
+        g_chipScroll += sp;
+        if (g_chipScroll < 0) g_chipScroll = 0;
+        changed = 1;
+    } else if (sp > 0 && g_chipScroll < g_chipMaxScroll) {
+        g_chipScroll += sp;
+        if (g_chipScroll > g_chipMaxScroll) g_chipScroll = g_chipMaxScroll;
+        changed = 1;
     }
     slot = ChipSlotAt(p.x);
     if (slot != g_chipDropSlot) {
@@ -15887,6 +16026,51 @@ static void ChipDragTick(void)
         changed = 1;
     }
     if (changed) ChipBandUpdate();
+}
+
+/* 某个分类下的播客数（0 表示“全部”） */
+static int PodTabCount(unsigned int hash)
+{
+    int i, n = 0;
+    if (!hash) return g_podCount;
+    for (i = 0; i < g_podCount; i++)
+        if (PodTabOfIdx(i) == hash) n++;
+    return n;
+}
+
+/* 悬停 chip 的提示：名称 (播客数) */
+static void ChipTipShow(HWND hwnd, int idx)
+{
+    TOOLINFOW ti;
+    POINT p;
+    wchar_t buf[96];
+    if (!g_hwndChipTip || idx < 0 || idx > g_tabCount) return;
+    if (idx == 0) swprintf(buf, 96, L"%s (%d)", tr(TR_TAB_ALL), g_podCount);
+    else swprintf(buf, 96, L"%s (%d)", g_tabs[idx - 1].name,
+                  PodTabCount(g_tabs[idx - 1].hash));
+    /* 定位在光标右下（和其它按钮的系统 tooltip 一样）：压在 chip/cursor 上
+     * 会让主窗口立刻收到 WM_MOUSELEAVE，提示藏了又显，闪个不停 */
+    GetCursorPos(&p);
+    ZeroMemory(&ti, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+    ti.hwnd = hwnd;
+    ti.uId = 1;
+    ti.lpszText = buf;
+    SendMessageW(g_hwndChipTip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+    SendMessageW(g_hwndChipTip, TTM_TRACKPOSITION, 0, MAKELPARAM(p.x + 16, p.y + 20));
+    SendMessageW(g_hwndChipTip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&ti);
+}
+
+static void ChipTipHide(void)
+{
+    TOOLINFOW ti;
+    if (!g_hwndChipTip) return;
+    ZeroMemory(&ti, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = g_hwnd;
+    ti.uId = 1;
+    SendMessageW(g_hwndChipTip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&ti);
 }
 
 /* 让当前选中分类可见（新建分类后调用，不参与鼠标离开等高频路径） */
@@ -18213,7 +18397,12 @@ static void DoExportOpml(void)
     wchar_t path[MAX_PATH];
     FILE *f;
     int i;
+    int grouped = 0;
 
+    if (g_tabCount > 0 &&
+        MessageBoxTh(g_hwnd, tr(TR_OPML_EXPORT_GROUP), L"LiteTune",
+                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+        grouped = 1;
     if (!FileDlg(g_hwnd, 1, tr(TR_EXP_OPML_CAP), FILTER, L"opml", path, MAX_PATH)) return;
     f = _wfsopen(path, L"wb", _SH_DENYNO);
     if (!f) {
@@ -18224,17 +18413,53 @@ static void DoExportOpml(void)
           "<opml version=\"2.0\">\n"
           "  <head><title>LiteTune subscriptions</title></head>\n"
           "  <body>\n", f);
-    for (i = 0; i < g_feedUrlCount; i++) {
-        const wchar_t *t = PodTitleByUrl(g_feedUrls[i]);
-        char *t8  = t ? WToU8(t) : NULL;
-        char *txt = XmlEscapeUtf8(t8 ? t8 : g_feedUrls[i]);
-        char *url = XmlEscapeUtf8(g_feedUrls[i]);
-        free(t8);
-        if (txt && url)
-            fprintf(f, "    <outline type=\"rss\" text=\"%s\" xmlUrl=\"%s\"/>\n",
-                    txt, url);
-        free(txt);
-        free(url);
+    if (!grouped) {
+        for (i = 0; i < g_feedUrlCount; i++) {
+            const wchar_t *t = PodTitleByUrl(g_feedUrls[i]);
+            char *t8  = t ? WToU8(t) : NULL;
+            char *txt = XmlEscapeUtf8(t8 ? t8 : g_feedUrls[i]);
+            char *url = XmlEscapeUtf8(g_feedUrls[i]);
+            free(t8);
+            if (txt && url)
+                fprintf(f, "    <outline type=\"rss\" text=\"%s\" xmlUrl=\"%s\"/>\n",
+                        txt, url);
+            free(txt);
+            free(url);
+        }
+    } else {
+        /* 按分类分组：每个分类一个 outline，未归类的放最后一组 */
+        int t, k;
+        for (t = -1; t < g_tabCount; t++) {
+            unsigned int th = (t < 0) ? 0 : g_tabs[t].hash;
+            int opened = 0;
+            for (k = 0; k < g_feedUrlCount; k++) {
+                const wchar_t *t1;
+                char *t8, *txt, *url, *gname;
+                if (PodTabBindGet(LastEpHash(g_feedUrls[k])) != th) continue;
+                if (!opened) {
+                    const wchar_t *gn = (t < 0) ? tr(TR_OPML_UNGROUPED) : g_tabs[t].name;
+                    char *g8 = WToU8(gn);
+                    gname = XmlEscapeUtf8(g8 ? g8 : "?");
+                    free(g8);
+                    if (gname) {
+                        fprintf(f, "    <outline text=\"%s\">\n", gname);
+                        free(gname);
+                    }
+                    opened = 1;
+                }
+                t1 = PodTitleByUrl(g_feedUrls[k]);
+                t8 = t1 ? WToU8(t1) : NULL;
+                txt = XmlEscapeUtf8(t8 ? t8 : g_feedUrls[k]);
+                url = XmlEscapeUtf8(g_feedUrls[k]);
+                free(t8);
+                if (txt && url)
+                    fprintf(f, "      <outline type=\"rss\" text=\"%s\" xmlUrl=\"%s\"/>\n",
+                            txt, url);
+                free(txt);
+                free(url);
+            }
+            if (opened) fputs("    </outline>\n", f);
+        }
     }
     fputs("  </body>\n</opml>\n", f);
     fclose(f);
@@ -18455,10 +18680,12 @@ static void ImportFileAt(const wchar_t *path)
                         MB_OK | MB_ICONERROR);
         }
     } else if (strstr(buf, "xmlUrl")) {
+        int before = g_feedUrlCount;
         int added = ImportOpmlText(buf);
         free(buf);
         if (added > 0) {
             wchar_t msg[96];
+            ImportBindNewToTab(before);
             swprintf(msg, 96, tr(TR_IMP_OPML_OK_FMT), added);
             MessageBoxTh(g_hwnd, msg, tr(TR_IMP_TITLE), MB_OK | MB_ICONINFORMATION);
             ReloadFeeds(0);   /* 新订阅无缓存联网拉取，老订阅走缓存秒开 */
@@ -18828,8 +19055,9 @@ static void OnSettingsButton(void)
     MenuAdd(menu, 0, 50, tr(TR_M_PLAYBACK));   /* 打开播放设置弹窗 */
     MenuAddSep(menu);
     MenuAdd(menu, 0, 22, tr(TR_M_IMPORT));
-    MenuAdd(exp, 0, 23, tr(TR_M_EXP_OPML));
+    /* 导出顺序：配置文件 → OPML → 电台（三项都是“名称 (扩展名)”同一风格） */
     MenuAdd(exp, 0, 24, tr(TR_M_EXP_INI));
+    MenuAdd(exp, 0, 23, tr(TR_M_EXP_OPML));
     MenuAdd(exp, 0, 35, tr(TR_M_EXP_M3U));
     MenuAddPopup(menu, exp, tr(TR_M_EXPORT), 0);
     MenuAddSep(menu);
@@ -20260,7 +20488,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_chipHover = -1;
             ChipBandUpdate();
         }
-        if (g_activeTab == 0 && g_chipDownIdx < 0) ChipSnapScroll();
+        ChipTipHide();
+        if (g_activeTab == 0 && g_chipDownIdx < 0 && !g_chipMenuOpen) ChipSnapScroll();
         break;
     case WM_SETTEXT: {
         LRESULT lr = DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -20525,6 +20754,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SendMessageW(g_hwndCapTip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
             }
         }
+        /* 分类 chip tooltip：追踪式，内容随悬停 chip 变化（名称 + 播客数） */
+        {
+            TOOLINFOW ti;
+            g_hwndChipTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                0, 0, 0, 0, hwnd, NULL, GetModuleHandleW(NULL), NULL);
+            if (g_hwndChipTip) {
+                ThemeTipSubclass(g_hwndChipTip);
+                if (g_font) SendMessageW(g_hwndChipTip, WM_SETFONT, (WPARAM)g_font, TRUE);
+                SendMessageW(g_hwndChipTip, TTM_SETMAXTIPWIDTH, 0, -1);
+                ZeroMemory(&ti, sizeof(ti));
+                ti.cbSize = sizeof(ti);
+                ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+                ti.hwnd = hwnd;
+                ti.uId = 1;
+                ti.lpszText = L"";
+                SendMessageW(g_hwndChipTip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+            }
+        }
         /* 剧集列表 tracking tooltip：不依赖标题截断，悬停即显示 */
         {
             TOOLINFOW ti;
@@ -20614,22 +20862,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 RECT rc = di->rcItem;
                 wchar_t txt[32];
                 HFONT oldf;
-                int pressed = (di->itemState & ODS_SELECTED) != 0;
                 int on = (di->CtlID == IDC_BTN_SUBVIEW) ? (g_subInDesc == 0)
                        : (di->CtlID == IDC_BTN_SUBTAB)  ? (g_subInDesc == 1)
                        : (di->CtlID == IDC_BTN_CHAPTERS) ? (g_subInDesc == 2)
                        : (di->CtlID == IDC_BTN_TABPOD) ? (g_activeTab == 0)
                        : (g_activeTab == 1);
-                int active = pressed || on;   /* 鼠标按下 OR 逻辑激活 */
-                DrawFlatBtnBase(di, on, 0);
-                if (active) {
-                    /* 激活页签底部 2px 强调条，替代原来的“凹陷边”表达 */
-                    RECT bar = rc;
-                    bar.top = bar.bottom - 2;
-                    bar.left += 1;
-                    bar.right -= 1;
-                    FillRectColor(di->hDC, &bar, ThAccent());
-                }
+                int active = on || (di->itemState & ODS_SELECTED);
+                DrawFlatBtnBase(di, active, 0);   /* 选中态只靠底色 + 一圈描边 */
                 GetWindowTextW(di->hwndItem, txt, 32);
                 SetBkMode(di->hDC, TRANSPARENT);
                 SetTextColor(di->hDC, ThText());
@@ -21110,6 +21349,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_chipDownX = pt.x;
                 g_chipDragActive = 0;
                 g_chipDropSlot = -1;
+                ChipTipHide();
                 SetCapture(hwnd);
                 return 0;
             }
@@ -21210,6 +21450,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         g_chipHover = hc;
                         dirty = 1;
                     }
+                    if (hc >= 0 && hc <= g_tabCount) ChipTipShow(hwnd, hc);
+                    else ChipTipHide();
                 }
                 {
                     TRACKMOUSEEVENT tme;
@@ -21227,6 +21469,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ChipBandUpdate();
                 ChipSnapScroll();
             }
+            ChipTipHide();
         }
         break;
 
@@ -21240,15 +21483,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 HMENU m = CreatePopupMenu();
                 POINT sp = pt;
                 int cmd;
+                ChipTipHide();
                 MenuAdd(m, 0, 300, tr(TR_TAB_RENAME_TITLE));
                 MenuAdd(m, 0, 301, tr(TR_TAB_CLEAR));
                 MenuAdd(m, 0, 302, tr(TR_TAB_DELETE));
                 ClientToScreen(hwnd, &sp);
+                g_chipMenuOpen = 1;      /* 菜单期间禁止对齐滚动，否则 chip 条会错位 */
                 cmd = PopupMenu(m, hwnd, sp);
+                g_chipMenuOpen = 0;
                 DestroyMenu(m);
                 if (cmd == 300) ChipRenameAsk(ci);
                 else if (cmd == 301) ChipClear(ci);
                 else if (cmd == 302) ChipDelete(ci);
+                return 0;
+            }
+            /* 空白处/“+”上右键：新建分类 */
+            {
+                HMENU m = CreatePopupMenu();
+                POINT sp = pt;
+                int cmd;
+                MenuAdd(m, 0, 303, tr(TR_TAB_NEW_TITLE));
+                ClientToScreen(hwnd, &sp);
+                cmd = PopupMenu(m, hwnd, sp);
+                DestroyMenu(m);
+                if (cmd == 303) ChipNew();
                 return 0;
             }
         }
@@ -21634,11 +21892,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     MenuAdd(m, 0, 3, t);
                     if (nDown > 0) { swprintf(t, 64, tr(TR_LB_WL_ALLOW_N_FMT), nDown); MenuAdd(m, 0, 204, t); }
                     if (nUp > 0)   { swprintf(t, 64, tr(TR_LB_WL_DISALLOW_N_FMT), nUp); MenuAdd(m, 0, 205, t); }
-                    /* 分类：把选中的播客批量归入某个分类 */
+                    /* 分类：把选中的播客批量归入某个分类（再点已在的分类 = 移出） */
                     if (g_tabCount > 0) {
                         HMENU tm = CreatePopupMenu();
                         int ti;
-                        MenuAdd(tm, 0, 230, tr(TR_TAB_ALL_ONLY));
                         for (ti = 0; ti < g_tabCount; ti++)
                             MenuAdd(tm, 0, 231 + ti, g_tabs[ti].name);
                         MenuAddPopup(m, tm, tr(TR_TAB_MOVE_TO), 0);
@@ -21670,7 +21927,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (g_tabCount > 0) {
                         HMENU tm = CreatePopupMenu();
                         int ti, curTi = PodTabIndexByHash(PodTabOfIdx(pod));
-                        MenuAdd(tm, curTi == 0 ? MF_CHECKED : 0, 230, tr(TR_TAB_ALL_ONLY));
                         for (ti = 0; ti < g_tabCount; ti++)
                             MenuAdd(tm, curTi == ti + 1 ? MF_CHECKED : 0, 231 + ti,
                                     g_tabs[ti].name);
@@ -21714,10 +21970,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         else SetStatusTemp(tr(TR_CLIP_FAIL));
                         free(fu);
                     }
-                } else if (cmd == 230 || (cmd >= 231 && cmd < 231 + g_tabCount)) {
-                    /* 归类：230=移出分类，231+i=第 i 个分类。
+                } else if (cmd >= 231 && cmd < 231 + g_tabCount) {
+                    /* 归类：231+i=第 i 个分类。
                      * 再点一次“它已经在这个分类里”的那一项 = 移出该分类 */
-                    unsigned int th = (cmd == 230) ? 0 : g_tabs[cmd - 231].hash;
+                    unsigned int th = g_tabs[cmd - 231].hash;
                     int ids[MAX_PODCASTS];
                     int n = 0, k, moved = 0, allIn = 1;
                     int cnt2 = (int)SendMessageW(g_listPod, LB_GETSELCOUNT, 0, 0);
@@ -22003,9 +22259,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         FillRadioHistory(sel);
                         ShowRadioDetail(sel);
                     }
+                } else if (sel == g_podCacheRow && g_podCacheRow >= 0) {
+                    /* “已缓存”虚拟行：进离线视图 */
+                    SelectPodcast(g_podCount);
                 } else {
                     int pod = PodIdxOfRow(sel);
-                    if (pod < 0) return 0;          /* 空分类提示行 / “已缓存”行 */
+                    if (pod < 0) return 0;          /* 空分类提示行 */
                     /* 用户点选 = 已看：清掉该播客的新剧集角标
                      *（程序式 LB_SETCURSEL 不触发 LBN_SELCHANGE，角标保留） */
                     if (g_pods[pod].newCount > 0 && g_pods[pod].feedUrl) {
@@ -22664,6 +22923,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_APP_FEEDS_DONE:
         g_feedsLoading = 0;
+        /* 首次整表加载完：套用上次选中的分类（配置可能比这个时机更早，
+         * 放在这里保证分类与订阅都已就位） */
+        if (!g_lastTabApplied) {
+            g_lastTabApplied = 1;
+            PodTabResolveLast();
+            if (g_activeTab == 0) {
+                FillPodcastsFromMemory();
+                ChipEnsureVisible();
+            }
+        }
         RefreshCachedEntry();   /* 末尾补“已缓存”行（有本地音频时） */
         MetaCacheRenameAll();   /* 旧 feed_/hdr 哈希名换成可读名 */
         CacheRenameKnownAll();  /* 旧版边下边播留下的 <hash>.mp3 一并换成可读名 */
