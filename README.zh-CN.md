@@ -2,10 +2,10 @@
 
 [English](README.md) | 简体中文
 
-**极简、绿色便携的 RSS 播客 + 网络电台播放器** —— 纯 C 语言 + 原生 Win32 API，单个 32 位可执行文件（约 300 KB），Win7–Win11 32/64 位通用。支持 Icecast / Shoutcast 流播放（MP3、AAC、HE-AAC、OGG Vorbis）。无需安装、不依赖任何第三方 DLL，不写注册表，删除 exe 即完全卸载。
+**极简、绿色便携的 RSS 播客 + 网络电台播放器** —— 纯 C 语言 + 原生 Win32 API，单个 32 位可执行文件（约 1 MB），Win7–Win11 32/64 位通用。支持 Icecast / Shoutcast 流播放（MP3、AAC、HE-AAC、OGG Vorbis）。无需安装、不依赖任何第三方 DLL，不写注册表，删除 exe 即完全卸载。
 
 ![version](https://img.shields.io/badge/Version-2.0.0-blue)
-![size](https://img.shields.io/badge/Size-300%20KB-brightgreen)
+![size](https://img.shields.io/badge/Size-~1%20MB-brightgreen)
 ![deps](https://img.shields.io/badge/Deps-none-success)
 ![registry](https://img.shields.io/badge/Registry-untouched-lightgrey)
 ![platform](https://img.shields.io/badge/Platform-Win%207--11%2032%2F64-0078D6)
@@ -13,7 +13,7 @@
 
 ![language](https://img.shields.io/badge/Language-pure%20C-00599C)
 ![ui](https://img.shields.io/badge/UI-native%20Win32-0078D6)
-![audio](https://img.shields.io/badge/Audio-Media%20Foundation-7B2FBE)
+![audio](https://img.shields.io/badge/Audio-miniaudio%20%2B%20FAAD2-7B2FBE)
 ![http](https://img.shields.io/badge/HTTP-WinHTTP-0F7B6C)
 ![compiler](https://img.shields.io/badge/Compiler-GCC%2015.2-FA7343)
 
@@ -25,12 +25,11 @@
 ![remote](https://img.shields.io/badge/Control-phone%20web-red)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/EARTH-CODE-42/win32-podcast)
 [![LiteTune on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-dark.svg)](https://alternativeto.net/software/litetune/about/?utm_source=badge&utm_medium=referral)
+[![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&style=for-the-badge&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
+[![Thaiware](https://img.shields.io/badge/Thaiware-listed-blue?style=for-the-badge)](https://www.thaiware.com/software/9748/)
 
 [![SourceForge Downloads](https://img.shields.io/sourceforge/dt/litetune.svg?style=for-the-badge&label=SourceForge%20Downloads&color=FF6600)](https://sourceforge.net/projects/litetune/)
 [![GitHub Downloads](https://img.shields.io/github/downloads/EARTH-CODE-42/LiteTune/total.svg?style=for-the-badge&label=GitHub%20Downloads&color=181717)](https://github.com/EARTH-CODE-42/LiteTune/releases)
-
-[![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
-[![Thaiware](https://img.shields.io/badge/Thaiware-listed-blue)](https://www.thaiware.com/software/9748/)
 
 ![LiteTune 界面：桌面端（暗色主题）与手机遥控网页](screenshot.png)
 
@@ -58,6 +57,7 @@ winget install --id Lincos.LiteTune -e
 ## 功能
 
 - RSS 播客订阅管理（添加 / 删除 / 调整顺序 / 刷新），单实例运行
+- **自定义分类 tab**：播客列表上方一条 chip 条 —— 空白处右键新建分类，双击 chip 改名，拖动 chip 调顺序，右键 chip 可改名 / 清空 / 删除；播客右键即可归入分类，也可直接把播客拖到 chip 上，拖出播客面板即从该分类移除。拖动时 chip 条靠边自动滚动（越近边缘越快），悬停显示「名称 (播客数)」，退出后记住上次选中的分类，OPML 导入 / 导出可按分类分组
 - **右键菜单**：播客列表右键可刷新 / 删除订阅 / 删除该播客缓存；缓存视图右键可清空全部缓存 / 打开缓存文件夹；剧集右键可播放 / 下载 / 删除该集缓存 / 打开所在位置（右键同时选中该行）；多选时菜单会多出「删除选中的 N 集缓存」，一次清掉所选剧集的音频
 - 剧集列表（标题、日期、时长，列头点击排序）；缓存视图额外支持按播客名列排序
 - **简介区可折叠**：鼠标移到面板左缘中间才浮出一个小窄条按钮，点击收起右侧简介、剧集列表自动铺满；收起后按钮移到剧集右缘（图案变 `‹`），点击恢复。折叠状态记在配置里，亮色 / 暗色主题都有同款按钮
@@ -105,7 +105,7 @@ winget install --id Lincos.LiteTune -e
 - 方向键快捷操作：←/→ 快退 / 快进 15 秒，↑/↓ 上一曲 / 下一曲；焦点在列表 / 编辑框 / 滑块 / 滚动条时，方向键仍归控件自己使用
 - 亮色 / 暗色主题（运行时即时切换，标题栏、设置菜单、右键菜单、悬停提示统一配色）
 - 中英文双语界面（首次运行选择语言，设置菜单随时切换，自动记忆）
-- 定时关机（预设 15–120 分钟或自定义 1–600 分钟，标题栏显示倒计时；到点强制关机，系统提供 15 秒取消窗口）
+- 定时关机（预设 15–120 分钟或自定义 1–600 分钟，标题栏显示倒计时；提前发出关机请求并留 60 秒宽限期，期间仍可从菜单取消）
 - 启动时自动清理旧缓存：默认 30 天，设置菜单可改 关 / 7 / 30 / 90 天（只删程序自己生成的音频文件，自定义目录同样安全）
 - **缓存命名可读化**：缓存文件按 `播客名_剧集名_<hash>.mp3` 命名（字幕、章节、订阅与封面缓存同理），在资源管理器里一眼能认；旧的纯哈希文件名继续兼容
 - **清理缓存对话框**：显示失效 / 孤儿缓存的文件数与总体积，可选清理范围（失效播客 / 现有播客 / 全部）与内容（音频 / 字幕 / 章节 / 封面 / 订阅信息）
@@ -239,7 +239,7 @@ https://example.com/feed2.xml
 
 本项目在开发过程中使用 AI 编程助手（Trae）进行辅助，具体包括：
 
-- **代码编写**：界面布局、控件自绘、RSS 解析、WinHTTP 下载、Media Foundation 播放、手机遥控服务等模块由人与 AI 协作完成
+- **代码编写**：界面布局、控件自绘、RSS 解析、WinHTTP 下载、自建播放引擎（miniaudio + stb_vorbis + dr_mp3 + FAAD2）、手机遥控服务等模块由人与 AI 协作完成
 - **问题排查**：编译错误、暗色主题重绘、控件子类化、图标量化编码等问题借助 AI 分析定位
 - **代码整理**：多语言字符串表抽取、冗余代码清理、注释与文档更新
 

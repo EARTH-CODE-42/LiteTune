@@ -7483,7 +7483,6 @@ static void SbAddf(StrBuf *sb, const char *fmt, ...)
 /* 配置里的 lasttab（上次选中的分类哈希）：整份配置读完再解析，顺序无关 */
 static unsigned int g_lastTabHash = 0;
 static int g_lastTabApplied = 0;   /* 首次整表加载时应用一次，避免被后续刷新覆盖 */
-static void TabRawLog(const char *line);   /* 临时诊断 */
 
 /* 解析单行配置（就地修改缓冲）：key=value 或 [feeds] 段的裸 URL */
 static void ParseConfigLine(char *line)
@@ -7497,7 +7496,6 @@ static void ParseConfigLine(char *line)
     while (n > 0 && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ' || s[n-1] == '\t'))
         s[--n] = 0;
     if (*s == 0 || *s == '#' || *s == ';' || *s == '[') return;
-    if (strstr(s, "lastcat")) TabRawLog(s);   /* 临时诊断 */
 
     eq = strchr(s, '=');
     if (eq) {
@@ -7728,33 +7726,11 @@ static void ParseConfigLine(char *line)
     }
 }
 
-/* 临时诊断：把 lasttab 解析结果写 exe 同目录（定位完就删） */
-static void TabDebugLog(const char *what)
-{
-    FILE *f = _wfopen(L"lt_tab_debug.log", L"a");
-    if (f) {
-        fprintf(f, "%s: lasttab=%x tabs=%d cur=%d\n", what, g_lastTabHash,
-                g_tabCount, g_curTab);
-        fclose(f);
-    }
-}
-
-/* 临时诊断：原样记下含 lasttab 的配置行（看清楚到底读到什么） */
-static void TabRawLog(const char *line)
-{
-    FILE *f = _wfopen(L"lt_tab_debug.log", L"a");
-    if (f) {
-        fprintf(f, "raw: [%s]\n", line);
-        fclose(f);
-    }
-}
-
 /* 整份文本读完后再解析 lasttab（分类行可能在前也可能在后） */
 static void PodTabResolveLast(void)
 {
     g_curTab = PodTabIndexByHash(g_lastTabHash);
     if (g_curTab > g_tabCount) g_curTab = 0;
-    TabDebugLog("resolve");
 }
 
 /* 解析内存中的整份配置文本（exe 尾部载荷），按 \n 拆行复用 ParseConfigLine */
@@ -8158,8 +8134,7 @@ static char *BuildConfigText(DWORD *lenOut)
             SbAddf(&sb, "podtab=%x,%x\n",
                    g_podTabBinds[ti].feed, g_podTabBinds[ti].tab);
         }
-        /* 记住上次选中的分类（键名 lastcat：0 = 全部，也写出来便于排查） */
-        TabDebugLog("save");
+        /* 记住上次选中的分类（键名 lastcat：0 = 全部） */
         SbAddf(&sb, "lastcat=%x\n",
                (g_curTab >= 1 && g_curTab <= g_tabCount)
                    ? g_tabs[g_curTab - 1].hash : 0);
@@ -22954,7 +22929,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (!g_lastTabApplied) {
             g_lastTabApplied = 1;
             PodTabResolveLast();
-            TabDebugLog("feeds_done");
             if (g_activeTab == 0) {
                 FillPodcastsFromMemory();
                 ChipEnsureVisible();

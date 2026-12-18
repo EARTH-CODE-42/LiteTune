@@ -2,10 +2,10 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Minimalist, portable RSS podcast & internet radio player** — pure C + native Win32 API, a single 32-bit executable (~300 KB), works on Windows 7–11 (32/64-bit). Plays podcasts and Icecast / Shoutcast streams (MP3, AAC, HE-AAC, OGG Vorbis). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
+**Minimalist, portable RSS podcast & internet radio player** — pure C + native Win32 API, a single 32-bit executable (~1 MB), works on Windows 7–11 (32/64-bit). Plays podcasts and Icecast / Shoutcast streams (MP3, AAC, HE-AAC, OGG Vorbis). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
 
 ![version](https://img.shields.io/badge/Version-2.0.0-blue)
-![size](https://img.shields.io/badge/Size-300%20KB-brightgreen)
+![size](https://img.shields.io/badge/Size-~1%20MB-brightgreen)
 ![deps](https://img.shields.io/badge/Deps-none-success)
 ![registry](https://img.shields.io/badge/Registry-untouched-lightgrey)
 ![platform](https://img.shields.io/badge/Platform-Win%207--11%2032%2F64-0078D6)
@@ -13,7 +13,7 @@ English | [简体中文](README.zh-CN.md)
 
 ![language](https://img.shields.io/badge/Language-pure%20C-00599C)
 ![ui](https://img.shields.io/badge/UI-native%20Win32-0078D6)
-![audio](https://img.shields.io/badge/Audio-Media%20Foundation-7B2FBE)
+![audio](https://img.shields.io/badge/Audio-miniaudio%20%2B%20FAAD2-7B2FBE)
 ![http](https://img.shields.io/badge/HTTP-WinHTTP-0F7B6C)
 ![compiler](https://img.shields.io/badge/Compiler-GCC%2015.2-FA7343)
 
@@ -25,11 +25,11 @@ English | [简体中文](README.zh-CN.md)
 ![remote](https://img.shields.io/badge/Control-phone%20web-red)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/EARTH-CODE-42/win32-podcast)
 [![LiteTune on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-dark.svg)](https://alternativeto.net/software/litetune/about/?utm_source=badge&utm_medium=referral)
+[![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&style=for-the-badge&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
+[![Thaiware](https://img.shields.io/badge/Thaiware-listed-blue?style=for-the-badge)](https://www.thaiware.com/software/9748/)
+
 [![SourceForge Downloads](https://img.shields.io/sourceforge/dt/litetune.svg?style=for-the-badge&label=SourceForge%20Downloads&color=FF6600)](https://sourceforge.net/projects/litetune/)
 [![GitHub Downloads](https://img.shields.io/github/downloads/EARTH-CODE-42/LiteTune/total.svg?style=for-the-badge&label=GitHub%20Downloads&color=181717)](https://github.com/EARTH-CODE-42/LiteTune/releases)
-
-[![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
-[![Thaiware](https://img.shields.io/badge/Thaiware-listed-blue)](https://www.thaiware.com/software/9748/)
 
 ![LiteTune interface: desktop (dark theme) and phone remote web page](screenshot.png)
 
@@ -56,6 +56,7 @@ winget install --id Lincos.LiteTune -e
 ## Features
 
 - RSS podcast subscription management (add / delete / reorder / refresh), single-instance
+- **Custom category tabs**: a chip strip above the podcast list — right-click the empty area to create a category, double-click a chip to rename, drag chips to reorder, right-click a chip to rename / clear / delete; file a podcast into a category from its context menu or by dragging it onto a chip, and drag it out of the pane to remove it from that category. The strip auto-scrolls (linearly, faster near the edge) while you drag, its tooltip shows name + episode count, the last selected category is remembered across restarts, and OPML import / export can be grouped per category
 - **Context menus**: right-click a podcast to refresh / delete / clear its cache; right-click the Cached row to clear all cache or open the folder; right-click an episode to play / download / delete its cache / open its location (right-click also selects the row); with a multi-selection the menu also offers "Delete cache of N selected", wiping the audio of every selected episode at once
 - Episode list (title, date, duration; sortable by column headers); the cached view adds a sortable Podcast column
 - **Collapsible description pane**: a slim floating handle appears at the middle of the pane's left edge only on hover — click it to hide the description on the right and let the episode list fill the space; once hidden, the handle moves to the episode list's right edge (its arrow flips to `‹`) to bring it back. The collapsed state is remembered in the config, with matching handles in both light and dark themes
@@ -103,7 +104,7 @@ winget install --id Lincos.LiteTune -e
 - Arrow-key shortcuts: ←/→ seek back / forward 15 s, ↑/↓ previous / next episode; lists, edit boxes, sliders and scroll bars keep their own arrow-key behavior
 - Light / dark theme (switched at runtime; title bar, settings menu, context menus and tooltips share the same palette)
 - Bilingual UI, English & Chinese (chosen on first run, switchable in the Settings menu, remembered)
-- Sleep timer (presets 15–120 min or custom 1–600 min, countdown in the title bar; force shutdown at the end, Windows gives a 15-second cancel window)
+- Sleep timer (presets 15–120 min or custom 1–600 min, countdown in the title bar; shutdown is requested in advance with a 60-second grace period you can still cancel from the menu)
 - Auto-clean old cache at startup: 30 days by default, adjustable in the settings menu (Off / 7 / 30 / 90 days; only files generated by the app itself are removed, so custom folders are equally safe)
 - **Readable cache names**: files are named `Podcast_Episode_<hash>.mp3` (subtitles, chapter data, feed and artwork cache likewise), easy to recognise in Explorer; legacy hash-only names still work
 - **Cache cleanup dialog**: shows how many stale / orphaned files exist and their total size, lets you pick the scope (failed feeds / current feeds / everything) and what to delete (audio / subtitles / chapters / artwork / feed data)
@@ -237,7 +238,7 @@ Any other MinGW-w64 32-bit toolchain works with the same flags (make sure it use
 
 This project was developed with the help of an AI coding assistant (Trae):
 
-- **Code**: UI layout, control owner-draw, RSS parsing, WinHTTP downloads, Media Foundation playback, phone remote service modules were written collaboratively by the author and AI
+- **Code**: UI layout, control owner-draw, RSS parsing, WinHTTP downloads, the built-in playback engine (miniaudio + stb_vorbis + dr_mp3 + FAAD2), phone remote service modules were written collaboratively by the author and AI
 - **Troubleshooting**: build errors, dark-theme repaint, control subclassing, icon quantization
 - **Code hygiene**: string table extraction, dead code cleanup, comments and docs
 
