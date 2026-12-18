@@ -333,6 +333,59 @@
 
 ## 2.0.1 待办
 
+1.文案有问题，“还没有订阅，点左下角「+」按钮添加”不对，添加订阅的+在左上角！
+2.播放缓冲重连的配置项里，4个条应该像进度条那样，点哪跳哪，现在直接点条会乱跳
+3.在电台播放界面，播放缓冲重连的配置项里的4个条没有小球滑块（从播客进入这个选项就没有问题，这大概率暴露了更深层次的代码冗余/干净问题）
+4.关于手机播放，未缓存的播客就放不了，而且倍速和程序也不一致
+
+- [ ] **喜马拉雅 AAC 播客无法播放（2026-12-18 用户报告，附示例源）**
+      示例：`https://www.ximalaya.com/album/128487033.xml`（3 集，enclosure 全是 `.m4a`）。
+      实测证据：
+      - enclosure 形如 `https://jt.ximalaya.com//GKxxx.m4a?channel=rss&...&jt=https://podcast.xmcdn.com/...`，
+        直接 GET 返回 **302**，Location 指向 `podcast.xmcdn.com/storages/...m4a`（77 MB）；
+      - 代码从未设置 `WINHTTP_OPTION_REDIRECT_POLICY`，WinHTTP 默认**不跟随重定向**，
+        拿到的是 302 + 空响应体 → 播放与下载都失败（这是“播放出错”的第一层原因）；
+      - 跟随重定向后文件头是 `ftypM4A`（MP4 容器 / AAC，`Content-Type: audio/mp4`）。
+        FAAD2 只吃 ADTS 裸流、dr_mp3 只吃 MP3、stb_vorbis 只吃 OGG，**容器层不支持**
+        （第二层原因，修完 302 仍会解码失败）。
+      修法（按顺序）：
+      1. 三处 `WinHttpOpenRequest` 之后统一加
+         `WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS)`
+         （约在 3647 / 12197 / 24297 三处请求设置旁），并确认重定向后 `Range` 头仍然生效；
+      2. 增加最小 MP4 demux：`moov/trak/mdia/minf/stbl` 里取 `stsd`（`esds` → AudioSpecificConfig）、
+         `stsz/stts/stsc/stco` 拼帧表，再用 `NeAACDecInit2()` 走 raw AAC 解码（FAAD2 已链接，无需新库）。
+         容器判定用文件头嗅探 `ftyp`，不要信扩展名——这个源里还有 `xxx.mp3.m4a` 这种骗人的名字；
+      3. 错误提示要区分「容器/编码不支持」和「网络失败」，不要统一弹解码错误。
+
+- [ ] **边下边播时字幕与声音对不上（2026-12-18 用户报告，疑似“定位不精确”的下游影响）**
+      先按三种形态区分，决定改哪里（需要用户确认现象）：
+      ① **整集固定差 N 秒（起播就偏）**：起播跳过 ID3 / 起始字节偏移没计入时间轴。
+         查 `PbDataCb` 起播时的 `seekBaseFrames` 初值与 `playedFrames` 清零时机。
+      ② **只有拖到未缓冲位置后才偏**：按“总字节 × 进度”估算字节位置
+         （`StreamSeekRebuild` / `SC_SEEK_BACK`）本身有误差，重建解码器后
+         `seekBaseFrames = 目标 ms`，但真实音频内容差了 Δ，字幕就整体偏 Δ。
+         修法：用 Xing/Info 的 TOC 精确映射字节，或解码后用实际帧数回填位置。
+      ③ **越播越偏（线性漂移）**：时钟换算问题——
+         `posMs = (seekBaseFrames + played*rate/100) / srcRate`，
+         `played` 是设备侧回调帧数；若设备实际采样率与 `srcRate` 不一致就会按比例漂移。
+      待确认：固定偏移还是越播越偏？是否只在拖动过进度条之后出现？
+      同一集下载成缓存文件再播放时是否同步（用来排除字幕文件本身的问题）。
+
+- [ ] **导入 ini 到另一台电脑后，分类 tab 与手动网络字幕丢失（2026-12-18 用户报告）**
+      现象：A 机导出配置 → B 机「导入…」→ 重启后分类 chip 没了，`trans=` 手动字幕地址不生效。
+      先做三步确认，再改代码：
+      1. B 机 `feeds.ini` 里还有没有这两段：`findstr /n "tab= podtab= trans=" feeds.ini`。
+         若没有 → 问题在导入写盘（`StripCachedir` / `CfgTailWriteVerified`）或导出时就没写；
+         若在 → 问题在解析（`ParseConfigLine` 的 `tab` / `trans` 分支）。
+      2. B 机 exe 是否也是 2.0（关于框版本号）。1.9 不认识这两段，保存时会直接丢掉。
+      3. ini 有没有被聊天软件/编辑器转存成 GBK：分类名是 UTF-8，转码后 `U8ToW` 失败会
+         整条丢弃（`if (h != 0 && w && w[0] && ...)`），表现就是分类全没了。
+      已知两个哈希弱点（上面都正常时再查）：
+      - `trans=<hash>` 的键是 `LastEpHash(WToU8(剧集URL))`；跨机器若 RSS 返回的剧集 URL
+        不同（CDN 参数、重定向、`&amp;` 解码差异）就失配，且失配时**静默不提示**；
+      - `podtab=<feed hash>` 同理依赖 `[feeds]` 里那条 URL 的原文。
+      修复方向：解析失败时给状态栏提示；再考虑分类 / 字幕的兜底匹配（按名字、按 URL 前缀）。
+
 - [ ] **电台分类**：电台列表上方加一条与播客同款的 chip 条（全部 / 各分类 / +），
       沿用 `PodTab` / `[tabs]` 那套数据模型（按电台流地址哈希绑定，另起一组键，
       例如 `rtab=` / `radiotab=`，避免和播客的 `tab=` / `podtab=` 冲突），
