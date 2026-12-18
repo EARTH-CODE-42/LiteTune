@@ -29,8 +29,8 @@
 | ID | 项目 | 他的做法 | 我们的现状 | 结论 |
 |---|---|---|---|---|
 | F1 | 按钮扁平化 + 悬停 | 全部按钮 `FillRoundRect` 卡片底 + 1px 细边，`BtnHoverProc` 子类化 + `TrackMouseEvent`，播放/暂停单独画实心强调色圆 | **已完成**（2026-12-17，按用户要求播放键不特殊处理，与其他按钮一致为扁平方钮）：`DrawFlatBtnBase` 统一底色/细边，常态无边框（工具栏图标钮）或 1px 细边（页签/倍速/开关），悬停 `ThHover` + 主色细边，按下 `ThBtnPressed`，激活 `ThSel`；页签用底部 2px 强调条；悬停复用 `PanelProc` 的 `WM_MOUSEMOVE` + `TrackMouseEvent(TME_LEAVE)`，全局 `g_hoverBtn` | 已完成 |
-| F2 | 反锯齿 | 圆角填充走 GDI+ `GpPath` + `SmoothingModeAntiAlias`，图标 4× 超采样缩回 | 纯 GDI 硬边，GDI+ 只用于解封面 | 差距，视觉收益大但改动面最大 |
-| F3 | 首启弹窗整窗自绘 | 标题 + 副标题 + 语言胶囊 + 两张可点卡片，Esc/Enter，无子控件 | 标准 `BUTTON/STATIC` + 暗色 owner-draw（`FirstRunProc`） | 差距，中等 |
+| F2 | 反锯齿 | 圆角填充走 GDI+ `GpPath` + `SmoothingModeAntiAlias`，图标 4× 超采样缩回 | 纯 GDI 硬边，GDI+ 只用于解封面 | **候选区**（2026-12-18 用户定：做不做都行，视觉收益大但改动面最大） |
+| F3 | 首启弹窗整窗自绘 | 标题 + 副标题 + 语言胶囊 + 两张可点卡片，Esc/Enter，无子控件 | 标准 `BUTTON/STATIC` + 暗色 owner-draw（`FirstRunProc`） | **候选区**（同上，中等工作量） |
 | F4 | 字体回读校验 | `GetTextFaceW` 校验目标字体是否真的生效；简介 EDIT 在 `WM_CTLCOLORSTATIC` 里比对 `WM_GETFONT` 自愈 | 无校验、无自愈 | 差距，小 |
 | F5 | 播客列表下沿残影 | 三件套：`WM_PAINT` 全量铺底 + `IntersectClipRect` + `InvalidatePodListEdge()` | 行高 54、列表高常非整数倍，未处理 | 差距，小到中 |
 | F6 | 表头/列内容 | 表头去列间竖线；日期列只显示 `YYYY/MM/DD`，完整时间进 tooltip；列宽默认 172/98/74 | **已完成**（2026-12-17）：日期列只显示 `YYYY/MM/DD`，完整时间走已有的行悬停提示（`BuildEpisodeTipText`）；日期/时长列按当前字体量一次、只加宽不压缩，`01:51:36` 不再裁字；表头竖线按用户要求保留 | 已完成 |
@@ -191,3 +191,5 @@ podtab=a81d0e44,3f2a91c7     ; 订阅 feed 哈希,分类哈希
 - **批次 E**：G5 的 OPML 分类导入/导出、记住上次分类（`lastcat`）、chip 空白处右键新建
   —— **均已完成**（2026-12-18）。
 - **批次 F**：2.0 发版准备（版本号 10 处、README 中英、release-notes、winget 清单）—— 进行中。
+- **批次 G**（2026-12-18）：电台章节显示 ICY 实时曲目（简介区列表 + 桌面字幕窗）、
+  播客 / 电台右键菜单统一（复制地址靠前、ListenBrainz 与删除类移到横线后）—— **已完成**。

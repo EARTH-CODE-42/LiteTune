@@ -46,6 +46,8 @@
 ### 电台与手机遥控
 - 新增 Radio-Browser 台库搜索；曲目历史 7 天自动过期；ListenBrainz 上传（需自己填 token）
 - 电台录制：右键「录制当前电台」，录音列在电台列表虚拟项里，可回放
+- 电台播放时，「章节」tab 与桌面字幕窗显示当前曲目的「艺术家 - 曲目」，随换曲自动刷新
+- 播客 / 电台右键菜单统一：复制地址靠前，ListenBrainz 与删除类操作统一放在分隔线之后
 - 电台列表 m3u 导入 / 导出（VLC / foobar2000 可直接打开）
 
 ### 系统与清理
@@ -104,6 +106,10 @@
 ### Radio & phone remote
 - Radio-Browser station search, 7-day track history, optional ListenBrainz scrobbling
 - Record the current station; recordings show up as a virtual item in the radio list
+- While a station plays, the Chapters tab and the desktop subtitle window show the live
+  "artist - title", refreshed on every track change
+- Podcast and radio context menus now follow the same order: copy URL near the top, with
+  ListenBrainz and all delete actions grouped below the separator
 - m3u import / export for the radio list
 
 ### System & cleanup

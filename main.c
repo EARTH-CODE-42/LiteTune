@@ -1517,6 +1517,7 @@ enum {
     TR_TAB_EMPTY_HINT, TR_TAB_MOVE_TO, TR_TAB_ALL_ONLY, TR_TAB_MOVED_FMT,
     TR_TAB_UNMOVED, TR_TAB_CLEARED,
     TR_OPML_IMPORT_TAB_FMT, TR_OPML_EXPORT_GROUP, TR_OPML_UNGROUPED,
+    TR_CTX_COPY_RADIO_URL,
     TR_N
 };
 
@@ -1688,6 +1689,7 @@ static const wchar_t *tr(int id)
         L"已移出分类", L"分类已清空，播客都还在“全部”里",
         L"把新导入的订阅放进分类“%s”？", L"按分类导出为分组 outline？",
         L"未分类",
+        L"复制电台地址",
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1881,7 +1883,8 @@ static const wchar_t *tr(int id)
         L"Category cleared; podcasts are still under \"All\"",
         L"Put the imported feeds into \"%s\"?",
         L"Export grouped by category?",
-        L"Uncategorized"
+        L"Uncategorized",
+        L"Copy stream URL"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -11328,9 +11331,19 @@ static Episode* ResolveSubEpisode(int podIdx, int epIdx, Podcast **outPod)
 static void LoadSubForCurTab(void)
 {
     Podcast *p = NULL;
-    Episode *e = PlayingEpisode(&p);
+    Episode *e;
     int want = g_subBarKind;
 
+    /* 电台直播流没有字幕与章节：清掉上一集的条目，
+     * 章节 tab 由 SubRefreshUI 用 ICY 实时曲目兜底显示 */
+    if (g_radioPlayIdx >= 0) {
+        FreeSubCues();
+        free(g_subTransUrl);
+        g_subTransUrl = NULL;
+        return;
+    }
+
+    e = PlayingEpisode(&p);
     if (!e) e = SelectedEpisode(&p);
     if (!e) return;
 
@@ -12121,7 +12134,6 @@ static void PlayRadioStation(int idx)
     if (g_downloading) AbortDownloadConnection();
     PlayerStop();               /* 清状态 */
     FreeSubCues();
-    SubRefreshUI();
     g_radioPlayIdx = idx;
     g_bufMs = 0;
     if (g_sldSeek) InvalidateRect(g_sldSeek, NULL, FALSE);
@@ -12137,6 +12149,7 @@ static void PlayRadioStation(int idx)
     g_radioActiveCfg = 1;
     FillRadioHistory(idx);
     ShowRadioDetail(idx);
+    SubRefreshUI();             /* 章节 tab 的“本集没有章节”换成电台实时曲目 */
     g_playState = 1;            /* 让播放/暂停按钮立即显示暂停 */
     UpdateThumbbarPlayPause();
     g_fmtValid = 0;
@@ -16494,6 +16507,21 @@ static wchar_t* SubFlatten(const wchar_t *s)
     return out;
 }
 
+/* 电台没有章节/字幕：章节 tab 与桌面字幕窗改为显示 ICY 实时曲目。
+ * StreamTitle 常见形式就是 "艺术家 - 曲目"，拆不出艺术家就原样显示。 */
+static int RadioLiveText(wchar_t *out, int cap)
+{
+    wchar_t artist[128], track[512];
+    if (!out || cap <= 1) return 0;
+    out[0] = 0;
+    if (g_radioPlayIdx < 0 || g_radioPlayIdx >= g_radioCount) return 0;
+    if (!g_icyCurTitle[0]) return 0;
+    LbSplitTitle(g_icyCurTitle, artist, 128, track, 512);
+    if (artist[0]) swprintf(out, cap, L"%s - %s", artist, track);
+    else { wcsncpy(out, track, cap - 1); out[cap - 1] = 0; }
+    return out[0] ? 1 : 0;
+}
+
 /* 刷新简介区字幕列表 + 按钮文案 + 外挂窗；当前字幕高亮并滚到可视区 */
 static void SubRefreshUI(void)
 {
@@ -16513,10 +16541,13 @@ static void SubRefreshUI(void)
                 maxW = sz.cx;
             free(flat);
         }
-        /* 字幕/章节 tab 下没有数据时给一行占位提示，避免看起来像坏了 */
+        /* 字幕/章节 tab 下没有数据时给一行占位提示，避免看起来像坏了。
+         * 电台没有章节：章节 tab 直接显示正在播放的艺术家与曲目 */
         if (g_subCueCount == 0 && g_subInDesc != 0) {
+            wchar_t live[700];
             const wchar_t *ph = tr(g_subInDesc == 2 ? TR_PH_CHAPTERS : TR_PH_SUBS);
             SIZE sz;
+            if (g_subInDesc == 2 && RadioLiveText(live, 700)) ph = live;
             SendMessageW(g_listSub, LB_ADDSTRING, 0, (LPARAM)ph);
             /* 占位行宽度也要计入 maxW，否则自绘按 g_subTextW=0 裁剪，提示只剩一个字符 */
             if (dc && GetTextExtentPoint32W(dc, ph, lstrlenW(ph), &sz) && sz.cx > maxW)
@@ -16794,6 +16825,11 @@ static void ToggleBarFav(void)
 /* 拿到要显示的字幕文本：当前条目；字幕间隙时沿用上一条，不要跳回第一条 */
 static const wchar_t* SubBarText(void)
 {
+    if (g_subBarKind == 2 && g_radioPlayIdx >= 0) {
+        /* 电台：章节态显示正在播放的艺术家与曲目 */
+        static wchar_t live[700];
+        if (RadioLiveText(live, 700)) return live;
+    }
     if (g_subCurIdx >= 0 && g_subCurIdx < g_subCueCount)
         return g_subCues[g_subCurIdx].text;
     if (g_subShownIdx >= 0 && g_subShownIdx < g_subCueCount)
@@ -20341,6 +20377,7 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
             if (g_listPod) InvalidateRect(g_listPod, NULL, TRUE);
             if (g_btnPlay) InvalidateRect(g_btnPlay, NULL, TRUE);
             SetStatus(tr(TR_STOPPED));
+            if (g_subInDesc == 2) SubRefreshUI();   /* 章节 tab 退出实时曲目显示 */
             if (wasRec) {
                 swprintf(rmsg, 320, tr(TR_RADIO_REC_SAVED_FMT), g_recPath);
                 SetStatusTemp(rmsg);
@@ -20426,6 +20463,8 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
             SetStatus(raw);
             RadioAppendCurrentTrack(NULL, raw);
             if (g_activeTab == 1) ShowRadioDetail(g_radioPlayIdx);
+            /* 章节 tab / 桌面字幕窗跟着换曲刷新（内容就是新的艺术家与曲目） */
+            if (g_subInDesc == 2 || (g_subBarKind == 2 && g_subEnabled)) SubRefreshUI();
         }
         break;
     }
@@ -21766,6 +21805,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 if (nDown > 0) { swprintf(t, 64, tr(TR_LB_WL_ALLOW_N_FMT), nDown); MenuAdd(m, 0, 204, t); }
                 if (nUp > 0)   { swprintf(t, 64, tr(TR_LB_WL_DISALLOW_N_FMT), nUp); MenuAdd(m, 0, 205, t); }
+                MenuAddSep(m);
                 swprintf(t, 64, tr(TR_CTX_DEL_RADIO_N_FMT), selCount);
                 MenuAdd(m, 0, 202, t);
             } else {
@@ -21773,15 +21813,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 int isCur = (item == g_radioPlayIdx && g_playState != 0);
                 MenuAdd(m, 0, 201, (isCur && g_playState == 1)
                                     ? tr(TR_TB_PAUSE) : tr(TR_CTX_RADIO_PLAY));
+                MenuAdd(m, 0, 207, tr(TR_CTX_COPY_RADIO_URL));
                 MenuAdd(m, 0, 203, tr(TR_CTX_RADIO_RENAME));
                 if (isCur)   /* 只有正在播的台能录 */
                     MenuAdd(m, g_recActive ? MF_CHECKED : 0, 206,
                             g_recActive ? tr(TR_RADIO_REC_STOP) : tr(TR_RADIO_REC_START));
+                MenuAddSep(m);
+                /* 横线以下：上传与删除这类会改动数据的操作 */
                 MenuAdd(m,
                     LbWlHas(g_lbWlRadio, g_lbWlRadioN, RadioUrlHash(g_radios[item].url))
                         ? MF_CHECKED : 0,
                     204, tr(TR_LB_WL_ON));
-                MenuAddSep(m);
                 MenuAdd(m, 0, 202, tr(TR_CTX_DEL_RADIO));
             }
             cmd = PopupMenu(m, hwnd, pt);
@@ -21800,6 +21842,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (selCount > 1 && isSel) DeleteSelectedRadios();
                 else { RemoveRadio(item); FillRadioList(); }
             } else if (cmd == 203) AskRenameRadio(item);
+            else if (cmd == 207) {
+                if (CopyToClipboardW(g_radios[item].url)) SetStatusTemp(tr(TR_CLIP_OK));
+                else SetStatusTemp(tr(TR_CLIP_FAIL));
+            }
             else if (cmd == 206) {
                 if (g_recActive) {
                     RadioRecStop();
@@ -21887,12 +21933,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                     swprintf(t, 64, tr(TR_CTX_REFRESH_N_FMT), selCount);
                     MenuAdd(m, 0, 8, t);
-                    swprintf(t, 64, tr(TR_CTX_DEL_POD_N_FMT), selCount);
-                    MenuAdd(m, 0, 7, t);
-                    swprintf(t, 64, tr(TR_CTX_DEL_PODCACHE_N_FMT), selCount);
-                    MenuAdd(m, 0, 3, t);
-                    if (nDown > 0) { swprintf(t, 64, tr(TR_LB_WL_ALLOW_N_FMT), nDown); MenuAdd(m, 0, 204, t); }
-                    if (nUp > 0)   { swprintf(t, 64, tr(TR_LB_WL_DISALLOW_N_FMT), nUp); MenuAdd(m, 0, 205, t); }
                     /* 分类：把选中的播客批量归入某个分类（再点已在的分类 = 移出） */
                     if (g_tabCount > 0) {
                         HMENU tm = CreatePopupMenu();
@@ -21901,14 +21941,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             MenuAdd(tm, 0, 231 + ti, g_tabs[ti].name);
                         MenuAddPopup(m, tm, tr(TR_TAB_MOVE_TO), 0);
                     }
+                    MenuAddSep(m);
+                    /* 横线以下：上传与删除这类会改动数据的操作 */
+                    if (nDown > 0) { swprintf(t, 64, tr(TR_LB_WL_ALLOW_N_FMT), nDown); MenuAdd(m, 0, 204, t); }
+                    if (nUp > 0)   { swprintf(t, 64, tr(TR_LB_WL_DISALLOW_N_FMT), nUp); MenuAdd(m, 0, 205, t); }
+                    swprintf(t, 64, tr(TR_CTX_DEL_POD_N_FMT), selCount);
+                    MenuAdd(m, 0, 7, t);
+                    swprintf(t, 64, tr(TR_CTX_DEL_PODCACHE_N_FMT), selCount);
+                    MenuAdd(m, 0, 3, t);
                 } else if (!isCacheRow) {
                     MenuAdd(m, 0, 1, tr(TR_CTX_REFRESH));
-                    MenuAdd(m, 0, 2, tr(TR_CTX_DELETE_POD));
-                    MenuAdd(m, 0, 3, tr(TR_CTX_DEL_POD_CACHE));
-                    MenuAdd(m,
-                        (g_pods[pod].feedUrl && LbWlHas(g_lbWlPod, g_lbWlPodN,
-                            LastEpHash(g_pods[pod].feedUrl))) ? MF_CHECKED : 0,
-                        204, tr(TR_LB_WL_ON));
+                    MenuAdd(m, 0, 6, tr(TR_CTX_COPY_FEED_URL));
                     {
                         /* 每播客刷新间隔：跟随全局 / 关 / 固定分钟 */
                         HMENU ri = CreatePopupMenu();
@@ -21934,7 +21977,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         MenuAddPopup(m, tm, tr(TR_TAB_MOVE_TO), 0);
                     }
                     MenuAddSep(m);
-                    MenuAdd(m, 0, 6, tr(TR_CTX_COPY_FEED_URL));
+                    /* 横线以下：上传与删除这类会改动数据的操作 */
+                    MenuAdd(m,
+                        (g_pods[pod].feedUrl && LbWlHas(g_lbWlPod, g_lbWlPodN,
+                            LastEpHash(g_pods[pod].feedUrl))) ? MF_CHECKED : 0,
+                        204, tr(TR_LB_WL_ON));
+                    MenuAdd(m, 0, 2, tr(TR_CTX_DELETE_POD));
+                    MenuAdd(m, 0, 3, tr(TR_CTX_DEL_POD_CACHE));
                 } else {
                     int cacheN = g_cachePod.epCount;
                     MenuAdd(m, cacheN ? 0 : MF_GRAYED, 4, tr(TR_CTX_DEL_ALL_CACHE));
@@ -22307,6 +22356,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 CancelBatchCache();                            /* 批量队列：全部取消 */
                 PlayerStop();
                 SetStatus(tr(TR_STOPPED));
+                if (g_subInDesc == 2) SubRefreshUI();
             }
             else if (id == IDC_BTN_MUTE) ToggleMute();
             else if (id == IDC_BTN_ADD) {
