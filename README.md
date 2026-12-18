@@ -222,7 +222,7 @@ The whole application is a single C file, `main.c` (the audio engine implementat
     -o LiteTune.exe main.c build\faad\libfaad.a resource32.o `
     -lwinhttp -lwinmm -lole32 -luuid -lshlwapi -lcomctl32 -lshell32 `
     -lpropsys -lws2_32 -liphlpapi -lgdiplus -ladvapi32 -lcomdlg32 `
-    -lmf -lmfplat -lmfreadwrite -ldsound
+    -lmf -lmfplat -lmfreadwrite -ldsound -lmsimg32
 ```
 
 Any other MinGW-w64 32-bit toolchain works with the same flags (make sure it uses the msvcrt runtime, not ucrt — otherwise ucrtbase.dll is missing on Windows 7 and the exe won't start).
