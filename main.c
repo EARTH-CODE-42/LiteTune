@@ -1537,7 +1537,7 @@ static const wchar_t *tr(int id)
         L"下载音频中... %d%%", L"音频已失效", L"音频下载失败",
         L"无法开始播放：未找到可用的音频输出设备",
         L"没有订阅也能听：正在播放列表最后的「已缓存」，无需联网",
-        L"还没有订阅，点左下角「+」按钮添加 RSS 播客",
+        L"还没有订阅，右键空白处添加播客或电台",
         L"标题", L"描述", L"作者", L"语言", L"主页",
         L"版权", L"订阅地址", L"发布", L"本地文件", L"链接",
         L"\r\n播客：%s", L"\r\n发布：%s", L"\r\n时长：%s",
@@ -1708,7 +1708,7 @@ static const wchar_t *tr(int id)
         L"Audio download failed",
         L"Cannot play: no available audio output device",
         L"No subscription needed: select the last \"Cached\" entry to listen offline",
-        L"No subscriptions yet. Click the \"+\" button at bottom-left to add an RSS feed",
+        L"No subscriptions yet. Right-click the empty area to add a podcast or radio station",
         L"Title", L"Description", L"Author", L"Language", L"Homepage",
         L"Copyright", L"Feed URL", L"Published", L"Local file", L"URL",
         L"\r\nPodcast: %s", L"\r\nPublished: %s", L"\r\nDuration: %s",
@@ -2853,9 +2853,11 @@ static int DrawSliderTrack(LPNMCUSTOMDRAW cd)
                 DeleteObject(mb);
             }
         }
-    } else if (g_radioPlayIdx < 0) {
-        /* 播放位置：6px 小圆点。不再画原生大把手——大滑块会挡住蓝色缓冲段；
-         * 电台的进度条是缓冲槽，没有位置语义，只画槽 */
+    } else if (!(sld == g_sldSeek && g_radioPlayIdx >= 0)) {
+        /* 播放位置：6px 小圆点。不再画原生大把手——大滑块会挡住蓝色缓冲段。
+         * 只有“电台的进度条”是缓冲槽、没有位置语义；设置弹窗里的滑块不是
+         * g_sldSeek，照常画圆点（旧写法按全局 g_radioPlayIdx 判断，
+         * 电台播放时打开设置弹窗会四个滑块全都没把手） */
         int mn = (int)SendMessageW(sld, TBM_GETRANGEMIN, 0, 0);
         int mx = (int)SendMessageW(sld, TBM_GETRANGEMAX, 0, 0);
         int pm = (int)SendMessageW(sld, TBM_GETPOS, 0, 0);
@@ -5955,6 +5957,14 @@ static int EnsureCacheDirWritable(void)
 {
     wchar_t dir[MAX_PATH], tmpPath[MAX_PATH];
     FILE *f;
+
+    /* 目录不存在（例如配置是从别的电脑导入的）就回退默认目录；
+     * 只有确实存在、但不可写的目录才在下面继续走归零逻辑 */
+    if (g_cacheDir[0]) {
+        DWORD at = GetFileAttributesW(g_cacheDir);
+        if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY))
+            g_cacheDir[0] = 0;
+    }
 
     if (EnsureCacheDir()) {
         CacheDir(dir, MAX_PATH);
@@ -10223,6 +10233,8 @@ static void HttpServeHome(SOCKET s)
         ".row2{display:flex;gap:6px;margin-top:8px}"
         ".row2 button{flex:1;padding:9px 2px;font-size:13px}"
         "#mb{flex:1.6}"
+        ".spd{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}"
+        ".spd button{flex:1 1 28%%;padding:8px 0;font-size:13px}"
         ".sp.on{border-color:#3fbf6f;color:#3fbf6f}"
         "input[type=number]{flex:1.4;font-size:14px;padding:8px;border-radius:8px;"
         "background:#34343c;color:#eee;border:1px solid #4a4a52}"
@@ -10263,11 +10275,17 @@ static void HttpServeHome(SOCKET s)
         "</div>"
         "<div class=\"row2\">"
         "<button id=\"mb\" onclick=\"cmd('mode')\">%s</button>"
+        "</div>"
+        "<div class=\"spd\">"
+        "<button class=\"sp\" data-v=\"50\" onclick=\"cmd('speed','v',50)\">0.5x</button>"
         "<button class=\"sp\" data-v=\"75\" onclick=\"cmd('speed','v',75)\">0.75x</button>"
         "<button class=\"sp\" data-v=\"100\" onclick=\"cmd('speed','v',100)\">1x</button>"
         "<button class=\"sp\" data-v=\"125\" onclick=\"cmd('speed','v',125)\">1.25x</button>"
         "<button class=\"sp\" data-v=\"150\" onclick=\"cmd('speed','v',150)\">1.5x</button>"
+        "<button class=\"sp\" data-v=\"175\" onclick=\"cmd('speed','v',175)\">1.75x</button>"
         "<button class=\"sp\" data-v=\"200\" onclick=\"cmd('speed','v',200)\">2x</button>"
+        "<button class=\"sp\" data-v=\"250\" onclick=\"cmd('speed','v',250)\">2.5x</button>"
+        "<button class=\"sp\" data-v=\"300\" onclick=\"cmd('speed','v',300)\">3x</button>"
         "</div>"
         "<div class=\"lab\" style=\"margin-top:10px\">%s</div>"
         "<input type=\"range\" id=\"vl\" min=\"0\" max=\"100\" value=\"80\">"
@@ -10364,6 +10382,7 @@ static void HttpServeHome(SOCKET s)
         "if(!skDrag&&s.dur>0)SK.value=Math.floor(s.pos*1000/s.dur);"
         "document.getElementById('pt').textContent=hms(s.pos)+' / '+(s.dur>0?hms(s.dur):'--:--');"
         "if(!vlDrag)VL.value=s.vol;"
+        "var rt=s.speed/100;if(A.playbackRate!==rt){try{A.playbackRate=rt;}catch(e){}}"
         "document.getElementById('mb').textContent=MODES[s.mode]||MODES[0];"
         "document.querySelectorAll('.sp').forEach(function(b){"
         "b.className='sp'+(+b.dataset.v===s.speed?' on':'');});"
@@ -10518,8 +10537,9 @@ static void HttpServeRadioPlay(SOCKET s, const char *pathq)
     HttpRespond(s, "200 OK", "application/json", "{\"ok\":1}", 7);
 }
 
-/* /audio 电台直播中继：借引擎原始流旁路 rawRelay，把已剥离 ICY 的原流
- * 用 chunked 推给手机 <audio>（手机当喇叭）。与录制 rawSink 相互独立。 */
+/* /audio 直播中继：借引擎原始流旁路 rawRelay，把已剥离 ICY 的原流
+ * 用 chunked 推给手机 <audio>（手机当喇叭）。电台与边下边播的播客共用；
+ * 与录制 rawSink 相互独立。 */
 typedef struct {
     SOCKET s;
     CRITICAL_SECTION cs;
@@ -10553,8 +10573,11 @@ static void HttpServeAudioLive(SOCKET s)
     int hn;
     DWORD waited = 0;
 
-    if (g_radioPlayIdx < 0 || g_playState == 0 || !g_pbPlayer) {
-        HttpRespond(s, "404 Not Found", "text/plain", "no radio", 8);
+    /* g_nowPath 只记录本地缓存文件；URL 播放（电台 / 未缓存的播客边下边播）
+     * 都是空串，走这里。所以只要求“正在播放且有引擎”，不再限定电台——
+     * 旧判断 `g_radioPlayIdx < 0` 直接把未缓存播客判成 404，手机放不出来 */
+    if (g_playState == 0 || !g_pbPlayer) {
+        HttpRespond(s, "404 Not Found", "text/plain", "not playing", 11);
         return;
     }
     player = (PbPlayer*)g_pbPlayer;
@@ -10620,8 +10643,30 @@ static void HttpServeAudio(SOCKET s, const char *req)
     LeaveCriticalSection(&g_nowCs);
     if (!path[0] || wcsncmp(path, L"http://", 7) == 0 ||
         wcsncmp(path, L"https://", 8) == 0) {
-        /* 电台直播（path 是 URL）或尚未播放：走 chunked 中继；未在播则里面返回 404 */
-        HttpServeAudioLive(s);
+        /* 电台直播：走 chunked 中继，把已剥离 ICY 的裸流推给手机 */
+        if (g_radioPlayIdx >= 0) {
+            HttpServeAudioLive(s);
+            return;
+        }
+        /* 未缓存的播客（边下边播）：把剧集原始地址 302 丢给手机，
+         * <audio> 直连流媒体服务器——可拖动进度，也不占中继线程 */
+        {
+            char *u8 = g_playUrl ? WToU8(g_playUrl) : NULL;
+            if (u8 && u8[0]) {
+                size_t need = strlen(u8) + 160;
+                char *hdr = (char*)malloc(need);
+                if (hdr) {
+                    int n = snprintf(hdr, need,
+                        "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\n"
+                        "Cache-Control: no-store\r\nConnection: close\r\n\r\n", u8);
+                    if (n > 0) SendAll(s, hdr, n);
+                    free(hdr);
+                }
+            } else {
+                HttpRespond(s, "404 Not Found", "text/plain", "not playing", 11);
+            }
+            free(u8);
+        }
         return;
     }
 
@@ -13582,10 +13627,43 @@ static void PsValueText(int i, wchar_t *out, int cap)
 
 /* 弹窗滑块：接管 WM_PAINT 自绘，避免原生浅色通道。
  * 与主窗口共用 DrawSliderTrack，合成一个 PREPAINT 的 NMCUSTOMDRAW。 */
+/* 播放设置弹窗里的滑块：点击/拖动都按滑道整段换算。
+ * 原生 trackbar 点通道只翻一页，看起来就是“点一下跳一大截” */
+static void PsSliderSetFromX(HWND h, int x)
+{
+    RECT ch;
+    int mn, mx, span, v;
+    SendMessageW(h, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
+    mn = (int)SendMessageW(h, TBM_GETRANGEMIN, 0, 0);
+    mx = (int)SendMessageW(h, TBM_GETRANGEMAX, 0, 0);
+    span = mx - mn;
+    if (span <= 0 || ch.right <= ch.left) return;
+    if (x < ch.left) x = ch.left;
+    if (x > ch.right) x = ch.right;
+    v = mn + (int)((long long)(x - ch.left) * span / (ch.right - ch.left));
+    SendMessageW(h, TBM_SETPOS, TRUE, v);
+    InvalidateRect(h, NULL, FALSE);
+    if (GetParent(h))
+        SendMessageW(GetParent(h), WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, v), (LPARAM)h);
+}
+
 static LRESULT CALLBACK PsSliderProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
                                      UINT_PTR id, DWORD_PTR ref)
 {
     (void)ref;
+    if (msg == WM_LBUTTONDOWN) {
+        SetCapture(h);
+        PsSliderSetFromX(h, GET_X_LPARAM(lp));
+        return 0;
+    }
+    if (msg == WM_MOUSEMOVE && GetCapture() == h) {
+        PsSliderSetFromX(h, GET_X_LPARAM(lp));
+        return 0;
+    }
+    if (msg == WM_LBUTTONUP) {
+        if (GetCapture() == h) ReleaseCapture();
+        return 0;
+    }
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
@@ -18601,40 +18679,6 @@ static int ImportM3uText(char *buf)
     return added;
 }
 
-/* 导入配置时剔除 cachedir 行：配置搬到新机器后，旧机器的缓存目录通常不可写 */
-static char *StripCachedir(const char *src, DWORD srcLen, DWORD *outLen)
-{
-    char *dst = (char*)malloc(srcLen + 1);
-    const char *p = src;
-    char *d = dst;
-    DWORD remaining = srcLen;
-
-    if (!dst) { *outLen = 0; return NULL; }
-
-    while (remaining > 0) {
-        const char *lineEnd = memchr(p, '\n', remaining);
-        DWORD lineLen = lineEnd ? (DWORD)(lineEnd - p + 1) : remaining;
-
-        /* 跳过行首空白后检查是否以 cachedir= 开头 */
-        const char *ls = p;
-        DWORD lsRemain = lineLen;
-        while (lsRemain > 0 && (*ls == ' ' || *ls == '\t' || *ls == '\r')) { ls++; lsRemain--; }
-
-        if (lsRemain >= 9 && memcmp(ls, "cachedir=", 9) == 0) {
-            /* 跳过这一行 */
-        } else {
-            memcpy(d, p, lineLen);
-            d += lineLen;
-        }
-
-        p += lineLen;
-        remaining -= lineLen;
-    }
-    *d = 0;
-    *outLen = (DWORD)(d - dst);
-    return dst;
-}
-
 /* 菜单“导入…”：选文件后交给 ImportFileAt */
 static void ImportFileAt(const wchar_t *path);
 static void DoImport(void)
@@ -18684,27 +18728,18 @@ static void ImportFileAt(const wchar_t *path)
 
     if (MemHasCfgMarker(buf)) {
         /* 配置 ini：确认后按当前模式落地（外挂写 feeds.ini / 内嵌写 exe 尾部）；
-         * g_skipSave 保证退出时不被旧内存状态覆盖；
-         * 剔除 cachedir 行——新机器上旧机器的缓存目录通常不可写 */
+         * g_skipSave 保证退出时不被旧内存状态覆盖。
+         * cachedir 原样导入；目录不存在时由 EnsureCacheDirWritable 回退默认目录 */
         if (MessageBoxTh(g_hwnd, tr(TR_IMP_INI_Q), tr(TR_IMP_TITLE),
                         MB_YESNO | MB_ICONQUESTION) == IDYES) {
             int ok = 0;
-            DWORD filteredLen = 0;
-            char *filtered = StripCachedir(buf, len, &filteredLen);
-            if (!filtered) {
-                MessageBoxTh(g_hwnd, tr(TR_IMP_WRITE_FAIL), L"LiteTune",
-                            MB_OK | MB_ICONERROR);
-                free(buf);
-                return;
-            }
             if (g_cfgExternal) {
                 wchar_t iniPath[MAX_PATH];
                 CfgExternalPath(iniPath, MAX_PATH);
-                ok = WriteTextFile(iniPath, filtered, filteredLen);
-            } else if (CfgTailWriteVerified(filtered, filteredLen)) {
+                ok = WriteTextFile(iniPath, buf, len);
+            } else if (CfgTailWriteVerified(buf, len)) {
                 ok = 1;
             }
-            free(filtered);
             free(buf);
             if (ok) {
                 g_skipSave = 1;
