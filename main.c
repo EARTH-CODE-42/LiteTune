@@ -695,6 +695,14 @@ static long long ScParseTotal(const wchar_t *cr)
     return _wtoi64(sl + 1);
 }
 
+/* 所有 WinHTTP 请求统一打开“跟随重定向”：默认策略是 DISALLOW，而喜马拉雅等
+ * 源的音频地址会先回 302 跳到 CDN，不设这个策略拿到的就是空响应体 */
+static void HttpAllowRedirects(HINTERNET hReq)
+{
+    DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol));
+}
+
 /* 从绝对偏移 start 下载到 limit（limit=0 表示直到文件末尾），追加到段。
  * 返回 1=到达终点，0=被中止，-1=网络出错，-2=内存不足 */
 static int ScDownloadRange(StreamCache *sc, long long start, long long limit)
@@ -737,6 +745,7 @@ static int ScDownloadRange(StreamCache *sc, long long start, long long limit)
                               WINHTTP_DEFAULT_ACCEPT_TYPES,
                               uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
     if (!hReq) goto done;
+    HttpAllowRedirects(hReq);
     {
         DWORD zero = 0;
         WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &zero, sizeof(zero));
@@ -1518,6 +1527,7 @@ enum {
     TR_TAB_UNMOVED, TR_TAB_CLEARED,
     TR_OPML_IMPORT_TAB_FMT, TR_OPML_EXPORT_GROUP, TR_OPML_UNGROUPED,
     TR_CTX_COPY_RADIO_URL,
+    TR_NO_FEEDS_DESC,
     TR_N
 };
 
@@ -1537,7 +1547,7 @@ static const wchar_t *tr(int id)
         L"下载音频中... %d%%", L"音频已失效", L"音频下载失败",
         L"无法开始播放：未找到可用的音频输出设备",
         L"没有订阅也能听：正在播放列表最后的「已缓存」，无需联网",
-        L"还没有订阅，右键空白处添加播客或电台",
+        L"还没有订阅，点左上角「+」按钮添加播客或电台",
         L"标题", L"描述", L"作者", L"语言", L"主页",
         L"版权", L"订阅地址", L"发布", L"本地文件", L"链接",
         L"\r\n播客：%s", L"\r\n发布：%s", L"\r\n时长：%s",
@@ -1690,6 +1700,7 @@ static const wchar_t *tr(int id)
         L"把新导入的订阅放进分类“%s”？", L"按分类导出为分组 outline？",
         L"未分类",
         L"复制电台地址",
+        L"还没有订阅，右键空白处添加播客",
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1708,7 +1719,7 @@ static const wchar_t *tr(int id)
         L"Audio download failed",
         L"Cannot play: no available audio output device",
         L"No subscription needed: select the last \"Cached\" entry to listen offline",
-        L"No subscriptions yet. Right-click the empty area to add a podcast or radio station",
+        L"No subscriptions yet. Click the \"+\" button at top-left to add a podcast or radio station",
         L"Title", L"Description", L"Author", L"Language", L"Homepage",
         L"Copyright", L"Feed URL", L"Published", L"Local file", L"URL",
         L"\r\nPodcast: %s", L"\r\nPublished: %s", L"\r\nDuration: %s",
@@ -1884,7 +1895,8 @@ static const wchar_t *tr(int id)
         L"Put the imported feeds into \"%s\"?",
         L"Export grouped by category?",
         L"Uncategorized",
-        L"Copy stream URL"
+        L"Copy stream URL",
+        L"No subscriptions yet. Right-click the empty area to add a podcast"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -3638,6 +3650,7 @@ static char* HttpFetchEx(const wchar_t *url, DWORD *outLen, UINT progressMsg,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
         uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
     if (!hReq) goto fail;
+    HttpAllowRedirects(hReq);
 
     /* 登记请求句柄到调用方槽位，供 UI 线程关闭以中止下载 */
     if (pReqSlot)
@@ -3810,6 +3823,7 @@ static int HttpDownloadFile(const wchar_t *url, const wchar_t *path,
             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
             uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
         if (!hReq) goto done;
+        HttpAllowRedirects(hReq);
         if (pReqSlot)
             InterlockedExchangePointer((PVOID volatile*)pReqSlot, (PVOID)hReq);
 
@@ -10333,7 +10347,7 @@ static void HttpServeHome(SOCKET s)
         "RL=document.getElementById('rl');"
         "var NOTITLE='%s',NOSHUT='%s',SD1='%s';"
         "var MODES=['%s','%s','%s','%s'];"
-        "var skDrag=false,vlDrag=false,userPicked=false,curEpPod=-1,lastPodList='',lastRadio=-1;"
+        "var skDrag=false,vlDrag=false,userPicked=false,curEpPod=-1,lastPodList='-',lastRadio=-1,podTick=0,epTried='';"
         "function cmd(x){var u='/cmd?a='+x;for(var i=1;i<arguments.length;i+=2)"
         "u+='&'+arguments[i]+'='+arguments[i+1];"
         "var f=new XMLHttpRequest();f.open('GET',u);f.send();setTimeout(poll,300);}"
@@ -10387,6 +10401,8 @@ static void HttpServeHome(SOCKET s)
         "document.querySelectorAll('.sp').forEach(function(b){"
         "b.className='sp'+(+b.dataset.v===s.speed?' on':'');});"
         "if(!userPicked&&s.pod>=0&&PL.options.length&&+PL.value!==s.pod){PL.value=s.pod;loadEps(s.pod);}"
+        "if(++podTick%%3===0)loadPods();"
+        "if(PL.options.length&&!EL.childElementCount&&epTried!==PL.value){epTried=PL.value;loadEps(PL.value);}"
         "if(lastRadio!==s.radio){lastRadio=s.radio;loadRadios();}"
         "if('mediaSession' in navigator){"
         "navigator.mediaSession.metadata=new MediaMetadata({title:s.title||'LiteTune',artist:'LiteTune'});"
@@ -10439,7 +10455,7 @@ static void HttpServeStatus(SOCKET s)
         "\"pos\":%d,\"dur\":%d,\"vol\":%d,\"pod\":%d,\"ep\":%d,"
         "\"mode\":%d,\"speed\":%d,\"radio\":%d}",
         t8, g_playState == 1 ? "true" : "false",
-        path[0] ? "true" : "false", (int)shutLeft,
+        (path[0] || title[0]) ? "true" : "false", (int)shutLeft,
         g_posSec, g_durSec, g_volume, g_playPod, g_playEp,
         g_playMode, g_speed, g_radioPlayIdx);
     HttpRespond(s, "200 OK", "application/json; charset=utf-8", body, n);
@@ -12237,6 +12253,7 @@ static DWORD WINAPI RadioNameThread(LPVOID param)
         WINHTTP_DEFAULT_ACCEPT_TYPES,
         uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
     if (!hReq) goto done;
+    HttpAllowRedirects(hReq);
     {
         DWORD t = 8000, z = 0;
         WinHttpSetOption(hReq, WINHTTP_OPTION_CONNECT_TIMEOUT, &t, sizeof(t));
@@ -12297,7 +12314,7 @@ static void SwitchTab(int tab)
             g_curPod = -1;
             g_curEp = -1;
             SendMessageW(g_listEp, LVM_DELETEALLITEMS, 0, 0);
-            SetWindowTextW(g_editDesc, tr(TR_NO_FEEDS_HINT));
+            SetWindowTextW(g_editDesc, tr(TR_NO_FEEDS_DESC));
         }
     } else {
         g_cacheRowHere = 0;
