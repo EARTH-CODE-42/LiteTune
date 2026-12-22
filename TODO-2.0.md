@@ -130,6 +130,18 @@
 
 ## 待修 bug（用户报告）
 
+- [x] **首启右侧空白 / 手机 Phone speaker 起播时机 / Radio Stations 滚动（2026-12-22）**：
+      ① 空订阅首启时右侧简介区是空白，切一次页签才出现提示：`WM_APP_FEEDS_DONE`
+         里「没有播客也没有缓存行」的分支只设了状态栏，补上
+         `SetWindowTextW(g_editDesc, tr(TR_NO_FEEDS_DESC))`。
+      ② 手机 Phone speaker 要等电脑出声才连：页面原逻辑是 `poll()` 里只在
+         `s.title` 变化且 `s.has` 时 `A.load()`，等于把连接时机绑在桌面起播上。
+         新增 `reloadAudio()`（`A.src='/audio?t='+时间戳` + `A.load()` + `A.play()`）：
+         点击剧集/电台按钮时**立刻**调用一次，起播后标题变化再调一次兜底；
+         `?t=` 同时避免浏览器复用上次的 404。
+      ③ 手机网页 Radio Stations 列表太长没有滚动条：CSS 补 `#rl{max-height:260px;overflow-y:auto}`
+         （与剧集区 `#el` 一致）。
+
 - [x] **文案分栏 / 手机剧集列表 / 手机未缓存播客（2026-12-21）**：
       ① 文案分两处：状态栏（顶部）改成「还没有订阅，点左上角「+」按钮添加播客或电台」；
          右侧简介区改用新增的 `TR_NO_FEEDS_DESC`「还没有订阅，右键空白处添加播客」，
@@ -506,3 +518,26 @@
 - 跨平台：架构不阻断，但本轮不投入。
 - 跳过片头片尾 / 按播客自动缓存 / 睡眠淡出：用户暂缓。
 - 播放队列 / 已听未读标记：维持既有播放模式和缓存状态方案，不另加一套状态。
+
+## 交接（2026-12-22，换对话前）
+
+构建：`README.md` 顶部注释里的 gcc 命令（`./mingw32/bin/gcc.exe -Os -s ...`），
+当前零警告、996,352 字节；全工程只有 `main.c` 一个自有源文件，按函数名 grep 定位。
+
+未完成，按优先级：
+
+1. **喜马拉雅 M4A 播放**（2.0.1）：302 重定向已修（`HttpAllowRedirects()`，5 处请求）；
+   还差最小 MP4 demux：`stsd/esds → AudioSpecificConfig` + `stsz/stts/stsc/stco` 帧表 →
+   `NeAACDecInit2()` 走 raw AAC；容器用文件头 `ftyp` 嗅探，别信扩展名。
+2. **边下边播字幕对不上**：等用户回答四问（固定偏移还是越播越偏、是否拖动之后才偏、
+   下载成缓存后是否同步、音频是 MP3 还是 AAC）。时钟在 `PbDataCb`：
+   `posMs = (seekBaseFrames + played*rate/100) / srcRate`。
+3. **导入 ini 跨机丢分类/字幕**：等用户在新机器执行
+   `findstr /n "tab= podtab= trans=" feeds.ini` 的结果。可能原因见该条目。
+4. **电台分类 chip**（2.0.1）：沿用 `PodTab` 模型，新增 `rtab=` / `radiotab=` / `lastrtab`，
+   主要改动面是 `g_radioView[]` 行号映射（参照 `PodIdxOfRow` / `RowOfPod` / `RefillPodsKeepSel`）。
+5. 候选区：反锯齿（F2）、首启弹窗整窗自绘（F3）。
+
+手机遥控相关入口：`HttpServeAudio`（本地文件 / 电台中继 / 未缓存播客 302）、
+`HttpServeAudioLive`、`HttpServeStatus`（`has` 字段）、页面 HTML+JS 在 `HttpServeHome`
+（`reloadAudio()`、`loadPods/loadEps`、`.spd` 九档倍速、`#el`/`#rl` 滚动区）。

@@ -10239,6 +10239,7 @@ static void HttpServeHome(SOCKET s)
         "select{width:100%%;font-size:15px;padding:8px;border-radius:8px;"
         "background:#34343c;color:#eee;border:1px solid #4a4a52;margin-bottom:8px}"
         "#el{max-height:260px;overflow-y:auto}"
+        "#rl{max-height:260px;overflow-y:auto}"
         ".ep{display:block;width:100%%;text-align:left;font-size:14px;"
         "padding:10px;margin:4px 0;border:1px solid #4a4a52;border-radius:8px;"
         "background:#2e2e36;color:#ddd;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
@@ -10359,6 +10360,8 @@ static void HttpServeHome(SOCKET s)
         "VL.oninput=function(){vlDrag=true;};"
         "VL.onchange=function(){cmd('vol','v',VL.value);vlDrag=false;};"
         "function epPicked(){userPicked=true;loadEps(PL.value);}"
+        "function reloadAudio(){A.src='/audio?t='+Date.now();A.load();"
+        "var p=A.play();if(p&&p.catch)p.catch(function(){});}"
         "function customShut(){var v=parseInt(document.getElementById('sm').value,10);"
         "if(v>0)cmd('shut','m',v);}"
         "function loadPods(cb){"
@@ -10378,14 +10381,14 @@ static void HttpServeHome(SOCKET s)
         "b.textContent=e.t;"
         "if(e.d>0){var s=document.createElement('span');s.className='d';"
         "s.textContent=hms(e.d);b.appendChild(s);}"
-        "b.onclick=function(){cmd('playep','p',d.pod,'e',idx);};"
+        "b.onclick=function(){cmd('playep','p',d.pod,'e',idx);reloadAudio();};"
         "EL.appendChild(b);});}catch(e){}};f.send();}"
         "function loadRadios(cb){"
         "var f=new XMLHttpRequest();f.open('GET','/radios');"
         "f.onload=function(){try{var rs=JSON.parse(f.responseText);RL.innerHTML='';"
         "rs.forEach(function(r){var b=document.createElement('button');"
         "b.className='ep'+(r.cur?' cur':'');b.textContent=r.t;"
-        "b.onclick=function(){cmd('playradio','i',r.i);};RL.appendChild(b);});"
+        "b.onclick=function(){cmd('playradio','i',r.i);reloadAudio();};RL.appendChild(b);});"
         "}catch(e){}if(cb)cb();};f.send();}"
         "function poll(){"
         "var f=new XMLHttpRequest();f.open('GET','/status');"
@@ -10407,7 +10410,7 @@ static void HttpServeHome(SOCKET s)
         "if('mediaSession' in navigator){"
         "navigator.mediaSession.metadata=new MediaMetadata({title:s.title||'LiteTune',artist:'LiteTune'});"
         "navigator.mediaSession.playbackState=s.playing?'playing':'paused';}"
-        "if(s.title&&s.title!==lastT){lastT=s.title;if(s.has)A.load();loadEps(curEpPod<0?s.pod:curEpPod);}"
+        "if(s.title&&s.title!==lastT){lastT=s.title;reloadAudio();loadEps(curEpPod<0?s.pod:curEpPod);}"
         "}catch(e){}};f.send();}"
         "if('mediaSession' in navigator){try{"
         "navigator.mediaSession.setActionHandler('play',function(){A.play();});"
@@ -23057,6 +23060,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SelectPodcast(g_podCount);
             } else {
                 SetStatus(tr(TR_NO_FEEDS_HINT));
+                /* 空订阅时右侧简介区也要给提示：否则首启看到的是一块空白，
+                 * 只有切一次页签（SwitchTab 里的同一分支）才会补上 */
+                SetWindowTextW(g_editDesc, tr(TR_NO_FEEDS_DESC));
             }
         }
         TryResumePlayback();   /* 启动续播：有记忆位置时自动恢复上次播放 */
