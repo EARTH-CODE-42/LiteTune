@@ -6,7 +6,8 @@
 
 ## 当前状态（2026-12-18）
 
-- `main.c` 单文件，`-Wall -Wextra` 零警告；本机构建为 995,840 字节（2026-12-21，含手机遥控/文案/重定向修复）。
+- `main.c` 单文件，`-Wall -Wextra` 零警告；本机构建为 1,004,032 字节（2026-12-23，
+  含 M4A 解复用与手机页不再自动播放）。
 - 版本号 10 处已同步 2.0.0（关于框中英 + 4 处 UA；`resource.rc` 数字 2 处 + 两语系字符串 4 处），
   `resource32.o` 已重编；README 中英已改 2.0.0 徽章与“约 1 MB”口径。
 - **代码完成不等于验证完成**：下列 2.0 / 2.1 改动已写代码并通过编译，但真实网络与实机冒烟尚未闭环。
@@ -129,6 +130,12 @@
 - [ ] 界面复查：电台弹窗标题是「添加电台 / Add Radio」，左下角有「从 m3u 文件导入...」。
 
 ## 待修 bug（用户报告）
+
+- [x] **手机网页 Phone speaker 自动播放（2026-12-23）**：`<audio>` 原来带 `src="/audio"` +
+      `preload="auto"`，`poll()` 里标题一变就 `reloadAudio()`（内部 `A.play()`），于是打开网页、
+      桌面换集都会自动在手机出声。现在：① `<audio>` 不再预置 src；② 只有点手机上的剧集/电台按钮
+      （`wn=10`）才重连并出声，标题变化时只补一次兜底（避免点完桌面还没起播就 404）；
+      ③ 起播失败按 `A.error` 有限次重试（最多 10 拍），成功即停。
 
 - [x] **首启右侧空白 / 手机 Phone speaker 起播时机 / Radio Stations 滚动（2026-12-22）**：
       ① 空订阅首启时右侧简介区是空白，切一次页签才出现提示：`WM_APP_FEEDS_DONE`
@@ -387,7 +394,7 @@
 
 > 2026-12-20 两轮共 9 条反馈已全部修掉，明细见「待修 bug」里同日期的那两条记录。
 
-- [ ] **喜马拉雅 AAC 播客无法播放（2026-12-18 用户报告，附示例源）**
+- [x] **喜马拉雅 AAC 播客无法播放（2026-12-18 报告，2026-12-23 修完）**
       示例：`https://www.ximalaya.com/album/128487033.xml`（3 集，enclosure 全是 `.m4a`）。
       实测证据：
       - enclosure 形如 `https://jt.ximalaya.com//GKxxx.m4a?channel=rss&...&jt=https://podcast.xmcdn.com/...`，
@@ -402,11 +409,21 @@
             `WinHttpOpenRequest` 全部设为 `WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS`
             （流式 Range 下载、批量下载、整条下载、电台取台名、RSS 刷新）。
             音频源、订阅源遇到 301/302/307 都能继续走（重定向后 Range 头由 WinHTTP 保留）。
-      - [ ] **最小 MP4 demux + FAAD2 raw AAC（未做，第二大项）**：`moov/trak/mdia/minf/stbl`
-            里取 `stsd`（`esds` → AudioSpecificConfig）、`stsz/stts/stsc/stco` 拼帧表，
-            再用 `NeAACDecInit2()` 走 raw AAC（FAAD2 已链接，无需新库）。
-            容器判定用文件头嗅探 `ftyp`，不要信扩展名——这个源里还有 `xxx.mp3.m4a` 这种骗人的名字。
-      - [ ] 错误提示要区分「容器/编码不支持」和「网络失败」，不要统一弹解码错误。
+      - [x] **最小 MP4 demux + FAAD2 raw AAC（2026-12-23 已做）**：`PB_CODEC_MP4`，
+            用文件头 `ftyp/moov/mdat/free` 嗅探（不信扩展名）；顶层 box 逐个跳（mdat 只按 size 跳过，
+            不下载中间内容），读到 `moov` 后在内存里解析 `trak(soun)/mdia/minf/stbl`：
+            `stsd/mp4a/esds` → AudioSpecificConfig + avgBitrate，`stsz` 样本大小、`stts` 时长、
+            `stsc`+`stco/co64` 拼 chunk→样本映射。播放走 `PumpMp4`：按 chunk 顺序读 mdat，
+            `NeAACDecInit2` 建 raw AAC 解码器，逐样本解码后进同一条 WSOLA/环形缓冲管线；
+            定位用 `stts` 精确算样本下标 → 二分找 chunk → `SrcSeekAbs` 跳到该 chunk 的绝对偏移
+            （新增 `SrcTell` / `SrcSeekAbs`，边下边播走 `ScEnsureFrom`，本地文件走 `SetFilePointerEx`），
+            重建解码器；先解出第一帧再发 OPENED，避免 HE-AAC 的 SBR 采样率翻倍把续播进度算错。
+            moov 在片尾也能工作（直接 Range 拉 moov，再拉回片头）。本地已缓存的 m4a 同样走这条路径。
+      - [x] 错误提示区分：新增 `PB_ERR_FORMAT` + `TR_FMT_UNSUPPORTED`
+            「不支持的音频容器或编码 / Unsupported audio container or codec」，
+            容器/编码不支持不再笼统报「播放出错」（网络失败仍走 `PB_ERR_OPEN` / 播放出错）。
+      - [ ] **待用户冒烟**：真实喜马拉雅剧集起播、拖动未缓冲位置、续播、下载成缓存后再播、
+            moov 在片尾的源（当前本机只有 faststart 样例可验）。
 
 - [ ] **边下边播时字幕与声音对不上（2026-12-18 用户报告，疑似“定位不精确”的下游影响）**
       先按三种形态区分，决定改哪里（需要用户确认现象）：
@@ -526,9 +543,9 @@
 
 未完成，按优先级：
 
-1. **喜马拉雅 M4A 播放**（2.0.1）：302 重定向已修（`HttpAllowRedirects()`，5 处请求）；
-   还差最小 MP4 demux：`stsd/esds → AudioSpecificConfig` + `stsz/stts/stsc/stco` 帧表 →
-   `NeAACDecInit2()` 走 raw AAC；容器用文件头 `ftyp` 嗅探，别信扩展名。
+1. **喜马拉雅 M4A 播放**（2.0.1）：302 重定向 + 最小 MP4 demux + FAAD2 raw AAC 都已完成
+   （`PB_CODEC_MP4` / `Mp4Parse` / `PumpMp4` / `SrcSeekAbs`），零警告编译通过，
+   **等用户实机冒烟**（起播、拖未缓冲位置、续播、下载成缓存后再播、moov 在片尾的源）。
 2. **边下边播字幕对不上**：等用户回答四问（固定偏移还是越播越偏、是否拖动之后才偏、
    下载成缓存后是否同步、音频是 MP3 还是 AAC）。时钟在 `PbDataCb`：
    `posMs = (seekBaseFrames + played*rate/100) / srcRate`。

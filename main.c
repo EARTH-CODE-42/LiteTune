@@ -82,8 +82,9 @@ enum {
 
 enum {
     PB_ERR_OPEN = 1,    /* 打开失败（文件不存在 / HTTP 拒连） */
-    PB_ERR_DECODE,      /* 解码失败或格式不支持 */
-    PB_ERR_DEVICE       /* 音频设备不可用 */
+    PB_ERR_DECODE,      /* 解码失败 */
+    PB_ERR_DEVICE,      /* 音频设备不可用 */
+    PB_ERR_FORMAT       /* 容器/编码不支持 */
 };
 
 typedef void (*PbEventCb)(void *user, int ev, long long a, long long b);
@@ -1425,7 +1426,7 @@ enum {
     TR_AUDIO, TR_MONO, TR_STEREO, TR_MULTICH,
     TR_CANT_OPEN, TR_LOADING_FEEDS, TR_PREPARING, TR_DL_THREAD_FAIL,
     TR_PLAYING_OFFLINE_FMT, TR_PLAYING_FMT,
-    TR_STOPPED, TR_FINISHED, TR_PLAY_ERROR,
+    TR_STOPPED, TR_FINISHED, TR_PLAY_ERROR, TR_FMT_UNSUPPORTED,
     TR_DL_PROGRESS_FMT, TR_AUDIO_GONE, TR_DL_FAILED, TR_NO_AUDIO_DEV,
     TR_OFFLINE_HINT, TR_NO_FEEDS_HINT,
     TR_F_TITLE, TR_F_DESC, TR_F_AUTHOR, TR_F_LANG, TR_F_HOME,
@@ -1544,6 +1545,7 @@ static const wchar_t *tr(int id)
         L"无法打开音频文件", L"正在加载订阅...", L"准备音频...", L"下载线程创建失败",
         L"正在播放（离线）：%s", L"正在播放：%s",
         L"已停止", L"播放完毕", L"播放出错",
+        L"不支持的音频容器或编码",
         L"下载音频中... %d%%", L"音频已失效", L"音频下载失败",
         L"无法开始播放：未找到可用的音频输出设备",
         L"没有订阅也能听：正在播放列表最后的「已缓存」，无需联网",
@@ -1715,6 +1717,7 @@ static const wchar_t *tr(int id)
         L"Failed to start download thread",
         L"Playing (offline): %s", L"Playing: %s",
         L"Stopped", L"Playback finished", L"Playback error",
+        L"Unsupported audio container or codec",
         L"Downloading audio... %d%%", L"Audio is no longer available",
         L"Audio download failed",
         L"Cannot play: no available audio output device",
@@ -10271,7 +10274,7 @@ static void HttpServeHome(SOCKET s)
     catf(pg, cap, &pos,
         "<div class=\"box\"><div class=\"lab\">%s</div>"
         "<div id=\"t\">-</div>"
-        "<audio id=\"a\" src=\"/audio\" controls preload=\"auto\"></audio></div>",
+        "<audio id=\"a\" controls></audio></div>",
         uSpk ? uSpk : "");
 
     /* 遥控电脑：进度条（可拖动定位）+ 上下曲/播放暂停/停止/±15 秒 + 音量 */
@@ -10348,7 +10351,7 @@ static void HttpServeHome(SOCKET s)
         "RL=document.getElementById('rl');"
         "var NOTITLE='%s',NOSHUT='%s',SD1='%s';"
         "var MODES=['%s','%s','%s','%s'];"
-        "var skDrag=false,vlDrag=false,userPicked=false,curEpPod=-1,lastPodList='-',lastRadio=-1,podTick=0,epTried='';"
+        "var skDrag=false,vlDrag=false,userPicked=false,curEpPod=-1,lastPodList='-',lastRadio=-1,podTick=0,epTried='',wn=0;"
         "function cmd(x){var u='/cmd?a='+x;for(var i=1;i<arguments.length;i+=2)"
         "u+='&'+arguments[i]+'='+arguments[i+1];"
         "var f=new XMLHttpRequest();f.open('GET',u);f.send();setTimeout(poll,300);}"
@@ -10381,14 +10384,14 @@ static void HttpServeHome(SOCKET s)
         "b.textContent=e.t;"
         "if(e.d>0){var s=document.createElement('span');s.className='d';"
         "s.textContent=hms(e.d);b.appendChild(s);}"
-        "b.onclick=function(){cmd('playep','p',d.pod,'e',idx);reloadAudio();};"
+        "b.onclick=function(){wn=10;cmd('playep','p',d.pod,'e',idx);reloadAudio();};"
         "EL.appendChild(b);});}catch(e){}};f.send();}"
         "function loadRadios(cb){"
         "var f=new XMLHttpRequest();f.open('GET','/radios');"
         "f.onload=function(){try{var rs=JSON.parse(f.responseText);RL.innerHTML='';"
         "rs.forEach(function(r){var b=document.createElement('button');"
         "b.className='ep'+(r.cur?' cur':'');b.textContent=r.t;"
-        "b.onclick=function(){cmd('playradio','i',r.i);reloadAudio();};RL.appendChild(b);});"
+        "b.onclick=function(){wn=10;cmd('playradio','i',r.i);reloadAudio();};RL.appendChild(b);});"
         "}catch(e){}if(cb)cb();};f.send();}"
         "function poll(){"
         "var f=new XMLHttpRequest();f.open('GET','/status');"
@@ -10410,7 +10413,8 @@ static void HttpServeHome(SOCKET s)
         "if('mediaSession' in navigator){"
         "navigator.mediaSession.metadata=new MediaMetadata({title:s.title||'LiteTune',artist:'LiteTune'});"
         "navigator.mediaSession.playbackState=s.playing?'playing':'paused';}"
-        "if(s.title&&s.title!==lastT){lastT=s.title;reloadAudio();loadEps(curEpPod<0?s.pod:curEpPod);}"
+        "if(s.title&&s.title!==lastT){lastT=s.title;if(wn){wn=0;reloadAudio();}loadEps(curEpPod<0?s.pod:curEpPod);}"
+        "if(wn&&A.error){if(--wn>0)reloadAudio();}"
         "}catch(e){}};f.send();}"
         "if('mediaSession' in navigator){try{"
         "navigator.mediaSession.setActionHandler('play',function(){A.play();});"
@@ -20487,6 +20491,7 @@ static void PbHandleEvent(PbPlayer *p, int ev, long long a, long long b)
         }
         if (a == PB_ERR_DEVICE) msg = tr(TR_NO_AUDIO_DEV);
         else if (a == PB_ERR_OPEN) msg = tr(TR_CANT_OPEN);
+        else if (a == PB_ERR_FORMAT) msg = tr(TR_FMT_UNSUPPORTED);
         SetStatus(msg);
         if (g_sc) { ScAbort(g_sc); ScFreeLater(g_sc); g_sc = NULL; }   /* 失败释放缓冲 */
         /* 播/停状态一律复位：否则失败后按钮还停在“暂停”，像在播却无声 */
@@ -23624,7 +23629,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
 #define PB_SRC_RAW         65536  /* HTTP/文件原始读缓冲 */
 
 /* ================= 内部类型 ================= */
-enum { PB_CODEC_MP3 = 0, PB_CODEC_AAC, PB_CODEC_OGG, PB_CODEC_FLAC, PB_CODEC_WAV, PB_CODEC_OTHER };
+enum { PB_CODEC_MP3 = 0, PB_CODEC_AAC, PB_CODEC_OGG, PB_CODEC_FLAC, PB_CODEC_WAV,
+       PB_CODEC_MP4, PB_CODEC_OTHER };
 enum { SESS_END = 0, SESS_RETRY = 1, SESS_FATAL = 2 };
 
 struct PbPlayer {
@@ -24302,6 +24308,41 @@ static int SrcPeek(PbSrc *s, unsigned char *out, int n)
     return got;
 }
 
+/* 数据源当前的逻辑读位置（不含尚未交付的 raw/pre 预读） */
+static long long SrcTell(PbSrc *s)
+{
+    return s->fileOff - (long long)(s->rawLen - s->rawPos)
+                     - (long long)(s->preLen - s->prePos);
+}
+
+/* 绝对定位数据源（MP4 解复用与样本定位用）：清掉预读/ICY 状态后把读指针移到 abs。
+ * 边下边播会等缓冲补到该位置；本地文件直接改文件指针；直播流不支持，返回 0。 */
+static int SrcSeekAbs(PbSrc *s, long long abs)
+{
+    if (!s || abs < 0) return 0;
+    s->rawPos = s->rawLen = 0;
+    s->prePos = s->preLen = 0;
+    s->sinceMeta = 0;
+    s->metaNeed = 0;
+    s->metaWait = 0;
+    s->audioPos = 0;
+    if (s->growSC) {
+        if (!ScEnsureFrom((StreamCache*)s->growSC, abs,
+                          s->owner ? &s->owner->stop : NULL))
+            return 0;
+        s->fileOff = abs;
+        return 1;
+    }
+    if (s->hFile) {
+        LARGE_INTEGER li;
+        li.QuadPart = abs;
+        if (!SetFilePointerEx(s->hFile, li, NULL, FILE_BEGIN)) return 0;
+        s->fileOff = abs;
+        return 1;
+    }
+    return 0;
+}
+
 static int HttpQuery(HINTERNET h, const wchar_t *name, wchar_t *out, DWORD capChars)
 {
     wchar_t nm[32];
@@ -24531,6 +24572,10 @@ static int DetectCodec(PbSrc *s)
     if (h[0] == 0xFF && (h[1] & 0xE0) == 0xE0) return PB_CODEC_MP3;
     if (n >= 4 && memcmp(h, "fLaC", 4) == 0) return PB_CODEC_FLAC;
     if (n >= 4 && memcmp(h, "RIFF", 4) == 0) return PB_CODEC_WAV;
+    /* MP4/M4A 只看容器名，不信扩展名（有 xxx.mp3.m4a 这种骗人的名字） */
+    if (n >= 8 && (!memcmp(h + 4, "ftyp", 4) || !memcmp(h + 4, "moov", 4) ||
+                   !memcmp(h + 4, "mdat", 4) || !memcmp(h + 4, "free", 4)))
+        return PB_CODEC_MP4;
     return PB_CODEC_OTHER;
 }
 
@@ -24694,6 +24739,587 @@ static int StreamSeekRebuild(PbPlayer *p, PbSrc *s, ma_decoder *dec, long long b
     return 1;
 }
 
+/* ================= 最小 MP4 / M4A 解复用 =================
+ * 喜马拉雅等源的 .m4a 是 MP4 容器（ftyp/mdat/moov）+ AAC 裸帧，而 FAAD2 只吃
+ * ADTS 或 ASC + raw AAC，所以这里自取一条音轨的样本表：
+ *   moov/trak(soun)/mdia/minf/stbl -> stsd(esds→AudioSpecificConfig)、stsz/stts/stsc/stco
+ * 播放时按 chunk 顺序读 mdat（mdat 只按 box 大小跳过，不下载），逐样本解码。
+ * 定位按 stts 精确换算成样本下标，再换成该 chunk 的绝对文件偏移。 */
+typedef struct {
+    int rate, ch, kbps;
+    long long durMs;
+    unsigned char asc[64];        /* AudioSpecificConfig */
+    int ascLen;
+    unsigned int fixedSize;       /* stsz 固定样本字节数（0 表示用 sizes[]） */
+    unsigned int *sizes;
+    int sampleCount;
+    long long *chOff;             /* 每个 chunk 的绝对文件偏移 */
+    int *chFirst;                 /* 每个 chunk 的首样本下标 */
+    int *chCnt;
+    int chunkCount;
+    unsigned int *tsCnt;          /* stts：该段的样本数 */
+    unsigned int *tsDelta;        /* stts：每样本时长（timescale 单位） */
+    int tsN;
+    long long timescale;
+} Mp4Info;
+
+static unsigned int Mp4Be32(const unsigned char *p)
+{
+    return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) |
+           ((unsigned int)p[2] << 8) | (unsigned int)p[3];
+}
+
+static void Mp4Free(Mp4Info *m)
+{
+    free(m->sizes);
+    free(m->chOff);
+    free(m->chFirst);
+    free(m->chCnt);
+    free(m->tsCnt);
+    free(m->tsDelta);
+    memset(m, 0, sizeof(*m));
+}
+
+/* 从绝对偏移读（不动解复用外层的读位置语义，但会移动源指针）。
+ * 解析期间用户可能拖动进度条，ScEnsureFrom 会被新的 seek 代次打断，
+ * 这里做少量重试，别把一次用户定位当成“文件坏了” */
+static int Mp4ReadAt(PbSrc *s, long long off, void *dst, int n)
+{
+    int tries, got = 0;
+    for (tries = 0; tries < 3; tries++) {
+        if (SrcTell(s) != off && !SrcSeekAbs(s, off)) {
+            if (s->owner && s->owner->stop) return -1;
+            Sleep(20);
+            continue;
+        }
+        got = SrcReadFull(s, dst, n);
+        if (got == n) return n;
+        if (s->owner && s->owner->stop) break;
+        Sleep(20);
+    }
+    return got;
+}
+
+/* 在 [p,end) 里找子 box，命中返回 payload 起点，*plen = payload 长度 */
+static const unsigned char *Mp4Child(const unsigned char *p, const unsigned char *end,
+                                     const char *type, long long *plen)
+{
+    while (p && p + 8 <= end) {
+        long long sz = (long long)Mp4Be32(p);
+        int hdr = 8;
+        if (sz == 1) {
+            if (p + 16 > end) return NULL;
+            sz = ((long long)Mp4Be32(p + 8) << 32) | (long long)Mp4Be32(p + 12);
+            hdr = 16;
+        } else if (sz == 0) {
+            sz = end - p;
+        }
+        if (sz < hdr || p + sz > end) return NULL;
+        if (!memcmp(p + 4, type, 4)) {
+            if (plen) *plen = sz - hdr;
+            return p + hdr;
+        }
+        p += sz;
+    }
+    return NULL;
+}
+
+/* 描述符长度：每字节 7 位，最高位=1 表示还有后续 */
+static int Mp4DescLen(const unsigned char **pp, const unsigned char *end)
+{
+    int len = 0, i;
+    const unsigned char *p = *pp;
+    for (i = 0; i < 4 && p < end; i++) {
+        unsigned char b = *p++;
+        len = (len << 7) | (b & 0x7F);
+        if (!(b & 0x80)) break;
+    }
+    *pp = p;
+    return len;
+}
+
+/* esds -> AudioSpecificConfig（tag 0x05）与平均码率 */
+static void Mp4ParseEsds(const unsigned char *p, long long len, Mp4Info *m)
+{
+    const unsigned char *end, *bodyEnd;
+    int guard;
+    if (len < 5) return;
+    end = p + len;
+    p += 4;                      /* version + flags */
+    for (guard = 0; guard < 8 && p < end; guard++) {
+        int tag = *p++;
+        int dlen = Mp4DescLen(&p, end);
+        if (dlen < 0 || p + dlen > end) return;
+        bodyEnd = p + dlen;
+        if (tag == 0x03) {       /* ES_Descriptor：跳过 ES_ID / flags 与可选字段 */
+            const unsigned char *fl;
+            if (dlen < 3) return;
+            fl = p + 2;
+            p += 3;
+            if (*fl & 0x80) p += 2;
+            if (*fl & 0x40) p += 1 + (p < bodyEnd ? *p : 0);
+            if (*fl & 0x20) p += 2;
+            end = bodyEnd;
+            continue;
+        }
+        if (tag == 0x04) {       /* DecoderConfigDescriptor */
+            if (dlen < 13) return;
+            m->kbps = (int)(Mp4Be32(p + 9) / 1000);   /* avgBitrate */
+            p += 13;
+            end = bodyEnd;
+            continue;
+        }
+        if (tag == 0x05) {       /* DecoderSpecificInfo */
+            if (dlen < 2 || dlen > (int)sizeof(m->asc)) return;
+            memcpy(m->asc, p, (size_t)dlen);
+            m->ascLen = dlen;
+            return;
+        }
+        p = bodyEnd;
+    }
+}
+
+/* 解析一条 trak；是音频轨就填 m 并返回 1 */
+static int Mp4ParseTrak(const unsigned char *trak, long long tlen, Mp4Info *m)
+{
+    const unsigned char *end, *e, *q, *mdia, *stbl, *stsd, *stsz, *stts, *stsc, *stco;
+    long long l, l2, l3;
+    int co64 = 0, scN = 0, samples = 0, i, c;
+
+    end = trak + tlen;
+    mdia = Mp4Child(trak, end, "mdia", &l);
+    if (!mdia) return 0;
+    e = mdia + l;
+    q = Mp4Child(mdia, e, "hdlr", &l2);
+    if (!q || l2 < 12 || Mp4Be32(q + 8) != 0x736F756E) return 0;   /* 'soun' */
+
+    /* mdhd：timescale 与总时长 */
+    q = Mp4Child(mdia, e, "mdhd", &l2);
+    if (q && l2 >= 20) {
+        long long durTs;
+        if (q[0] == 1 && l2 >= 32) {
+            m->timescale = Mp4Be32(q + 20);
+            durTs = ((long long)Mp4Be32(q + 24) << 32) | (long long)Mp4Be32(q + 28);
+        } else {
+            m->timescale = Mp4Be32(q + 12);
+            durTs = (long long)Mp4Be32(q + 16);
+        }
+        if (m->timescale > 0 && durTs > 0) m->durMs = durTs * 1000 / m->timescale;
+    }
+
+    q = Mp4Child(mdia, e, "minf", &l2);
+    if (!q) return 0;
+    stbl = Mp4Child(q, q + l2, "stbl", &l3);
+    if (!stbl) return 0;
+    e = stbl + l3;
+
+    /* stsd：mp4a 采样条目，esds 里带 AudioSpecificConfig */
+    stsd = Mp4Child(stbl, e, "stsd", &l2);
+    if (!stsd || l2 < 16) return 0;
+    {
+        const unsigned char *ent = stsd + 8;
+        long long esz = (long long)Mp4Be32(ent);
+        if (esz < 36 || ent + esz > stsd + l2) return 0;
+        if (memcmp(ent + 4, "mp4a", 4) != 0) return 0;
+        m->ch = (int)(((unsigned int)ent[24] << 8) | (unsigned int)ent[25]);
+        m->rate = (int)(Mp4Be32(ent + 32) >> 16);      /* 16.16 定点 */
+        {
+            /* 采样条目 version 1 比 version 0 多 16 字节扩展字段 */
+            const unsigned char *cp = ent + 36 + ((ent[16] || ent[17]) ? 16 : 0);
+            const unsigned char *ce = ent + esz;
+            while (cp + 8 <= ce) {
+                long long csz = (long long)Mp4Be32(cp);
+                if (csz < 8 || cp + csz > ce) break;
+                if (!memcmp(cp + 4, "esds", 4)) {
+                    Mp4ParseEsds(cp + 8, csz - 8, m);
+                    break;
+                }
+                cp += csz;
+            }
+        }
+        if (m->ascLen < 2) return 0;
+    }
+
+    /* stsz：每个样本的字节数 */
+    stsz = Mp4Child(stbl, e, "stsz", &l2);
+    if (!stsz || l2 < 12) return 0;
+    m->fixedSize = Mp4Be32(stsz + 4);
+    m->sampleCount = (int)Mp4Be32(stsz + 8);
+    if (m->sampleCount <= 0 || m->sampleCount > 5000000) return 0;
+    if (m->fixedSize == 0) {
+        if (l2 < 12 + (long long)m->sampleCount * 4) return 0;
+        m->sizes = (unsigned int*)malloc((size_t)m->sampleCount * sizeof(unsigned int));
+        if (!m->sizes) return 0;
+        for (i = 0; i < m->sampleCount; i++) m->sizes[i] = Mp4Be32(stsz + 12 + i * 4);
+    }
+
+    /* stts：时长表（定位按它精确换算） */
+    stts = Mp4Child(stbl, e, "stts", &l2);
+    if (stts && l2 >= 8) {
+        int n = (int)Mp4Be32(stts + 4);
+        if (n > 0 && n <= 1000000 && l2 >= 8 + (long long)n * 8) {
+            m->tsCnt = (unsigned int*)malloc((size_t)n * sizeof(unsigned int));
+            m->tsDelta = (unsigned int*)malloc((size_t)n * sizeof(unsigned int));
+            if (m->tsCnt && m->tsDelta) {
+                for (i = 0; i < n; i++) {
+                    m->tsCnt[i] = Mp4Be32(stts + 8 + i * 8);
+                    m->tsDelta[i] = Mp4Be32(stts + 12 + i * 8);
+                }
+                m->tsN = n;
+                if (m->durMs <= 0 && m->timescale > 0) {
+                    long long ticks = 0;
+                    for (i = 0; i < n; i++) ticks += (long long)m->tsCnt[i] * m->tsDelta[i];
+                    m->durMs = ticks * 1000 / m->timescale;
+                }
+            }
+        }
+    }
+
+    /* stsc：chunk 与样本的换算表 */
+    stsc = Mp4Child(stbl, e, "stsc", &l2);
+    if (stsc && l2 >= 8) {
+        scN = (int)Mp4Be32(stsc + 4);
+        if (scN <= 0 || scN > 1000000 || l2 < 8 + (long long)scN * 12) scN = 0;
+    }
+
+    /* stco / co64：chunk 绝对偏移 */
+    stco = Mp4Child(stbl, e, "stco", &l2);
+    if (!stco) { stco = Mp4Child(stbl, e, "co64", &l2); co64 = 1; }
+    if (!stco || l2 < 8 || scN == 0) return 0;
+    {
+        int n = (int)Mp4Be32(stco + 4);
+        long long need = 8 + (long long)n * (co64 ? 8 : 4);
+        if (n <= 0 || n > 5000000 || l2 < need) return 0;
+        m->chOff = (long long*)malloc((size_t)n * sizeof(long long));
+        m->chFirst = (int*)malloc((size_t)n * sizeof(int));
+        m->chCnt = (int*)malloc((size_t)n * sizeof(int));
+        if (!m->chOff || !m->chFirst || !m->chCnt) return 0;
+        m->chunkCount = n;
+        for (i = 0; i < n; i++)
+            m->chOff[i] = co64
+                ? (((long long)Mp4Be32(stco + 8 + i * 8) << 32) | (long long)Mp4Be32(stco + 12 + i * 8))
+                : (long long)Mp4Be32(stco + 8 + i * 4);
+        for (c = 0; c < n; c++) {
+            int cnt;
+            /* 找最后一个 first_chunk <= c+1 的 stsc 项（first_chunk 从 1 起） */
+            {
+                int si = 0;
+                while (si + 1 < scN && (int)Mp4Be32(stsc + 8 + (si + 1) * 12) <= c + 1) si++;
+                cnt = (int)Mp4Be32(stsc + 8 + si * 12 + 4);
+            }
+            if (cnt < 0) cnt = 0;
+            if (samples + cnt > m->sampleCount) cnt = m->sampleCount - samples;
+            if (cnt < 0) cnt = 0;
+            m->chFirst[c] = samples;
+            m->chCnt[c] = cnt;
+            samples += cnt;
+        }
+        if (samples < m->sampleCount) m->sampleCount = samples;
+    }
+    return 1;
+}
+
+static int Mp4Parse(PbSrc *s, Mp4Info *m, long long total)
+{
+    unsigned char h[16];
+    unsigned char *moov;
+    const unsigned char *end, *p;
+    long long pos = 0, moovBody = 0, moovLen = 0, tl;
+
+    if (total <= 0) return 0;
+    /* 顶层 box 逐个跳：mdat 只按 box 大小跳过，不下载中间内容 */
+    while (pos + 8 <= total) {
+        long long sz;
+        int hdr = 8;
+        if (Mp4ReadAt(s, pos, h, 8) < 8) return 0;
+        sz = (long long)Mp4Be32(h);
+        if (sz == 1) {
+            if (pos + 16 > total || Mp4ReadAt(s, pos + 8, h + 8, 8) < 8) return 0;
+            sz = ((long long)Mp4Be32(h + 8) << 32) | (long long)Mp4Be32(h + 12);
+            hdr = 16;
+        } else if (sz == 0) {
+            sz = total - pos;
+        }
+        if (sz < hdr || pos + sz > total) return 0;
+        if (!memcmp(h + 4, "moov", 4)) {
+            moovBody = pos + hdr;
+            moovLen = sz - hdr;
+            break;
+        }
+        pos += sz;
+    }
+    if (moovLen <= 0 || moovLen > 33554432LL) return 0;
+    moov = (unsigned char*)malloc((size_t)moovLen);
+    if (!moov) return 0;
+    if (Mp4ReadAt(s, moovBody, moov, (int)moovLen) < (int)moovLen) {
+        free(moov);
+        return 0;
+    }
+    end = moov + moovLen;
+    p = moov;
+    while (p + 8 <= end) {
+        const unsigned char *body = Mp4Child(p, end, "trak", &tl);
+        if (!body) break;
+        if (Mp4ParseTrak(body, tl, m)) break;
+        Mp4Free(m);        /* 半途解析失败的残留清掉，再试下一条轨 */
+        p = body + tl;     /* 不是音频轨：跳过这条继续找 */
+    }
+    free(moov);
+    if (m->sampleCount <= 0 || m->chunkCount <= 0) { Mp4Free(m); return 0; }
+    return 1;
+}
+
+/* 目标毫秒 → 样本下标（按 stts 精确累加） */
+static int Mp4IdxForMs(Mp4Info *m, long long ms)
+{
+    long long acc = 0, want;
+    int i, idx = 0;
+    if (ms <= 0 || m->timescale <= 0) return 0;
+    want = ms * m->timescale / 1000;
+    for (i = 0; i < m->tsN; i++) {
+        long long span = (long long)m->tsCnt[i] * (long long)m->tsDelta[i];
+        if (want < acc + span) {
+            long long d = m->tsDelta[i];
+            long long k = d > 0 ? (want - acc) / d : 0;
+            if (k > (long long)m->tsCnt[i]) k = m->tsCnt[i];
+            return idx + (int)k;
+        }
+        acc += span;
+        idx += (int)m->tsCnt[i];
+    }
+    return m->sampleCount > 0 ? m->sampleCount - 1 : 0;
+}
+
+/* 样本下标 → 所属 chunk（chFirst 单调递增，二分） */
+static int Mp4ChunkOfSample(Mp4Info *m, int idx)
+{
+    int lo = 0, hi = m->chunkCount - 1;
+    if (idx <= 0 || hi <= 0) return 0;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (m->chFirst[mid] <= idx) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+/* 按 AudioSpecificConfig 建解码器（raw AAC），顺便校正采样率/声道 */
+static NeAACDecHandle Mp4OpenAac(Mp4Info *m)
+{
+    NeAACDecHandle a;
+    NeAACDecConfigurationPtr cfg;
+    unsigned long sr = 0;
+    unsigned char chs = 0;
+
+    if (m->ascLen < 2) return NULL;
+    a = NeAACDecOpen();
+    if (!a) return NULL;
+    cfg = NeAACDecGetCurrentConfiguration(a);
+    if (cfg) {
+        cfg->outputFormat = FAAD_FMT_16BIT;
+        cfg->dontUpSampleImplicitSBR = 0;
+        NeAACDecSetConfiguration(a, cfg);
+    }
+    if (NeAACDecInit2(a, m->asc, (unsigned long)m->ascLen, &sr, &chs) != 0) {
+        NeAACDecClose(a);
+        return NULL;
+    }
+    if (sr) m->rate = (int)sr;
+    if (chs) m->ch = (int)chs;
+    return a;
+}
+
+/* 读下一个样本到 frame：返回字节数；1=跳过了一个坏样本；0=已到结尾；-1=定位/读取失败 */
+static int Mp4NextSample(Mp4Info *m, PbSrc *s, unsigned char *frame, int *idx, int *chunk)
+{
+    int len;
+    if (*idx >= m->sampleCount) return 0;
+    while (*chunk + 1 < m->chunkCount && *idx >= m->chFirst[*chunk + 1]) (*chunk)++;
+    if (*idx == m->chFirst[*chunk] && SrcTell(s) != m->chOff[*chunk]) {
+        if (!SrcSeekAbs(s, m->chOff[*chunk])) return -1;
+    }
+    len = (int)(m->fixedSize ? m->fixedSize : m->sizes[*idx]);
+    (*idx)++;
+    if (len <= 0 || len > PB_FRAME_CAP) {
+        if (len > 0 && !SrcSkip(s, len)) return -1;
+        return 1;
+    }
+    if (SrcReadFull(s, frame, len) < len) return 0;
+    return len;
+}
+
+/* MP4/M4A 播放：按 chunk 顺序读 mdat 里的样本，FAAD2 raw AAC 解码 */
+static int PumpMp4(PbPlayer *p, PbSrc *s, Wsola *ws, short *stereo,
+                   unsigned char *frame, long long total)
+{
+    Mp4Info m;
+    NeAACDecHandle aac = NULL;
+    int sess = SESS_FATAL;
+    int idx = 0, chunk = 0, errs = 0, rateNow;
+
+    memset(&m, 0, sizeof(m));
+    if (!Mp4Parse(s, &m, total)) {
+        if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_FORMAT, 0);
+        goto done;
+    }
+    aac = Mp4OpenAac(&m);
+    if (!aac) {
+        if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_FORMAT, 0);
+        goto done;
+    }
+
+    /* 先解出第一帧再建音频设备：HE-AAC 的 SBR 会让输出采样率翻倍，
+     * 而 OPENED 之后 UI 可能立刻发续播定位，进度换算必须用最终采样率 */
+    {
+        int gotOne = 0, tries;
+        for (tries = 0; tries < 50 && !gotOne; tries++) {
+            NeAACDecFrameInfo fi;
+            void *outp;
+            int len = Mp4NextSample(&m, s, frame, &idx, &chunk);
+            int fr, chs, rate;
+            if (p->stop) goto done;
+            if (len <= 0) break;
+            if (len == 1) continue;
+            memset(&fi, 0, sizeof(fi));
+            outp = NeAACDecDecode(aac, &fi, frame, (unsigned long)len);
+            if (fi.error || !outp || !fi.samples || !fi.channels) continue;
+            fr = (int)(fi.samples / fi.channels);
+            chs = (int)fi.channels;
+            rate = fi.samplerate ? (int)fi.samplerate : m.rate;
+            if (!DeviceEnsure(p, rate)) {
+                PbEmit(p, PB_EV_ERROR, PB_ERR_DEVICE, 0);
+                goto done;
+            }
+            SetFormatInfo(p, rate, chs, m.kbps, fi.sbr ? L"HE-AAC" : L"AAC");
+            rateNow = rate;
+            ToStereo((const short*)outp, fr, chs, stereo);
+            if (!WsolaPush(p, ws, stereo, fr)) goto done;
+            UpdateBuffer(p);
+            gotOne = 1;
+        }
+        if (!gotOne) {
+            if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_FORMAT, 0);
+            goto done;
+        }
+    }
+    if (m.durMs > 0)
+        InterlockedExchange(&p->durMs, (LONG)(m.durMs > 0x7FFFFFFFLL ? 0x7FFFFFFFLL : m.durMs));
+    p->curRate = InterlockedCompareExchange(&p->rate, 0, 0);
+    PbEmit(p, PB_EV_OPENED, (long long)p->durMs, 0);
+
+    for (;;) {
+        int len;
+        NeAACDecFrameInfo fi;
+        void *outp;
+        int fr, ch;
+
+        if (p->stop) { sess = SESS_FATAL; break; }
+
+        /* 倍速变化：把已播内容折算进 seek 基准，进度不跳变（同 MP3 分支） */
+        {
+            LONG r = InterlockedCompareExchange(&p->rate, 0, 0);
+            if (r != p->curRate) {
+                LONG64 played = InterlockedCompareExchange64(&p->playedFrames, 0, 0);
+                p->seekBaseFrames = p->seekBaseFrames + played * p->curRate / 100;
+                InterlockedExchange64(&p->playedFrames, 0);
+                p->curRate = r;
+            }
+        }
+
+        /* 定位：毫秒 → 样本 → chunk 绝对偏移，重建解码器 */
+        if (InterlockedExchange(&p->seekReq, 0)) {
+            LONG gen = InterlockedCompareExchange(&p->seekGen, 0, 0);
+            long long ms = (long long)InterlockedCompareExchange(&p->seekMs, 0, 0);
+            int tgt = Mp4IdxForMs(&m, ms);
+            int ck = Mp4ChunkOfSample(&m, tgt);
+            int ok = 1;
+
+            if (tgt >= m.sampleCount) tgt = m.sampleCount > 0 ? m.sampleCount - 1 : 0;
+            if (!SrcSeekAbs(s, m.chOff[ck])) ok = 0;
+            if (ok) {
+                long long skip = 0;
+                int k = m.chFirst[ck];
+                for (; k < tgt; k++) skip += m.fixedSize ? m.fixedSize : m.sizes[k];
+                if (skip > 0) ok = SrcSkip(s, skip);
+            }
+            if (InterlockedCompareExchange(&p->seekGen, 0, 0) != gen) continue;
+            if (!ok) {
+                if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                break;
+            }
+            NeAACDecClose(aac);
+            aac = Mp4OpenAac(&m);
+            if (!aac) {
+                if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                break;
+            }
+            rateNow = m.rate;
+            idx = tgt;
+            chunk = ck;
+            errs = 0;
+            ClearRing(p);
+            WsolaReset(ws, ms * (long long)rateNow / 1000);
+            p->seekBaseFrames = ms * (long long)rateNow / 1000;
+            InterlockedExchange64(&p->playedFrames, 0);
+            InterlockedExchange(&p->posMs, (LONG)ms);
+            InterlockedExchange(&p->eof, 0);
+            InterlockedExchange(&p->ready, 0);
+            InterlockedExchange(&p->lastBufPct, -1);
+            if (p->sc) {
+                StreamCache *sc = (StreamCache*)p->sc;
+                long long at = m.chOff[ck];
+                p->prebufFrames = ScCoversAbs(sc, at)
+                    ? (LONG)((long long)rateNow * 60 / 1000)
+                    : (LONG)((long long)rateNow * p->prebufMs / 1000);
+                if (p->prebufFrames < 1) p->prebufFrames = 1;
+                if (p->prebufFrames > p->ringCap) p->prebufFrames = p->ringCap;
+                ScAnchorPlayback(sc, at);
+            }
+        }
+
+        if (p->paused && !p->isRadio) { Sleep(20); continue; }
+
+        len = Mp4NextSample(&m, s, frame, &idx, &chunk);
+        if (len == 0) { sess = SESS_END; break; }
+        if (len < 0) {
+            if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+            break;
+        }
+        if (len == 1) continue;
+
+        memset(&fi, 0, sizeof(fi));
+        outp = NeAACDecDecode(aac, &fi, frame, (unsigned long)len);
+        if (fi.error || !outp || !fi.samples || !fi.channels) {
+            if (++errs > 60) {
+                if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                sess = SESS_FATAL;
+                break;
+            }
+            continue;
+        }
+        errs = 0;
+        fr = (int)(fi.samples / fi.channels);
+        ch = (int)fi.channels;
+        if (fi.samplerate && (int)fi.samplerate != rateNow) {
+            if (!DeviceEnsure(p, (int)fi.samplerate)) {
+                PbEmit(p, PB_EV_ERROR, PB_ERR_DEVICE, 0);
+                sess = SESS_FATAL;
+                break;
+            }
+            rateNow = (int)fi.samplerate;
+            SetFormatInfo(p, rateNow, ch, (int)p->kbps, fi.sbr ? L"HE-AAC" : L"AAC");
+        }
+        ToStereo((const short*)outp, fr, ch, stereo);
+        if (!WsolaPush(p, ws, stereo, fr)) { sess = SESS_FATAL; break; }
+        UpdateBuffer(p);
+    }
+
+done:
+    if (aac) NeAACDecClose(aac);
+    Mp4Free(&m);
+    return sess;
+}
+
 static int PumpSession(PbPlayer *p)
 {
     PbSrc s;
@@ -24740,7 +25366,20 @@ static int PumpSession(PbPlayer *p)
 
     p->curRate = InterlockedCompareExchange(&p->rate, 0, 0);
 
-    if (codec == PB_CODEC_AAC) {
+    if (codec == PB_CODEC_MP4) {
+        long long total = p->sc ? ScTotalBytes((StreamCache*)p->sc) : s.fileSize;
+        int wait;
+        /* 长度未知（刚开播，Content-Length 还没到）：等一小会儿，MP4 必须知道总长才能解 box */
+        for (wait = 0; total <= 0 && wait < 200 && !p->stop; wait++) {
+            Sleep(50);
+            if (p->sc) total = ScTotalBytes((StreamCache*)p->sc);
+        }
+        if (total > 0) {
+            sess = PumpMp4(p, &s, &ws, stereo, frame, total);
+        } else if (!p->stop) {
+            PbEmit(p, PB_EV_ERROR, PB_ERR_OPEN, 0);
+        }
+    } else if (codec == PB_CODEC_AAC) {
         NeAACDecConfigurationPtr cfg;
         unsigned long sr = 0;
         unsigned char chs = 0;
