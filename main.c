@@ -10270,11 +10270,11 @@ static void HttpServeHome(SOCKET s)
         "http://localhost:%u/</a></div></div>",
         uLocal ? uLocal : "", g_httpPort, g_httpPort);
 
-    /* 手机出声：音频流播放器 */
+    /* 手机出声：自动拉流预缓冲，但不自动播放；出声由用户点播放器按钮触发 */
     catf(pg, cap, &pos,
         "<div class=\"box\"><div class=\"lab\">%s</div>"
         "<div id=\"t\">-</div>"
-        "<audio id=\"a\" controls></audio></div>",
+        "<audio id=\"a\" src=\"/audio\" controls preload=\"auto\"></audio></div>",
         uSpk ? uSpk : "");
 
     /* 遥控电脑：进度条（可拖动定位）+ 上下曲/播放暂停/停止/±15 秒 + 音量 */
@@ -10363,8 +10363,7 @@ static void HttpServeHome(SOCKET s)
         "VL.oninput=function(){vlDrag=true;};"
         "VL.onchange=function(){cmd('vol','v',VL.value);vlDrag=false;};"
         "function epPicked(){userPicked=true;loadEps(PL.value);}"
-        "function reloadAudio(){A.src='/audio?t='+Date.now();A.load();"
-        "var p=A.play();if(p&&p.catch)p.catch(function(){});}"
+        "function reloadAudio(){A.src='/audio?t='+Date.now();A.load();}"
         "function customShut(){var v=parseInt(document.getElementById('sm').value,10);"
         "if(v>0)cmd('shut','m',v);}"
         "function loadPods(cb){"
@@ -10413,7 +10412,7 @@ static void HttpServeHome(SOCKET s)
         "if('mediaSession' in navigator){"
         "navigator.mediaSession.metadata=new MediaMetadata({title:s.title||'LiteTune',artist:'LiteTune'});"
         "navigator.mediaSession.playbackState=s.playing?'playing':'paused';}"
-        "if(s.title&&s.title!==lastT){lastT=s.title;if(wn){wn=0;reloadAudio();}loadEps(curEpPod<0?s.pod:curEpPod);}"
+        "if(s.title&&s.title!==lastT){lastT=s.title;wn=10;reloadAudio();loadEps(curEpPod<0?s.pod:curEpPod);}"
         "if(wn&&A.error){if(--wn>0)reloadAudio();}"
         "}catch(e){}};f.send();}"
         "if('mediaSession' in navigator){try{"
