@@ -1458,6 +1458,7 @@ enum {
     TR_PHONE_ON, TR_PHONE_OFF, TR_PHONE_FW,
     TR_SPEED_SET,
     TR_TIP_CACHE, TR_BATCH_PROGRESS_FMT, TR_BATCH_DONE_FMT, TR_BATCH_NOSEL, TR_BATCH_RUNNING,
+    TR_TIP_SUBON,
     TR_BATCH_DONE_CAP, TR_BATCH_CANCELLED, TR_BATCH_STOPPING,
     TR_LOADING_PROG,
     TR_FEED_FAIL_TITLE, TR_FEED_FAIL_SUB, TR_STALE_SUB,
@@ -1600,6 +1601,7 @@ static const wchar_t *tr(int id)
         L"只显示已缓存",
         L"批量缓存 %d/%d…", L"批量缓存完成（成功 %d/%d 集）",
         L"请先选择要缓存的剧集（Ctrl+点击）", L"批量缓存进行中",
+        L"外挂字幕窗开关",
         L"批量缓存完成（成功 %d/%d 集，超上限部分未缓存）",
         L"已取消批量下载", L"正在停止批量下载…",
         L"正在加载订阅 %d/%d ...",
@@ -1782,6 +1784,7 @@ static const wchar_t *tr(int id)
         L"Show cached only",
         L"Batch caching %d/%d...", L"Batch cache done (%d/%d ok)",
         L"Select episodes first (Ctrl+click)", L"Batch cache in progress",
+        L"Subtitle window on/off",
         L"Batch cache done (%d/%d ok, rest over limit skipped)",
         L"Batch cache cancelled", L"Stopping batch cache…",
         L"Loading feeds %d/%d ...",
@@ -1924,6 +1927,8 @@ static long long PlayerGet100ns(int wantDur);   /* 前置声明，SaveConfig 保
 static void UpdateThumbbarPlayPause(void);      /* 前置声明，播放/暂停状态切换时更新任务栏缩略图按钮 */
 static void ApplySpeed(void);                   /* 前置声明，播放开始时恢复倍速 */
 static void ShowSpeedMenu(void);                /* 前置声明，倍速按钮弹出档位列表 */
+static void UpdateTipText(HWND btn, const wchar_t *text);   /* 前置声明，倍速提示要带当前倍率 */
+static const wchar_t *SpeedTipText(void);                   /* 前置声明，同上 */
 
 /* ---- 主题配色（夜间模式） ---- */
 static COLORREF ThWinBg(void)   { return g_darkMode ? RGB(32,32,36)   : GetSysColor(COLOR_BTNFACE); }
@@ -9982,6 +9987,17 @@ static void SpeedText(wchar_t *out, int outMax)
     SpeedTextV(g_speed, out, outMax);
 }
 
+/* 倍速按钮提示：把当前倍率填进「倍速 %s」。
+ * tooltip 控件只存指针，必须用静态缓冲；改倍率时重新调一次即可 */
+static const wchar_t *SpeedTipText(void)
+{
+    static wchar_t buf[64];
+    wchar_t t[16];
+    SpeedText(t, 16);
+    swprintf(buf, 64, tr(TR_TIP_SPEED), t);
+    return buf;
+}
+
 /* 设置倍速：桌面档位菜单与手机遥控共用；夹紧 50..300、应用到引擎、
  * 刷新按钮，并把带值的提示写到状态行 */
 static void SetSpeed(int v)
@@ -9992,6 +10008,7 @@ static void SetSpeed(int v)
     g_speed = v;
     ApplySpeed();
     if (g_btnSpeed) InvalidateRect(g_btnSpeed, NULL, TRUE);
+    UpdateTipText(g_btnSpeed, SpeedTipText());
     SpeedText(t, 16);
     swprintf(buf, 64, tr(TR_SPEED_SET), t);
     SetStatusTemp(buf);
@@ -18344,6 +18361,8 @@ static void ApplyLanguage(void)
     UpdateTipText(g_btnFavOnly,  tr(TR_FAV_ONLY_TIP));
     UpdateTipText(g_editFilter,  tr(TR_TIP_FILTER));
     UpdateTipText(g_btnPhone,    tr(TR_TIP_PHONE));
+    UpdateTipText(g_btnSpeed,    SpeedTipText());
+    UpdateTipText(g_btnSubOn,    tr(TR_TIP_SUBON));
     UpdateThumbbarLanguage();
     UpdateWindowTitle();
 
@@ -20830,11 +20849,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             AddButtonTip(g_btnAdd,    tr(TR_TIP_ADD));
             AddButtonTip(g_btnPlayMode, PlayModeTipText());
             AddButtonTip(g_btnDir,    tr(TR_TIP_SETTINGS));
-            AddButtonTip(g_btnSpeed,  tr(TR_TIP_SPEED));
+            AddButtonTip(g_btnSpeed,  SpeedTipText());
             AddButtonTip(g_btnCache,   tr(TR_TIP_CACHE));
             AddButtonTip(g_editFilter, tr(TR_TIP_FILTER));
             AddButtonTip(g_btnFavOnly, tr(TR_FAV_ONLY_TIP));
             AddButtonTip(g_btnPhone,  tr(TR_TIP_PHONE));
+            AddButtonTip(g_btnSubOn,  tr(TR_TIP_SUBON));
         }
         /* 标题栏按钮 tooltip：追踪式，内容随悬停按钮变化 */
         {
@@ -25588,19 +25608,37 @@ static int PumpSession(PbPlayer *p)
                 if (p->sc) {
                     StreamCache *sc = (StreamCache*)p->sc;
                     long long bytes = ScTotalBytes(sc);
+                    long long dur = p->durMs;
                     /* 边下边播：按“总字节 × 进度”估算目标字节，从该处用 Range
                      * 重新拉流并对齐帧头重建解码器。既能跳到还未缓冲的位置，
                      * 也不用让 dr_mp3 从头线性解码（那会静默很久）。
                      * 映射按 CBR 线性估算，VBR 会有一点偏差。 */
-                    if (codec == PB_CODEC_MP3 && p->durMs > 0 && bytes > 0) {
-                        byte = (long long)bytes * ms / p->durMs;
+                    /* 开播时 durMs 先用的是 RSS 给的时长，常和文件实际对不上
+                     * （源站裁剪/加广告后元数据没更新）。差了就是几倍的关系：
+                     * 字节落点偏 → 声音实际位置偏，而基准仍按目标 ms 记，
+                     * 于是边下边播时字幕比声音跑得快（拖到已缓冲处又正常）。
+                     * 有文件内的 Xing/Info 就以文件为准，顺手修正总时长。 */
+                    if (dur > 0) {
+                        int dm = ScProbeDuration(sc);
+                        if (dm > 0 && (dur > dm + 2000 || dur < dm - 2000)) {
+                            dur = dm;
+                            PbSetDurMs(p, dm);
+                        }
+                    }
+                    if (codec == PB_CODEC_MP3 && dur > 0 && bytes > 0) {
+                        /* 片头的 ID3v2（常带封面）不是音频：线性映射必须只按
+                         * 音频字节算，否则落点整体偏前 id3×8/码率 秒（约几秒），
+                         * 声音比基准早，字幕就抢跑。 */
+                        long long id3 = ScId3End(sc, &p->stop);
+                        if (id3 < 0 || id3 > bytes / 2) id3 = 0;
+                        byte = (long long)(bytes - id3) * ms / dur + id3;
                         if (byte < 0) byte = 0;
                         if (byte >= bytes) byte = bytes - 1;
                         done = StreamSeekRebuild(p, &s, &dec, byte);
                     }
                     /* 兜底：总帧数只能靠扫全文件得到，用已知时长换算 */
-                    if (!done && p->durMs > 0)
-                        total = (ma_uint64)((long long)p->durMs * p->srcRate / 1000);
+                    if (!done && dur > 0)
+                        total = (ma_uint64)(dur * p->srcRate / 1000);
                 } else {
                     ma_decoder_get_length_in_pcm_frames(&dec, &total);
                 }
