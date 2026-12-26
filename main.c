@@ -529,7 +529,7 @@ static int      g_cacheDays = 30;   /* 自动清理天数：0=关（配置 cache
 static int      g_autoRefreshMin = 60; /* 自动刷新间隔（分钟）：0=关（配置 autorefresh，默认 60） */
 static int      g_traySound = 1;    /* 托盘新剧集提示音：1=开（配置 traysound，默认 1） */
 static int      g_radioBufMs = 5000; /* 电台环形缓冲容量毫秒（配置 radiobuf，默认 5000） */
-static int      g_prebufPct = 40;   /* 预缓冲占容量百分比（配置 prebufpct，默认 40 = 2 秒） */
+static int      g_prebufPct = 75;   /* 预缓冲占容量百分比（配置 prebufpct，默认 75 = 3.75 秒） */
 static int      g_reconnectDelayMs = 2000; /* 断线重连延迟（配置 recondelay，默认 2000） */
 static int      g_reconnectMax = 3; /* 重连次数：-1=关 0=无限 >0=次数（配置 reconmax，默认 3） */
 static int      g_bufMs = 0;        /* 电台当前缓冲余量（毫秒），100ms 定时器刷新 */
@@ -2415,7 +2415,9 @@ static LRESULT CALLBACK TipSubProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
             SetBkMode(hdc, TRANSPARENT);
             HFONT old = (HFONT)SelectObject(hdc, g_font ? g_font : GetStockObject(DEFAULT_GUI_FONT));
             RECT trc = rc;
-            trc.left += 6; trc.right -= 6; trc.top += 4; trc.bottom -= 4;
+            /* 只做左右留白：上下再内缩会把 g/q/p 这类下伸部的字裁掉
+             * （系统已按字体算好窗口高度，垂直方向不需要再让位） */
+            trc.left += 6; trc.right -= 6;
             DrawTextW(hdc, txt, -1, &trc, DT_LEFT | DT_WORDBREAK);
             SelectObject(hdc, old);
         }
@@ -7924,7 +7926,7 @@ static void LoadConfig(void)
     g_autoRefreshMin = 60;
     g_traySound = 1;
     g_radioBufMs = RADIO_BUF_DEFAULT_MS;
-    g_prebufPct = 40;
+    g_prebufPct = 75;
     g_reconnectDelayMs = 2000;
     g_reconnectMax = 3;
     g_lbToken[0] = 0;
@@ -8057,7 +8059,7 @@ static char *BuildConfigText(DWORD *lenOut)
         SbAddf(&sb, "autorefresh=%d\n", g_autoRefreshMin);
     if (!g_traySound) SbAddf(&sb, "traysound=0\n");   /* 默认开，仅关时记录 */
     if (g_radioBufMs != RADIO_BUF_DEFAULT_MS) SbAddf(&sb, "radiobuf=%d\n", g_radioBufMs);
-    if (g_prebufPct != 40) SbAddf(&sb, "prebufpct=%d\n", g_prebufPct);
+    if (g_prebufPct != 75) SbAddf(&sb, "prebufpct=%d\n", g_prebufPct);
     if (g_reconnectDelayMs != 2000) SbAddf(&sb, "recondelay=%d\n", g_reconnectDelayMs);
     if (g_reconnectMax != 3) SbAddf(&sb, "reconmax=%d\n", g_reconnectMax);
     if (g_lbToken[0]) {
