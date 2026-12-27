@@ -1,27 +1,21 @@
 #!/usr/bin/env python3
-"""Refresh the LiteTune promo page and chart.
+"""Refresh the LiteTune promo page from live download counts.
 
-Fetches live download counts from GitHub Releases and SourceForge, then rewrites
-only the DATA block inside litetune.html plus the whole litetune-downloads.svg.
-Nothing else in the page is touched, so you never edit markup by hand.
+Rewrites the DATA block inside index.html and regenerates litetune-downloads.svg.
+Nothing else in the page is touched.
 
-    python update_litetune.py            # refresh both
-    python update_litetune.py --offline  # rebuild from the cache only
+    python "update_litetune(更新统计数据).py"            # GitHub live, SourceForge if reachable
+    python "update_litetune(更新统计数据).py" --offline  # skip SourceForge, reuse the cache
 
-Notes
-  * GitHub: open JSON API, no token needed (60 requests/hour per IP).
-    Set GITHUB_TOKEN to lift the limit.
-  * SourceForge: sits behind Cloudflare and answers 403 to non-browser clients.
-    When that happens the script keeps the previous SourceForge numbers from
-    litetune-sf-cache.json and tells you so; GitHub numbers still update.
+SourceForge sits behind Cloudflare and answers 403 to scripts, so in practice its
+numbers come from litetune-sf-cache.json. GitHub always updates (60 requests/hour
+per IP; set GITHUB_TOKEN to lift the limit).
 """
 
-import base64
 import json
 import os
 import re
 import sys
-import urllib.parse
 import urllib.request
 from datetime import date, datetime
 
@@ -31,7 +25,6 @@ SVG = os.path.join(HERE, "litetune-downloads.svg")
 CACHE = os.path.join(HERE, "litetune-sf-cache.json")
 
 REPO = "EARTH-CODE-42/LiteTune"
-# where the files land in the repo when you pass --publish
 SF = "litetune"
 SF_START = "2026-10-18"          # SourceForge only has data from project registration
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -47,52 +40,48 @@ def get(url, timeout=25):
         return json.loads(r.read().decode("utf-8"))
 
 
-def norm(tag):
-    return re.sub(r"^v", "", tag.strip())
-
-
-def github_releases():
+def releases():
     """[{v, published(date), gh}] oldest first."""
     raw = get("https://api.github.com/repos/%s/releases?per_page=100" % REPO)
     out = []
     for rel in raw:
         if rel.get("draft"):
             continue
-        total = sum(a.get("download_count", 0) for a in rel.get("assets", []))
-        published = (rel.get("published_at") or "")[:10]
         out.append({
-            "v": norm(rel["tag_name"]),
-            "published": published,
-            "gh": total,
+            "v": re.sub(r"^v", "", rel["tag_name"].strip()),
+            "published": (rel.get("published_at") or "")[:10],
+            "gh": sum(a.get("download_count", 0) for a in rel.get("assets", [])),
         })
     out.sort(key=lambda r: r["published"])
     return out
 
 
-def sourceforge():
-    """Live SourceForge stats, or None when Cloudflare refuses."""
+def sourceforge(versions):
+    """Live SourceForge stats for the given versions, or None when blocked."""
     today = date.today().isoformat()
+
+    def url(version):
+        return ("https://sourceforge.net/projects/%s/files/%sstats/json"
+                "?start_date=%s&end_date=%s&period=daily"
+                % (SF, version + "/" if version else "", SF_START, today))
+
     try:
-        agg = get("https://sourceforge.net/projects/%s/files/stats/json"
-                  "?start_date=%s&end_date=%s&period=daily" % (SF, SF_START, today))
+        agg = get(url(""))
     except Exception as exc:                       # noqa: BLE001 - any failure means "blocked"
         print("  SourceForge blocked (%s) - falling back to cache" % type(exc).__name__)
         return None
 
-    versions = {}
-    for v in ("1.0", "1.1", "1.2", "1.2.1", "1.3", "1.4", "1.4.1",
-              "1.5", "1.6.0", "1.7.0", "1.8.0", "1.9.0", "2.0.0"):
+    per = {}
+    for v in versions:
         try:
-            j = get("https://sourceforge.net/projects/%s/files/%s/stats/json"
-                    "?start_date=%s&end_date=%s&period=daily" % (SF, v, SF_START, today))
-            versions[v] = j.get("total", 0)
-        except Exception:
-            print("  per-version stats for %s unavailable" % v)
+            per[v] = get(url(v)).get("total", 0)
+        except Exception:                          # new release may not exist there yet
+            print("  no per-version stats for %s" % v)
     return {
         "fetched": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "start_date": SF_START,
         "end_date": today,
-        "versions": versions,
+        "versions": per,
         "oses": dict((k, v) for k, v in agg.get("oses", [])),
         "countries": agg.get("countries", []),
         "daily": [[d, n] for d, n in agg.get("downloads", [])],
@@ -103,28 +92,21 @@ def fmt_day(iso):
     return datetime.strptime(iso[:10], "%Y-%m-%d").strftime("%d %b").lstrip("0")
 
 
-def build(sf):
-    releases = github_releases()
-    rows = []
-    for r in releases:
-        rows.append({
-            "v": r["v"],
-            "d": fmt_day(r["published"]) if r["published"] else "",
-            "gh": r["gh"],
-            "sf": int(sf["versions"].get(r["v"], 0)),
-        })
+def build(rels, sf):
+    per = sf.get("versions") or {}
+    rows = [{"v": r["v"], "d": fmt_day(r["published"]) if r["published"] else "",
+             "gh": r["gh"], "sf": int(per.get(r["v"], 0))} for r in rels]
 
     daily = sf.get("daily") or []
     busiest = max(daily, key=lambda x: x[1]) if daily else ["", 0]
     oses = sf.get("oses") or {}
-    win = oses.get("Windows", 0)
     total_os = sum(oses.values()) or 1
 
     return {
         "asOf": date.today().strftime("%d %b %Y").replace(" 0", " "),
         "versions": rows,
         "busiestDay": {"day": fmt_day(busiest[0]) if busiest[0] else "", "n": busiest[1]},
-        "windowsShare": round(win / total_os * 100),
+        "windowsShare": round(oses.get("Windows", 0) / total_os * 100),
         "countries": sf.get("countries", []),
     }
 
@@ -148,12 +130,12 @@ def write_html(data):
             countries,
         )
     )
-    block = ("/* ==== DATA-START ==== (rewritten by update_litetune.py, everything else is untouched) */\n"
+    block = ("/* ==== DATA-START ==== (rewritten by update_litetune, everything else is untouched) */\n"
              + body + "\n"
              "/* ==== DATA-END ==== */")
     new, n = re.subn(r"/\* ==== DATA-START ====.*?/\* ==== DATA-END ==== \*/", lambda m: block, src, flags=re.S)
     if n != 1:
-        sys.exit("DATA block not found in litetune.html - aborting, file untouched")
+        sys.exit("DATA block not found in index.html - aborting, file untouched")
     open(HTML, "w", encoding="utf-8", newline="\n").write(new)
 
 
@@ -170,8 +152,7 @@ def write_svg(data):
     top = -(-max_v // 20) * 20
     band = pw / len(rows)
     bw = min(34, band * 0.56)
-    GH, SF = "#58a6ff", "#ff7a45"
-    INK, MUT, DIM, GRID = "#e6edf3", "#9198a1", "#6e7681", "#30363d"
+    GH, SF_, INK, MUT, DIM, GRID = "#58a6ff", "#ff7a45", "#e6edf3", "#9198a1", "#6e7681", "#30363d"
 
     def y(v):
         return mt + ph - (v / top) * ph
@@ -193,7 +174,7 @@ def write_svg(data):
              % (W - mr - 120, GH, W - mr - 106, MUT))
     s.append('<rect x="%d" y="18" width="9" height="9" rx="2" fill="%s"/>'
              '<text x="%d" y="26" fill="%s" font-size="11" font-family="ui-monospace,Consolas,monospace">SF</text>'
-             % (W - mr - 56, SF, W - mr - 42, MUT))
+             % (W - mr - 56, SF_, W - mr - 42, MUT))
 
     for i in range(5):
         t = top / 4 * i
@@ -209,7 +190,7 @@ def write_svg(data):
         h_gh = (r["gh"] / top) * ph
         tot = r["gh"] + r["sf"]
         s.append('<g><title>%s — %d total (%d GitHub, %d SourceForge)</title>' % (r["v"], tot, r["gh"], r["sf"]))
-        s.append('<rect x="%s" y="%s" width="%s" height="%s" fill="%s" rx="2"/>' % (n(x0), n(base - h_sf), n(bw), n(h_sf), SF))
+        s.append('<rect x="%s" y="%s" width="%s" height="%s" fill="%s" rx="2"/>' % (n(x0), n(base - h_sf), n(bw), n(h_sf), SF_))
         s.append('<rect x="%s" y="%s" width="%s" height="%s" fill="%s" rx="2"/>'
                  % (n(x0), n(base - h_sf - h_gh), n(bw), n(max(h_gh, 1.5)), GH))
         s.append('<text x="%s" y="%s" fill="%s" font-size="11.5" text-anchor="middle" '
@@ -227,59 +208,21 @@ def write_svg(data):
     open(SVG, "w", encoding="utf-8", newline="\n").write("\n".join(s))
 
 
-def api(method, path, payload=None):
-    token = os.environ.get("GITHUB_TOKEN")
-    if not token:
-        sys.exit("set GITHUB_TOKEN (a token with contents:write on %s) to publish" % REPO)
-    req = urllib.request.Request(
-        "https://api.github.com" + path,
-        data=json.dumps(payload).encode() if payload is not None else None,
-        method=method,
-        headers={
-            "Authorization": "Bearer " + token,
-            "Accept": "application/vnd.github+json",
-            "User-Agent": UA,
-            "Content-Type": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=40) as r:
-        body = r.read().decode() or "{}"
-        return json.loads(body)
-
-
-def publish():
-    branch = os.environ.get("GITHUB_BRANCH", "main")
-    for local, remote in PUBLISH:
-        path = "/repos/%s/contents/%s" % (REPO, urllib.parse.quote(remote))
-        sha = None
-        try:
-            sha = api("GET", path + "?ref=" + branch).get("sha")
-        except Exception:                          # not there yet -> first push creates it
-            pass
-        payload = {
-            "message": "docs: refresh download stats (%s)" % date.today().isoformat(),
-            "content": base64.b64encode(open(local, "rb").read()).decode(),
-            "branch": branch,
-        }
-        if sha:
-            payload["sha"] = sha
-        res = api("PUT", path, payload)
-        print("  published %s -> %s (%s)" % (os.path.basename(local), remote,
-                                             (res.get("commit") or {}).get("sha", "")[:7]))
-
-
 def main():
-    offline = "--offline" in sys.argv
-    print("SourceForge ...")
-    sf = None if offline else sourceforge()
+    print("GitHub ...")
+    rels = releases()
+
+    sf = None
+    if "--offline" not in sys.argv:
+        print("SourceForge ...")
+        sf = sourceforge([r["v"] for r in rels])
     if sf is None:
         sf = json.load(open(CACHE, encoding="utf-8"))
         print("  using cache from %s" % sf.get("fetched", "?"))
     else:
         json.dump(sf, open(CACHE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
-    print("GitHub ...")
-    data = build(sf)
+    data = build(rels, sf)
     write_html(data)
     write_svg(data)
 
@@ -287,11 +230,7 @@ def main():
     gh = sum(r["gh"] for r in rows)
     s = sum(r["sf"] for r in rows)
     print("  %d versions · GitHub %d + SourceForge %d = %d total" % (len(rows), gh, s, gh + s))
-    print("  wrote litetune.html and litetune-downloads.svg (%s)" % data["asOf"])
-
-    if "--publish" in sys.argv:
-        print("Publishing ...")
-        publish()
+    print("  wrote index.html and litetune-downloads.svg (%s)" % data["asOf"])
 
 
 if __name__ == "__main__":

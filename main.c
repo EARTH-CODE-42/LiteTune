@@ -1497,7 +1497,7 @@ enum {
     TR_PH_CHAPTERS, TR_PH_SUBS,
     TR_CLN_TITLE, TR_CLN_SCOPE_ORPHAN, TR_CLN_SCOPE_CUR, TR_CLN_SCOPE_ALL,
     TR_CLN_T_AUDIO, TR_CLN_T_SUB, TR_CLN_T_CHAP, TR_CLN_T_COVER, TR_CLN_T_META,
-    TR_CLN_T_RADIO, TR_CLN_STAT_FMT, TR_CLN_NONE,
+    TR_CLN_T_REC, TR_CLN_STAT_FMT, TR_CLN_NONE,
     TR_CLN_DEL_FW, TR_CLN_FACTORY,
     TR_CLN_FW_ASK, TR_CLN_FW_OK, TR_CLN_FW_NOOP,
     TR_CLN_FACTORY_ASK,
@@ -1530,8 +1530,8 @@ enum {
     TR_OPML_IMPORT_TAB_FMT, TR_OPML_EXPORT_GROUP, TR_OPML_UNGROUPED,
     TR_CTX_COPY_RADIO_URL,
     TR_NO_FEEDS_DESC,
-    TR_CTX_OPEN_CACHE_DIR, TR_CTX_CLEAN_REC, TR_REC_DEL_ASK_FMT,
-    TR_REC_CLEAN_ASK_FMT, TR_REC_DEL_DONE_FMT,
+    TR_CTX_CLEAN_REC, TR_REC_DEL_ASK_FMT, TR_REC_DEL_DONE_FMT,
+    TR_CTX_COPY_CACHE_LINK,
     TR_N
 };
 
@@ -1630,7 +1630,7 @@ static const wchar_t *tr(int id)
         L"配置已切换为内嵌", L"配置已切换为外挂 feeds.ini",
         L"切换配置存储方式失败（exe 被占用或只读？）",
         L"刷新播客", L"删除播客", L"删除缓存文件",
-        L"清空全部缓存", L"打开缓存文件夹", L"下载", L"删除缓存",
+        L"清理下载剧集", L"打开缓存文件夹", L"下载", L"删除缓存",
         L"已加入刷新队列，稍后自动开始",
         L"复制剧集链接", L"复制 Feed URL",
         L"添加订阅...",
@@ -1660,7 +1660,7 @@ static const wchar_t *tr(int id)
         L"清理缓存与程序痕迹...", L"已删除 %d 个无用缓存文件",
         L"（本集没有章节信息）", L"（本集没有字幕）",
         L"清理缓存与痕迹", L"失效的播客（已删除订阅）", L"现有播客的缓存", L"全部缓存文件",
-        L"音频", L"字幕", L"章节", L"封面", L"订阅信息", L"电台历史",
+        L"播客音频", L"字幕", L"章节", L"封面", L"订阅信息", L"电台录音",
         L"将删除 %d 个文件，共 %d.%d MB", L"没有可清理的文件",
         L"删除防火墙规则", L"恢复出厂设置并退出",
         L"确定删除 LiteTune Phone 入站防火墙规则吗？\r\n删除后手机遥控将无法连接电脑，需要时会再次询问添加。",
@@ -1707,11 +1707,10 @@ static const wchar_t *tr(int id)
         L"未分类",
         L"复制电台地址",
         L"还没有订阅，右键空白处添加播客",
-        L"打开缓存目录",
         L"清理录制电台...",
         L"删除这条录音？\r\n\r\n%s",
-        L"删除全部 %d 条录音？此操作不可恢复。",
         L"已删除 %d 条录音",
+        L"复制缓存链接",
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1824,7 +1823,7 @@ static const wchar_t *tr(int id)
         L"Configuration is now external (feeds.ini)",
         L"Failed to change config storage (exe in use or read-only?)",
         L"Refresh podcast", L"Delete podcast", L"Delete cached files",
-        L"Clear all cache", L"Open cache folder", L"Download", L"Delete cache",
+        L"Clean downloaded episodes", L"Open cache folder", L"Download", L"Delete cache",
         L"Added to refresh queue",
         L"Copy episode URL", L"Copy feed URL",
         L"Add subscription...",
@@ -1857,7 +1856,7 @@ static const wchar_t *tr(int id)
         L"Clean cache & traces...", L"Removed %d unused cache file(s)",
         L"(No chapters for this episode)", L"(No subtitles for this episode)",
         L"Clean cache & traces", L"Invalid podcasts (unsubscribed)", L"Cache of current podcasts", L"All cache files",
-        L"Audio", L"Subtitles", L"Chapters", L"Covers", L"Feed info", L"Radio history",
+        L"Podcast audio", L"Subtitles", L"Chapters", L"Covers", L"Feed info", L"Radio recordings",
         L"Will remove %d file(s), %d.%d MB", L"Nothing to clean",
         L"Delete firewall rule", L"Factory reset & exit",
         L"Delete the LiteTune Phone inbound firewall rule?\r\nThe phone remote won't connect afterwards; it can be re-added when needed.",
@@ -1910,11 +1909,10 @@ static const wchar_t *tr(int id)
         L"Uncategorized",
         L"Copy stream URL",
         L"No subscriptions yet. Right-click the empty area to add a podcast",
-        L"Open cache directory",
         L"Clear recordings...",
         L"Delete this recording?\r\n\r\n%s",
-        L"Delete all %d recordings? This cannot be undone.",
-        L"Deleted %d recording(s)"
+        L"Deleted %d recording(s)",
+        L"Copy cached file path"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -5170,12 +5168,6 @@ static void AppendRadioHistFile(int ri)
 }
 
 /* 从缓存目录删除 radio_hist.txt（清理缓存时调用） */
-static void DeleteRadioHistFile(void)
-{
-    wchar_t path[MAX_PATH];
-    RadioHistFile(path, MAX_PATH);
-    DeleteFileW(path);
-}
 
 /* ================= ListenBrainz =================
  * 免费、无需注册应用：用户在自己账号设置里生成 User Token，程序只保存该 Token。
@@ -6458,7 +6450,7 @@ static int HashBelongsToPod(unsigned int h)
 #define CL_CHAP       4
 #define CL_COVER      8
 #define CL_META      16
-#define CL_RADIO_HIST 32
+#define CL_REC       32   /* 电台录音（radio_rec\） */
 #define CL_ALL       63   /* 所有已知类型：1|2|4|8|16|32 */
 
 typedef struct { const wchar_t *ext; int type; } ClExt;
@@ -6552,19 +6544,31 @@ static void CacheCleanRun(int scope, int types, int doDelete,
         }
     }
     free(keep);
-    /* radio hist 是单个固定文件名，不走 kClExts 循环；scope 对它没意义 */
-    if (types & CL_RADIO_HIST) {
-        wchar_t rp[MAX_PATH];
-        RadioHistFile(rp, MAX_PATH);
-        if (GetFileAttributesW(rp) != INVALID_FILE_ATTRIBUTES) {
-            if (doDelete) DeleteRadioHistFile();
-            else {
-                LARGE_INTEGER sz;
-                if (GetFileSizeEx(CreateFileW(rp, 0, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                                              0, NULL), &sz)) {
-                    files++; bytes += (unsigned long long)sz.QuadPart;
+    /* 电台录音：独立目录 radio_rec\，播客维度的 scope 对它没意义 */
+    if (types & CL_REC) {
+        wchar_t base[MAX_PATH], pat[MAX_PATH];
+        WIN32_FIND_DATAW fd;
+        HANDLE h;
+        swprintf(base, MAX_PATH, L"%sradio_rec\\", dir);
+        swprintf(pat, MAX_PATH, L"%s*", base);
+        h = FindFirstFileW(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                wchar_t fp[MAX_PATH];
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                swprintf(fp, MAX_PATH, L"%s%s", base, fd.cFileName);
+                if (g_nowPath[0] && wcscmp(fp, g_nowPath) == 0) continue;   /* 正在播放 */
+                if (doDelete) {
+                    if (DeleteFileW(fp)) {   /* 失败（被占用等）不计入 */
+                        files++;
+                        bytes += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                    }
+                } else {
+                    files++;
+                    bytes += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
                 }
-            }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
         }
     }
     *pFiles = files;
@@ -13359,15 +13363,6 @@ static void DeleteEpisodeCache(int pod, int ep)
     else InvalidateRect(g_listEp, NULL, TRUE);
 }
 
-/* 用资源管理器打开缓存目录 */
-static void OpenCacheFolder(void)
-{
-    wchar_t dir[MAX_PATH];
-    CacheDir(dir, MAX_PATH);
-    EnsureCacheDir();
-    ShellExecuteW(NULL, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
-}
-
 /* 打开缓存目录下的子目录（podcasts\ / radio_rec\），没有就先建 */
 static void OpenCacheSubFolder(const wchar_t *sub)
 {
@@ -13386,18 +13381,6 @@ static int DeleteRecordingFile(int i)
     if (g_playState != 0 && g_nowPath[0] && wcscmp(g_nowPath, g_recs[i].path) == 0)
         PlayerStop();
     return DeleteFileW(g_recs[i].path) ? 1 : 0;
-}
-
-/* 删掉全部录音，返回实际删除条数 */
-static int DeleteAllRecordings(void)
-{
-    int i, n = 0;
-    for (i = 0; i < g_recCount; i++) {
-        if (g_playState != 0 && g_nowPath[0] && wcscmp(g_nowPath, g_recs[i].path) == 0)
-            PlayerStop();
-        if (DeleteFileW(g_recs[i].path)) n++;
-    }
-    return n;
 }
 
 /* 清理后刷新缓存视图 */
@@ -13422,6 +13405,13 @@ static void AfterCacheClean(void)
         }
     } else {
         InvalidateRect(g_listPod, NULL, TRUE);
+    }
+    /* 电台页：录音可能刚被清掉，重扫列表 */
+    if (g_activeTab == 1) {
+        ScanRadioRecs();
+        if (g_radioSel == g_radioCount && g_recCount == 0)
+            g_radioSel = (g_radioCount > 0) ? 0 : -1;   /* 录音清空：回到台列表 */
+        FillRadioList();
     }
 }
 
@@ -13471,7 +13461,7 @@ static void ClDrawItem(const DRAWITEMSTRUCT *di)
         (di->CtlID >= CL_CHK_BASE && di->CtlID < CL_CHK_BASE + 6)) {
         int radio = (di->CtlID < CL_CHK_BASE);
         int idx = radio ? (int)di->CtlID - CL_RADIO_BASE : (int)di->CtlID - CL_CHK_BASE;
-        static const int bt[6] = { CL_AUDIO, CL_SUB, CL_CHAP, CL_COVER, CL_META, CL_RADIO_HIST };
+        static const int bt[6] = { CL_AUDIO, CL_SUB, CL_CHAP, CL_COVER, CL_META, CL_REC };
         int on = radio ? (g_clScope == idx) : ((g_clTypes & bt[idx]) != 0);
         HPEN pen, op;
         HBRUSH br, ob;
@@ -13545,7 +13535,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE: {
         static const int radios[3] = { TR_CLN_SCOPE_ORPHAN, TR_CLN_SCOPE_CUR, TR_CLN_SCOPE_ALL };
-        static const int chks[6] = { TR_CLN_T_AUDIO, TR_CLN_T_SUB, TR_CLN_T_CHAP, TR_CLN_T_COVER, TR_CLN_T_META, TR_CLN_T_RADIO };
+        static const int chks[6] = { TR_CLN_T_AUDIO, TR_CLN_T_SUB, TR_CLN_T_CHAP, TR_CLN_T_COVER, TR_CLN_T_META, TR_CLN_T_REC };
         int i;
         for (i = 0; i < 3; i++)
             CreateWindowExW(0, L"BUTTON", tr(radios[i]),
@@ -13587,7 +13577,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, NULL, TRUE);
             ClRefreshStats(hwnd);
         } else if (id >= CL_CHK_BASE && id < CL_CHK_BASE + 6) {
-            static const int bt[6] = { CL_AUDIO, CL_SUB, CL_CHAP, CL_COVER, CL_META, CL_RADIO_HIST };
+            static const int bt[6] = { CL_AUDIO, CL_SUB, CL_CHAP, CL_COVER, CL_META, CL_REC };
             g_clTypes ^= bt[id - CL_CHK_BASE];
             InvalidateRect(hwnd, NULL, TRUE);
             ClRefreshStats(hwnd);
@@ -21913,22 +21903,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 m = CreatePopupMenu();
                 MenuAdd(m, 0, 210, tr(TR_CTX_CLEAN_REC));
                 MenuAdd(m, 0, 211, tr(TR_CTX_OPEN_FOLDER));
-                MenuAdd(m, 0, 212, tr(TR_CTX_OPEN_CACHE_DIR));
                 cmd = PopupMenu(m, hwnd, pt);
                 DestroyMenu(m);
                 if (cmd == 210) {
-                    wchar_t t[160];
-                    swprintf(t, 160, tr(TR_REC_CLEAN_ASK_FMT), g_recCount);
-                    if (MessageBoxTh(hwnd, t, L"LiteTune", MB_YESNO | MB_ICONWARNING) == IDYES) {
-                        int n = DeleteAllRecordings();
-                        g_recSel = -1;
-                        g_radioSel = (g_radioCount > 0) ? 0 : -1;
-                        FillRadioList();
-                        swprintf(t, 160, tr(TR_REC_DEL_DONE_FMT), n);
-                        SetStatusTemp(t);
-                    }
-                } else if (cmd == 211) OpenCacheSubFolder(L"radio_rec");
-                else if (cmd == 212) OpenCacheFolder();
+                    /* 与播客「已缓存」对齐：打开清理界面并只勾选电台录音 */
+                    ShowCleanCacheDialog(2, CL_REC);
+                } else if (cmd == 211) {
+                    OpenCacheSubFolder(L"radio_rec");
+                }
                 break;
             }
             if (item < 0 || item >= g_radioCount) break;
@@ -22140,7 +22122,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     int cacheN = g_cachePod.epCount;
                     MenuAdd(m, cacheN ? 0 : MF_GRAYED, 4, tr(TR_CTX_DEL_ALL_CACHE));
                     MenuAdd(m, 0, 5, tr(TR_CTX_OPEN_FOLDER));
-                    MenuAdd(m, 0, 11, tr(TR_CTX_OPEN_CACHE_DIR));
                 }
             }
             cmd = PopupMenu(m, hwnd, pt);
@@ -22229,7 +22210,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             } else {
                 if (cmd == 4) ShowCleanCacheDialog(2, CL_AUDIO | CL_SUB | CL_CHAP);
                 else if (cmd == 5) OpenCacheSubFolder(L"podcasts");
-                else if (cmd == 11) OpenCacheFolder();
             }
             }
         } else if (src == g_listEp) {
@@ -22259,6 +22239,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     MenuAdd(m, 0, 220,
                             (playing && g_playState == 1) ? tr(TR_TB_PAUSE) : tr(TR_TB_PLAY));
                     MenuAddSep(m);
+                    MenuAdd(m, 0, 223, tr(TR_CTX_COPY_CACHE_LINK));
+                    MenuAddSep(m);
                     MenuAdd(m, 0, 221, tr(TR_CTX_DEL_EP_CACHE));
                     MenuAdd(m, 0, 222, tr(TR_CTX_REVEAL));
                     cmd = PopupMenu(m, hwnd, pt);
@@ -22284,6 +22266,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         }
                     } else if (cmd == 222) {
                         RevealInExplorer(g_recs[ri].path);
+                    } else if (cmd == 223) {
+                        CopyToClipboardW(g_recs[ri].path);
                     }
                 }
                 break;
@@ -24843,6 +24827,21 @@ static int AacFrame(PbSrc *s, AacBuf *a, unsigned char *out, int cap)
     }
 }
 
+/* 新建 FAAD2 解码器（16 位输出，隐式 SBR 不降采样） */
+static NeAACDecHandle AacOpenDec(void)
+{
+    NeAACDecHandle h = NeAACDecOpen();
+    NeAACDecConfigurationPtr cfg;
+    if (!h) return NULL;
+    cfg = NeAACDecGetCurrentConfiguration(h);
+    if (cfg) {
+        cfg->outputFormat = FAAD_FMT_16BIT;
+        cfg->dontUpSampleImplicitSBR = 0;
+        NeAACDecSetConfiguration(h, cfg);
+    }
+    return h;
+}
+
 /* ================= 一次性播放会话 ================= */
 static void SetFormatInfo(PbPlayer *p, int rate, int ch, int kbps, const wchar_t *codec)
 {
@@ -25786,19 +25785,11 @@ static int PumpHls(PbPlayer *p, PbSrc *s, Wsola *ws, short *stereo,
     memset(&ts, 0, sizeof(ts));
     memset(&es, 0, sizeof(es));
     lst = (HlsList*)malloc(sizeof(*lst));
-    aac = NeAACDecOpen();
+    aac = AacOpenDec();
     if (!lst || !aac) {
         if (aac) NeAACDecClose(aac);
         free(lst);
         return SESS_FATAL;
-    }
-    {
-        NeAACDecConfigurationPtr cfg = NeAACDecGetCurrentConfiguration(aac);
-        if (cfg) {
-            cfg->outputFormat = FAAD_FMT_16BIT;
-            cfg->dontUpSampleImplicitSBR = 0;
-            NeAACDecSetConfiguration(aac, cfg);
-        }
     }
     wcsncpy(base, p->url, HLS_URL_MAX - 1);
     base[HLS_URL_MAX - 1] = 0;
@@ -26054,21 +26045,17 @@ static int PumpSession(PbPlayer *p)
     } else if (codec == PB_CODEC_HLS) {
         sess = PumpHls(p, &s, &ws, stereo, frame);
     } else if (codec == PB_CODEC_AAC) {
-        NeAACDecConfigurationPtr cfg;
         unsigned long sr = 0;
         unsigned char chs = 0;
         long consumed;
         int fl, i;
+        int aacRate = 0, aacSamples = 0, aacFBytes = 0;
+        long long aacDurMs = 0;
+        int aacLocal = 0;
 
         ab = (AacBuf*)calloc(1, sizeof(*ab));
-        aac = NeAACDecOpen();
+        aac = AacOpenDec();
         if (!ab || !aac) goto cleanup;
-        cfg = NeAACDecGetCurrentConfiguration(aac);
-        if (cfg) {
-            cfg->outputFormat = FAAD_FMT_16BIT;
-            cfg->dontUpSampleImplicitSBR = 0;
-            NeAACDecSetConfiguration(aac, cfg);
-        }
 
         /* 先读到第一帧，完成初始化并拿到真实采样率 */
         fl = AacFrame(&s, ab, frame, PB_FRAME_CAP);
@@ -26095,17 +26082,19 @@ static int PumpSession(PbPlayer *p)
                 void *outp;
                 unsigned char *buf;
                 unsigned long blen;
-                int fr, rate, ch;
+                int fr, rate, ch, fbytes;
 
                 if (p->stop) break;
                 if (i == 0) {
                     buf = frame + consumed;
                     blen = (unsigned long)firstLen;
+                    fbytes = fl;
                 } else {
                     int fl2 = AacFrame(&s, ab, frame, PB_FRAME_CAP);
                     if (fl2 <= 0) break;
                     buf = frame;
                     blen = (unsigned long)fl2;
+                    fbytes = fl2;
                 }
                 if (blen == 0) continue;
                 memset(&fi, 0, sizeof(fi));
@@ -26115,6 +26104,11 @@ static int PumpSession(PbPlayer *p)
                 fr = (int)(fi.samples / fi.channels);
                 rate = (int)(fi.samplerate ? fi.samplerate : sr);
                 ch = (int)fi.channels;
+                if (!gotOne) {
+                    aacRate = rate;
+                    aacSamples = fr;
+                    aacFBytes = fbytes;
+                }
                 ToStereo((const short*)outp, fr, ch, stereo);
                 if (!DeviceEnsure(p, rate)) {
                     PbEmit(p, PB_EV_ERROR, PB_ERR_DEVICE, 0);
@@ -26133,7 +26127,22 @@ static int PumpSession(PbPlayer *p)
                 }
                 goto cleanup;
             }
-            PbEmit(p, PB_EV_OPENED, 0, 0);
+            /* 本地 ADTS（电台录音）：按首帧码率线性估算总时长，进度条才能拖 */
+            if (!p->isRadio && !p->sc && s.isFile && s.hFile &&
+                aacRate > 0 && aacSamples > 0 && aacFBytes > 0) {
+                long long bytes = s.fileSize - s.contentBase;
+                if (bytes > 0) {
+                    long long ms = bytes * (long long)aacSamples * 1000 /
+                                   ((long long)aacFBytes * aacRate);
+                    if (ms > 0 && ms < 0x7FFFFFFF) {
+                        aacDurMs = ms;
+                        aacLocal = 1;
+                        InterlockedExchange(&p->durMs, (LONG)ms);
+                        InterlockedExchange(&p->canSeek, 1);
+                    }
+                }
+            }
+            PbEmit(p, PB_EV_OPENED, aacDurMs, 0);
         }
 
         {
@@ -26145,6 +26154,68 @@ static int PumpSession(PbPlayer *p)
                 int fl2;
 
                 if (p->stop) { sess = SESS_FATAL; break; }
+
+                /* 倍速变化：把已播内容折算进 seek 基准，进度不跳变 */
+                {
+                    LONG r = InterlockedCompareExchange(&p->rate, 0, 0);
+                    if (r != p->curRate) {
+                        LONG64 played = InterlockedCompareExchange64(&p->playedFrames, 0, 0);
+                        p->seekBaseFrames = p->seekBaseFrames + played * p->curRate / 100;
+                        InterlockedExchange64(&p->playedFrames, 0);
+                        p->curRate = r;
+                    }
+                }
+
+                /* 本地 ADTS 定位：按总字节 × 进度估算字节位置，找帧头后重建解码器 */
+                if (InterlockedExchange(&p->seekReq, 0)) {
+                    LONG gen = InterlockedCompareExchange(&p->seekGen, 0, 0);
+                    long long ms = (long long)InterlockedCompareExchange(&p->seekMs, 0, 0);
+                    long long total = s.fileSize - s.contentBase;
+                    long long byte = 0;
+                    int ok = 1;
+                    if (aacLocal && aacDurMs > 0 && total > 0) {
+                        byte = total * ms / aacDurMs;
+                        if (byte < 0) byte = 0;
+                        if (byte >= total) byte = total - 1;
+                        if (!SrcSeekAbs(&s, s.contentBase + byte)) ok = 0;
+                        if (ok) {
+                            int fl3;
+                            ab->len = 0;
+                            NeAACDecClose(aac);
+                            aac = AacOpenDec();
+                            fl3 = aac ? AacFrame(&s, ab, frame, PB_FRAME_CAP) : -1;
+                            if (fl3 > 0) {
+                                unsigned long sr2 = 0;
+                                unsigned char chs2 = 0;
+                                ok = NeAACDecInit(aac, frame, (unsigned long)fl3, &sr2, &chs2) >= 0;
+                            } else {
+                                ok = 0;
+                            }
+                        }
+                        if (InterlockedCompareExchange(&p->seekGen, 0, 0) != gen)
+                            continue;          /* 期间又来了新目标，重来 */
+                        if (!ok) {
+                            if (p->stop) { sess = SESS_FATAL; break; }
+                            if (byte + 8192 >= total) {   /* 拖到末尾：按播完处理 */
+                                sess = SESS_END;
+                                break;
+                            }
+                            PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                            sess = SESS_FATAL;
+                            break;
+                        }
+                        ClearRing(p);
+                        WsolaReset(&ws, ms * (long long)p->srcRate / 1000);
+                        p->seekBaseFrames = ms * (long long)p->srcRate / 1000;
+                        InterlockedExchange64(&p->playedFrames, 0);
+                        InterlockedExchange(&p->posMs, (LONG)ms);
+                        InterlockedExchange(&p->eof, 0);
+                        InterlockedExchange(&p->ready, 0);
+                        InterlockedExchange(&p->lastBufPct, -1);
+                        errCount = 0;
+                    }
+                    continue;                  /* 跳过的这一帧丢掉，不影响出声 */
+                }
                 if (p->paused && !p->isRadio) { Sleep(20); continue; }
 
                 fl2 = AacFrame(&s, ab, frame, PB_FRAME_CAP);

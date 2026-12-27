@@ -11,7 +11,8 @@
 
 - **M4A 播客**：支持常见 MP4/M4A 容器中的 AAC / HE-AAC，包含边下边播、定位与本地缓存播放；HTTP 301/302/307 重定向可正常跟随。已用喜马拉雅 `https://www.ximalaya.com/album/128487033.xml` 实测。
 - **HLS 电台**：支持 `.m3u8` 播放列表（MPEG-TS 封装的 AAC / HE-AAC），直播列表播完自动重拉、从上次的分片接着放，不再“放不了”。已用 `https://ngcdn002.cnr.cn/live/gsgljtgb/index.m3u8` 实测；AES-128 加密与 fMP4 分片暂不支持（会明确提示格式不支持）。
-- **电台录音**：录音列表（「已录制电台」）右键现在与播客「已缓存」对齐——「清理录制电台...」「打开缓存文件夹」（直接进 `radio_rec`）「打开缓存目录」；单条录音右键可播放/暂停、删除录音、打开文件位置。播客「已缓存」的「打开缓存文件夹」也改为直接进 `podcasts`，看整个缓存根目录用「打开缓存目录」。
+- **电台录音**：录音列表（「已录制电台」）右键与播客「已缓存」对齐——「清理录制电台...」直接打开清理界面并只勾选「电台录音」、「打开缓存文件夹」进 `radio_rec`；单条录音右键可播放/暂停、复制缓存链接、删除录音、打开文件位置；本地 ADTS 录音现在**支持拖动进度条**（按首帧码率估算总时长，定位后重建解码器）。
+- **清理缓存与痕迹**：新增「电台录音」勾选项，原「音频」改名为「播客音频」，去掉「电台历史」（占空间极小，不再单独清理）。
 - **边下边播字幕同步**：定位时不再把片头 ID3v2（常含封面）计入音频字节映射，修复字幕比声音提前数秒的问题。
 - **手机 Phone speaker**：打开网页会自动拉流并预缓冲，但只有用户点击播放按钮才出声；桌面换集后会重连新音频流。
 - **手机网页**：修复剧集列表偶尔为空、Radio Stations 长列表不能滚动等问题。
@@ -39,7 +40,8 @@ A maintenance release for 2.0, adding M4A podcasts and HLS radio, and fixing str
 
 - **M4A podcasts**: plays common MP4/M4A files containing AAC or HE-AAC, including streaming, seeking and cached playback; HTTP redirects are followed. Verified with `https://www.ximalaya.com/album/128487033.xml`.
 - **HLS radio**: plays `.m3u8` playlists (AAC / HE-AAC in MPEG-TS); the live playlist is reloaded and playback resumes after the last played segment. Verified with `https://ngcdn002.cnr.cn/live/gsgljtgb/index.m3u8`. AES-128 encrypted and fMP4 segments are not supported yet (reported as an unsupported format).
-- **Radio recordings**: the "Recorded stations" row now has the same context menu as the podcast "Cached" row — "Clear recordings...", "Open cache folder" (goes straight to `radio_rec`) and "Open cache directory"; a single recording can be played, deleted or revealed in Explorer. For podcasts, "Open cache folder" now opens `podcasts` directly; use "Open cache directory" for the cache root.
+- **Radio recordings**: the "Recorded stations" row now has the same context menu as the podcast "Cached" row — "Clear recordings..." opens the cleanup dialog with only "Radio recordings" checked, and "Open cache folder" goes straight to `radio_rec`; a single recording can be played, copied as a path, deleted or revealed in Explorer, and local ADTS recordings can now be **seeked** (duration estimated from the first frame's bitrate, decoder rebuilt after seeking).
+- **Clear cache and traces**: adds a "Radio recordings" option, renames "Audio" to "Podcast audio" and drops "Radio history" (it takes almost no space).
 - **Streaming subtitle sync**: leading ID3v2 data (often cover art) is no longer counted as audio when mapping a seek position to a byte offset, fixing subtitles running several seconds ahead.
 - **Phone speaker**: the web page connects and buffers automatically, but audio starts only after the user presses Play; switching episodes reconnects the stream.
 - **Phone web UI**: fixes an occasionally empty episode list and scrolling in long Radio Stations lists.
