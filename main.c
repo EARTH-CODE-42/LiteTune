@@ -1630,7 +1630,7 @@ static const wchar_t *tr(int id)
         L"配置已切换为内嵌", L"配置已切换为外挂 feeds.ini",
         L"切换配置存储方式失败（exe 被占用或只读？）",
         L"刷新播客", L"删除播客", L"删除缓存文件",
-        L"清理下载剧集", L"打开缓存文件夹", L"下载", L"删除缓存",
+        L"清理下载剧集...", L"打开缓存文件夹", L"下载", L"删除缓存",
         L"已加入刷新队列，稍后自动开始",
         L"复制剧集链接", L"复制 Feed URL",
         L"添加订阅...",
@@ -1823,7 +1823,7 @@ static const wchar_t *tr(int id)
         L"Configuration is now external (feeds.ini)",
         L"Failed to change config storage (exe in use or read-only?)",
         L"Refresh podcast", L"Delete podcast", L"Delete cached files",
-        L"Clean downloaded episodes", L"Open cache folder", L"Download", L"Delete cache",
+        L"Clean downloaded episodes...", L"Open cache folder", L"Download", L"Delete cache",
         L"Added to refresh queue",
         L"Copy episode URL", L"Copy feed URL",
         L"Add subscription...",
@@ -6450,8 +6450,8 @@ static int HashBelongsToPod(unsigned int h)
 #define CL_CHAP       4
 #define CL_COVER      8
 #define CL_META      16
-#define CL_REC       32   /* 电台录音（radio_rec\） */
-#define CL_ALL       63   /* 所有已知类型：1|2|4|8|16|32 */
+#define CL_REC       32   /* 电台录音（radio_rec\）：用户内容，默认不勾选 */
+#define CL_ALL       31   /* 默认清理集合：只含可重新生成的内容（1|2|4|8|16） */
 
 typedef struct { const wchar_t *ext; int type; } ClExt;
 static const ClExt kClExts[] = {
@@ -13568,6 +13568,7 @@ static LRESULT CALLBACK CleanDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             while (c) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); c = GetWindow(c, GW_HWNDNEXT); }
         }
         ClRefreshStats(hwnd);
+        ApplyDarkTitlebar(hwnd, g_darkMode);
         return 0;
     }
     case WM_COMMAND: {

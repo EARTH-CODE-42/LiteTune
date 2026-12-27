@@ -24,6 +24,8 @@
 ![resume](https://img.shields.io/badge/Playback-resume-blueviolet)
 ![remote](https://img.shields.io/badge/Control-phone%20web-red)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/EARTH-CODE-42/win32-podcast)
+
+**项目主页：** [earth-code-42.github.io/LiteTune](https://earth-code-42.github.io/LiteTune/) —— 下载、更新日志与下载量统计。
 [![LiteTune on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-dark.svg)](https://alternativeto.net/software/litetune/about/?utm_source=badge&utm_medium=referral)
 [![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&style=for-the-badge&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
 [![Thaiware](https://img.shields.io/badge/Thaiware-listed-blue?style=for-the-badge)](https://www.thaiware.com/software/9748/)

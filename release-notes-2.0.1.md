@@ -17,7 +17,7 @@
 - **手机 Phone speaker**：打开网页会自动拉流并预缓冲，但只有用户点击播放按钮才出声；桌面换集后会重连新音频流。
 - **手机网页**：修复剧集列表偶尔为空、Radio Stations 长列表不能滚动等问题。
 - **界面提示**：外挂字幕开关增加 tooltip；倍速 tooltip 显示当前倍率并随语言切换更新；修复 tooltip 中 `g/q/p/y` 下伸部被裁切。
-- **其他**：修复首次启动右侧提示偶发空白；默认预缓冲比例由 40% 调为 75%；空列表提示与播客页统一为「还没有××，右键空白处添加××」句式。
+- **其他**：修复首次启动右侧提示偶发空白；默认预缓冲比例由 40% 调为 75%；空列表提示与播客页统一为「还没有××，右键空白处添加××」句式；「清理缓存与痕迹」窗口的标题栏在暗色模式下改为深色；清理界面默认只勾选可安全重新生成的内容（不勾「电台录音」）。
 
 ## 兼容与升级
 
@@ -46,7 +46,7 @@ A maintenance release for 2.0, adding M4A podcasts and HLS radio, and fixing str
 - **Phone speaker**: the web page connects and buffers automatically, but audio starts only after the user presses Play; switching episodes reconnects the stream.
 - **Phone web UI**: fixes an occasionally empty episode list and scrolling in long Radio Stations lists.
 - **UI hints**: adds a tooltip for the subtitle-window toggle, shows the current rate in the speed tooltip, updates it after language changes, and prevents clipped descenders in tooltip text.
-- **Other**: fixes an occasionally blank first-run description pane, changes the default prebuffer level from 40% to 75%, and makes the empty-list hints read consistently ("No … yet. Right-click the empty area to add …").
+- **Other**: fixes an occasionally blank first-run description pane, changes the default prebuffer level from 40% to 75%, makes the empty-list hints read consistently ("No … yet. Right-click the empty area to add …"), gives the cleanup window a dark title bar in dark mode, and only pre-checks safely regenerable content there (radio recordings stay unchecked).
 
 ## Compatibility and upgrading
 

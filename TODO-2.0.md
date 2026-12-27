@@ -7,7 +7,7 @@
 ## 当前状态（2026-12-27，2.0.1 发版准备）
 
 - `main.c` 单文件，`-Wall -Wextra` 零警告；2.0.1 最终 exe 为 1,012,224 字节，
-  SHA256：`475FB05A5AA853F2A3CDB1D9EF1F97D9578C1B106EA47F13706D065DE40E1F4A`。
+  SHA256：`E8C61081FB29983184EF44CEFCC672A83870779E22AB4C1A02C61BF31FFFCC16`。
 - 版本号、中英 README、`release-notes-2.0.1.md` 已同步；`winget/2.0.1.0/`
   三份清单已准备（InstallerSha256 已更新），`winget validate --manifest winget/2.0.1.0` 通过。
 - 已确认修复：喜马拉雅 M4A、HLS（m3u8）电台、手机网页自动拉流但不自动播放、
@@ -17,6 +17,28 @@
   （10 秒分片、48 kHz 立体声 AAC、TS 内 ADTS）；AES-128 与 fMP4 分片仍不支持。
 - **代码完成不等于验证完成**：下列 2.0 / 2.1 改动已写代码并通过编译，但真实网络与实机冒烟尚未闭环。
 - MFPlay 已退出播放路径，仅 `ProbeAudio` 仍用 MF 探测元数据；当前没有“MFPlay 兼容模式”开关。
+- 官网已上线：https://earth-code-42.github.io/LiteTune/ （源码在 `docs/`）。
+
+## 发版流程（每次发版照此走；默认用户自己发布）
+
+1. **版本号 10 处**（细则见 `.trae/rules/release-hygiene.md`）：main.c 关于框中英 2 处、
+   WinHTTP UA 2 处；resource.rc 的 FILEVERSION/PRODUCTVERSION 2 处 + 两语系字符串 4 处；
+   改完重新 `windres` 生成 `resource32.o`。
+2. **零警告构建**（命令见 README 顶部），记下 exe 字节数与 SHA256。
+3. **文案同步**：中英 README（徽章版本、首段、格式列表、官网链接）、
+   `release-notes-x.y.z.md`、本文件「当前状态」。
+4. **GitHub Release**：commit → 打 tag `vX.Y.Z` → 上传 `LiteTune.exe` →
+   发布说明用 release-notes 内容。
+5. **SourceForge**：`-Version x.y.0` 指定目录，上传同一个 exe；换资产先删后传。
+   代理失效时 git 加 `-c http.proxy=`；无 `gh`，用 REST API + `git credential`。
+6. **官网统计**：`python "docs/update_litetune(更新统计数据).py"`（SourceForge 返回 403 时
+   加 `--offline` 用缓存）→ 提交 `docs/index.html`、`docs/litetune-downloads.svg`、
+   `docs/litetune-sf-cache.json`；顺手核对页面里 winget 说明的版本口径。
+7. **winget 同步**：`winget/X.Y.Z.0/` 三份清单（`InstallerSha256` 用第 2 步的值、
+   `LicenseUrl` 锁到该版本 tag）→ `winget validate --manifest winget/X.Y.Z.0` →
+   提 PR 到 `microsoft/winget-pkgs`（字段与 review 经验见 `.trae/rules/winget-checklist.md`）。
+8. **收尾**：删本地 release-notes（历史以 GitHub Releases 为准），确认无临时文件残留。
+
 
 ### 已实现的 2.0 / 2.1 代码基线
 
