@@ -23648,10 +23648,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCmdS
 #define PB_MP3_CHUNK       2048   /* 每次解码请求的帧数 */
 #define PB_FRAME_CAP       8192   /* 单个 ADTS 帧上限 */
 #define PB_SRC_RAW         65536  /* HTTP/文件原始读缓冲 */
+#define HLS_URL_MAX        1024   /* HLS 播放列表/分片地址上限 */
+#define HLS_SEG_MAX        64     /* 单个播放列表里的分片上限 */
+#define HLS_TEXT_MAX       (512 * 1024)
 
 /* ================= 内部类型 ================= */
 enum { PB_CODEC_MP3 = 0, PB_CODEC_AAC, PB_CODEC_OGG, PB_CODEC_FLAC, PB_CODEC_WAV,
-       PB_CODEC_MP4, PB_CODEC_OTHER };
+       PB_CODEC_MP4, PB_CODEC_HLS, PB_CODEC_OTHER };
 enum { SESS_END = 0, SESS_RETRY = 1, SESS_FATAL = 2 };
 
 struct PbPlayer {
@@ -23683,6 +23686,7 @@ struct PbPlayer {
     volatile LONG canSeek;       /* 本地且解码器支持随机定位 */
     int       isRadio;
     wchar_t  *url;
+    wchar_t   hlsLast[HLS_URL_MAX];  /* HLS：已播分片地址，重连时从它之后接着播 */
     void     *sc;                 /* StreamCache*：边下边播会话（本地“增长文件”） */
     int       prebufMs;
     int       ringMs;              /* 电台环形容量毫秒，0 = 默认 */
@@ -24588,6 +24592,8 @@ static int DetectCodec(PbSrc *s)
     if (!SkipId3(s)) return -1;
     n = SrcPeek(s, h, 10);
     if (n < 2) return -1;
+    /* HLS：电台常给的 m3u8 播放列表（正文就是文本） */
+    if (n >= 7 && memcmp(h, "#EXTM3U", 7) == 0) return PB_CODEC_HLS;
     if (h[0] == 0xFF && (h[1] & 0xF6) == 0xF0) return PB_CODEC_AAC;
     if (h[0] == 'O' && h[1] == 'g' && h[2] == 'g' && h[3] == 'S') return PB_CODEC_OGG;
     if (h[0] == 0xFF && (h[1] & 0xE0) == 0xE0) return PB_CODEC_MP3;
@@ -25341,6 +25347,523 @@ done:
     return sess;
 }
 
+/* ================= 最小 HLS（m3u8）支持 =================
+ * 电台常见的 HLS 是「媒体播放列表 + MPEG-TS 分片」，TS 里装 ADTS AAC。
+ * 这里只做能出声的最小集：master 列表取第一个码流；分片整段拉进内存，
+ * 自解 TS（PAT→PMT→音频 PID→PES 重组）后按 ADTS 切帧交给 FAAD2。
+ * 直播列表播完就重拉，从上次播过的分片之后接着放；AES-128 加密与 fMP4
+ * 分片不支持（报“格式不支持”而不是无声卡住）。 */
+typedef struct { unsigned char *buf; int len, cap; } EsBuf;   /* 重组成形的 ES 字节 */
+typedef struct { wchar_t url[HLS_URL_MAX]; } HlsSeg;
+typedef struct { HlsSeg seg[HLS_SEG_MAX]; int n; int live; } HlsList;
+typedef struct {
+    int pmtPid;                  /* PAT 里指到的 PMT PID */
+    int audioPid;
+    int havePmt;                 /* 已从 PMT 找到 ADTS AAC 音轨 */
+    unsigned char carry[188];    /* 跨分片的残包 */
+    int carryLen;
+} TsCtx;
+
+/* 把相对地址按 base 补成绝对地址；失败返回 0 */
+static int UrlResolve(const wchar_t *base, const wchar_t *rel, wchar_t *out, int cap)
+{
+    URL_COMPONENTS uc;
+    wchar_t *o = out;
+    int left = cap, k, plen, last = -1, i;
+
+    if (!rel || !rel[0] || !base || !base[0] || cap <= 0) return 0;
+    if (!_wcsnicmp(rel, L"http://", 7) || !_wcsnicmp(rel, L"https://", 8)) {
+        k = (int)wcslen(rel);
+        if (k >= cap) return 0;
+        memcpy(out, rel, (size_t)(k + 1) * sizeof(wchar_t));
+        return 1;
+    }
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(base, 0, 0, &uc)) return 0;
+
+    k = (int)uc.dwSchemeLength;
+    if (k <= 0 || k >= left - 1) return 0;
+    memcpy(o, uc.lpszScheme, (size_t)k * sizeof(wchar_t));
+    o += k; left -= k;
+
+    if (rel[0] == L'/' && rel[1] == L'/') {   /* 协议相对：//host/path */
+        *o++ = L':'; left--;
+    } else {
+        if (left < 4) return 0;
+        *o++ = L':'; *o++ = L'/'; *o++ = L'/'; left -= 3;
+        k = (int)uc.dwHostNameLength;
+        if (k <= 0 || k >= left) return 0;
+        memcpy(o, uc.lpszHostName, (size_t)k * sizeof(wchar_t));
+        o += k; left -= k;
+        if (rel[0] != L'/') {                 /* 普通相对路径：补上 base 的目录 */
+            plen = (int)uc.dwUrlPathLength;
+            for (i = 0; i < plen; i++)
+                if (uc.lpszUrlPath[i] == L'/') last = i;
+            k = last + 1;
+            if (k >= left) return 0;
+            if (k > 0) {
+                memcpy(o, uc.lpszUrlPath, (size_t)k * sizeof(wchar_t));
+                o += k; left -= k;
+            }
+        }
+    }
+    k = (int)wcslen(rel);
+    if (k >= left) return 0;
+    memcpy(o, rel, (size_t)(k + 1) * sizeof(wchar_t));
+    return 1;
+}
+
+/* 解析播放列表文本。返回 1 成功；2 = master（seg[0] 是码流地址）；-1 失败；
+ * -2 加密或格式不支持 */
+static int HlsParse(const char *txt, const wchar_t *base, HlsList *out)
+{
+    const char *q = txt;
+    int variant = 0;
+
+    out->n = 0;
+    out->live = 1;
+    while (*q) {
+        char line[2048];
+        const char *e = q;
+        int len;
+
+        while (*e && *e != '\n') e++;
+        len = (int)(e - q);
+        if (len > (int)sizeof(line) - 1) len = (int)sizeof(line) - 1;
+        memcpy(line, q, (size_t)len);
+        line[len] = 0;
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' ||
+                           line[len - 1] == '\t'))
+            line[--len] = 0;
+        q = *e ? e + 1 : e;
+
+        if (!line[0]) continue;
+        if (line[0] == '#') {
+            if (strstr(line, "#EXT-X-ENDLIST")) out->live = 0;
+            else if (strstr(line, "#EXT-X-KEY") && !strstr(line, "METHOD=NONE")) return -2;
+            else if (strncmp(line, "#EXT-X-STREAM-INF", 17) == 0) variant = 1;
+            continue;
+        }
+        if (out->n >= HLS_SEG_MAX) break;
+        {
+            wchar_t *rel = U8ToW(line);
+            int ok = rel && UrlResolve(base, rel, out->seg[out->n].url, HLS_URL_MAX);
+            free(rel);
+            if (!ok) return -1;
+            out->n++;
+        }
+        if (variant) return 2;
+    }
+    return out->n > 0 ? 1 : -1;
+}
+
+/* 读出已打开连接里的整个播放列表正文（几百字节到几 KB） */
+static char* HlsReadText(PbSrc *s, DWORD *outLen)
+{
+    int cap = 8192, len = 0;
+    char *buf = (char*)malloc((size_t)cap);
+    if (!buf) return NULL;
+    for (;;) {
+        int r;
+        if (len + 4096 >= cap) {
+            char *nb;
+            if (cap >= HLS_TEXT_MAX) break;
+            nb = (char*)realloc(buf, (size_t)cap * 2);
+            if (!nb) { free(buf); return NULL; }
+            buf = nb; cap *= 2;
+        }
+        r = SrcRead(s, buf + len, cap - len - 1);
+        if (r < 0) { free(buf); return NULL; }
+        if (r == 0) break;
+        len += r;
+    }
+    buf[len] = 0;
+    *outLen = (DWORD)len;
+    return buf;
+}
+
+/* ES 追加：返回 1 成功，0 内存不足 */
+static int EsAppend(EsBuf *e, const unsigned char *d, int n)
+{
+    if (n <= 0) return 1;
+    if (e->len + n > e->cap) {
+        int cap = e->cap ? e->cap : (256 * 1024);
+        unsigned char *nb;
+        while (cap < e->len + n) cap *= 2;
+        nb = (unsigned char*)realloc(e->buf, (size_t)cap);
+        if (!nb) return 0;
+        e->buf = nb;
+        e->cap = cap;
+    }
+    memcpy(e->buf + e->len, d, (size_t)n);
+    e->len += n;
+    return 1;
+}
+
+/* 从内存 ES 切一个 ADTS 帧；返回帧字节数，0 = 数据不够，-1 = 无同步 */
+static int EsAdtsFrame(EsBuf *e, unsigned char *out, int cap)
+{
+    for (;;) {
+        int i = 0, len;
+        while (i + 1 < e->len && !(e->buf[i] == 0xFF && (e->buf[i + 1] & 0xF6) == 0xF0)) i++;
+        if (i + 1 >= e->len) {
+            /* 末尾可能是下一帧头的前半截：留下最后一个 0xFF */
+            if (e->len > 0 && e->buf[e->len - 1] == 0xFF) {
+                e->buf[0] = 0xFF;
+                e->len = 1;
+            } else {
+                e->len = 0;
+            }
+            return 0;
+        }
+        if (i > 0) {
+            memmove(e->buf, e->buf + i, (size_t)(e->len - i));
+            e->len -= i;
+        }
+        if (e->len < 7) return 0;
+        len = ((e->buf[3] & 3) << 11) | (e->buf[4] << 3) | ((e->buf[5] & 0xE0) >> 5);
+        if (len < 7 || len > cap) {
+            memmove(e->buf, e->buf + 1, (size_t)(e->len - 1));
+            e->len--;
+            continue;
+        }
+        if (e->len < len) return 0;
+        memcpy(out, e->buf, (size_t)len);
+        memmove(e->buf, e->buf + len, (size_t)(e->len - len));
+        e->len -= len;
+        return len;
+    }
+}
+
+/* 单个 TS 包：PAT 找 PMT，PMT 找 ADTS AAC 的 PID，音轨 PES 负载进 ES。
+ * 返回 1 正常，0 内存不足 */
+static int TsPacket(TsCtx *t, const unsigned char *pkt, EsBuf *es, int *unsup)
+{
+    int pid = ((pkt[1] & 0x1F) << 8) | pkt[2];
+    int pusi = (pkt[1] & 0x40) != 0;
+    int afc = (pkt[3] >> 4) & 3;
+    int off = 4, plen;
+    const unsigned char *pl;
+
+    if (afc & 2) {                 /* 自适应字段：长度字节 + 内容 */
+        if (off >= 188) return 1;
+        off += 1 + pkt[4];
+    }
+    if (!(afc & 1) || off >= 188) return 1;
+    pl = pkt + off;
+    plen = 188 - off;
+
+    if (pid == 0 && pusi) {                       /* PAT */
+        int ptr = pl[0], avail = plen - 1 - ptr, slen, p, end;
+        const unsigned char *sec;
+        if (avail < 12) return 1;
+        sec = pl + 1 + ptr;
+        if (sec[0] != 0x00) return 1;              /* table_id: PAS */
+        slen = ((sec[1] & 0x0F) << 8) | sec[2];
+        end = 3 + slen - 4;                        /* 去掉 CRC */
+        if (end > avail) end = avail;
+        for (p = 8; p + 4 <= end; p += 4) {
+            int prog = (sec[p] << 8) | sec[p + 1];
+            if (prog != 0) {
+                t->pmtPid = ((sec[p + 2] & 0x1F) << 8) | sec[p + 3];
+                break;
+            }
+        }
+        return 1;
+    }
+    if (t->pmtPid > 0 && pid == t->pmtPid && pusi) {   /* PMT */
+        int ptr = pl[0], avail = plen - 1 - ptr, slen, p, end, piLen, found = 0;
+        const unsigned char *sec;
+        if (avail < 12) return 1;
+        sec = pl + 1 + ptr;
+        if (sec[0] != 0x02) return 1;              /* table_id: TS_program_map */
+        slen = ((sec[1] & 0x0F) << 8) | sec[2];
+        end = 3 + slen - 4;
+        if (end > avail) end = avail;
+        piLen = ((sec[10] & 0x0F) << 8) | sec[11];
+        p = 12 + piLen;
+        while (p + 5 <= end) {
+            int type = sec[p];
+            int epid = ((sec[p + 1] & 0x1F) << 8) | sec[p + 2];
+            int esLen = ((sec[p + 3] & 0x0F) << 8) | sec[p + 4];
+            if (type == 0x0F) {                    /* ISO/IEC 13818-7 ADTS AAC */
+                t->audioPid = epid;
+                found = 1;
+                break;
+            }
+            if (type == 0x03 || type == 0x04 || type == 0x11 || type == 0x81)
+                *unsup = type;                     /* MP1/MP2 / LATM / AC-3：本引擎不解 */
+            p += 5 + esLen;
+        }
+        if (found) t->havePmt = 1;
+        return 1;
+    }
+    if (t->havePmt && pid == t->audioPid) {        /* 音轨 PES */
+        if (pusi) {
+            int hlen;
+            if (plen < 9 || pl[0] || pl[1] || pl[2] != 1) return 1;
+            hlen = pl[8];
+            if (9 + hlen > plen) return 1;
+            return EsAppend(es, pl + 9 + hlen, plen - 9 - hlen);
+        }
+        return EsAppend(es, pl, plen);
+    }
+    return 1;
+}
+
+/* 送一个 TS 分片；返回 1 正常，-1 内存不足 */
+static int TsFeed(TsCtx *t, const unsigned char *d, int n, EsBuf *es, int *unsup)
+{
+    int off = 0;
+    unsigned char pkt[188];
+
+    if (t->carryLen > 0) {                        /* 接上上个分片尾部 */
+        int need = 188 - t->carryLen;
+        if (n < need) {
+            memcpy(t->carry + t->carryLen, d, (size_t)n);
+            t->carryLen += n;
+            return 1;
+        }
+        memcpy(t->carry + t->carryLen, d, (size_t)need);
+        if (t->carry[0] == 0x47 && !TsPacket(t, t->carry, es, unsup)) return -1;
+        t->carryLen = 0;
+        off = need;
+    }
+    while (off + 188 <= n) {
+        if (d[off] != 0x47) { off++; continue; }  /* 丢同步：逐字节找回 */
+        memcpy(pkt, d + off, 188);
+        if (!TsPacket(t, pkt, es, unsup)) return -1;
+        off += 188;
+    }
+    t->carryLen = n - off;
+    if (t->carryLen > 0) memcpy(t->carry, d + off, (size_t)t->carryLen);
+    return 1;
+}
+
+/* HLS 播放：逐分片拉取解码。列表播完（直播）就重拉播放列表续播 */
+static int PumpHls(PbPlayer *p, PbSrc *s, Wsola *ws, short *stereo,
+                   unsigned char *frame)
+{
+    NeAACDecHandle aac;
+    HlsList *lst;
+    TsCtx ts;
+    EsBuf es;
+    wchar_t base[HLS_URL_MAX];
+    int sess = SESS_RETRY;
+    int opened = 0, inited = 0, errs = 0, rateNow = 0, firstText = 1;
+    int pendOff = 0, pendLen = 0;
+
+    memset(&ts, 0, sizeof(ts));
+    memset(&es, 0, sizeof(es));
+    lst = (HlsList*)malloc(sizeof(*lst));
+    aac = NeAACDecOpen();
+    if (!lst || !aac) {
+        if (aac) NeAACDecClose(aac);
+        free(lst);
+        return SESS_FATAL;
+    }
+    {
+        NeAACDecConfigurationPtr cfg = NeAACDecGetCurrentConfiguration(aac);
+        if (cfg) {
+            cfg->outputFormat = FAAD_FMT_16BIT;
+            cfg->dontUpSampleImplicitSBR = 0;
+            NeAACDecSetConfiguration(aac, cfg);
+        }
+    }
+    wcsncpy(base, p->url, HLS_URL_MAX - 1);
+    base[HLS_URL_MAX - 1] = 0;
+
+    for (;;) {
+        char *txt;
+        DWORD txtLen = 0;
+        int parsed, i, start, played = 0;
+
+        if (p->stop) { sess = SESS_FATAL; goto done; }
+
+        /* 1) 播放列表：首轮复用已打开的连接，之后（直播刷新/重连）重新拉 */
+        if (firstText) {
+            txt = HlsReadText(s, &txtLen);
+            firstText = 0;
+            /* 列表已读完：立刻放掉这条连接。后面都走 HttpFetchEx，
+             * 它会改写 abortReq 槽位，晚关就会漏掉这个句柄 */
+            SrcClose(s);
+        } else {
+            txt = HttpFetchEx(base, &txtLen, 0, &p->abortReq, NULL, NULL, NULL);
+        }
+        if (!txt) {
+            if (p->stop) { sess = SESS_FATAL; goto done; }
+            if (!p->isRadio) {
+                PbEmit(p, PB_EV_ERROR, PB_ERR_OPEN, 0);
+                sess = SESS_FATAL;
+                goto done;
+            }
+            sess = SESS_RETRY;
+            goto done;
+        }
+        parsed = HlsParse(txt, base, lst);
+        free(txt);
+        if (parsed == 2) {              /* master 列表：换到第一个码流再拉一次 */
+            wchar_t var[HLS_URL_MAX];
+            wcsncpy(var, lst->seg[0].url, HLS_URL_MAX - 1);
+            var[HLS_URL_MAX - 1] = 0;
+            wcsncpy(base, var, HLS_URL_MAX - 1);
+            txt = HttpFetchEx(base, &txtLen, 0, &p->abortReq, NULL, NULL, NULL);
+            if (!txt) {
+                if (p->stop) { sess = SESS_FATAL; goto done; }
+                if (!p->isRadio) {
+                    PbEmit(p, PB_EV_ERROR, PB_ERR_OPEN, 0);
+                    sess = SESS_FATAL;
+                    goto done;
+                }
+                sess = SESS_RETRY;
+                goto done;
+            }
+            parsed = HlsParse(txt, base, lst);
+            free(txt);
+        }
+        if (parsed < 0) {
+            if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_FORMAT, 0);
+            sess = SESS_FATAL;
+            goto done;
+        }
+
+        /* 2) 起点：接在上次播过的分片之后；首次或它已滑出窗口则从近边缘起播
+         *    （落后 1–2 个分片，既不断音也不至于比直播慢太多） */
+        start = lst->n > 2 ? lst->n - 2 : 0;
+        if (p->hlsLast[0]) {
+            int found = -1;
+            for (i = 0; i < lst->n; i++) {
+                if (wcscmp(lst->seg[i].url, p->hlsLast) == 0) { found = i + 1; break; }
+            }
+            if (found >= 0) start = found;
+        }
+
+        /* 3) 逐个分片：拉进内存 → 解 TS 成 ES → 切 ADTS 帧解码 */
+        for (i = start; i < lst->n; i++) {
+            unsigned char *data;
+            DWORD dlen = 0;
+            int unsup = 0;
+
+            if (p->stop) { sess = SESS_FATAL; goto done; }
+            data = (unsigned char*)HttpFetchEx(lst->seg[i].url, &dlen, 0,
+                                               &p->abortReq, NULL, NULL, NULL);
+            if (!data) {
+                if (p->stop) { sess = SESS_FATAL; goto done; }
+                if (opened) continue;   /* 单个分片坏了就先跳过，下轮列表里还有 */
+                if (!p->isRadio) {
+                    PbEmit(p, PB_EV_ERROR, PB_ERR_OPEN, 0);
+                    sess = SESS_FATAL;
+                    goto done;
+                }
+                sess = SESS_RETRY;
+                goto done;
+            }
+            if (TsFeed(&ts, data, (int)dlen, &es, &unsup) < 0) {
+                free(data);
+                if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_FORMAT, 0);
+                sess = SESS_FATAL;
+                goto done;
+            }
+            free(data);
+            if (unsup) {
+                if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_FORMAT, 0);
+                sess = SESS_FATAL;
+                goto done;
+            }
+            played = 1;
+            wcsncpy(p->hlsLast, lst->seg[i].url, HLS_URL_MAX - 1);
+            p->hlsLast[HLS_URL_MAX - 1] = 0;
+
+            for (;;) {                  /* 把 ES 里现成的帧全部解出来 */
+                int fl, fromEs = 0;
+                unsigned char *useBuf;
+                NeAACDecFrameInfo fi;
+                void *outp;
+                int fr, ch, rate;
+
+                if (p->stop) { sess = SESS_FATAL; goto done; }
+                if (pendLen > 0) {      /* 上一帧 Init 吃剩下的尾巴 */
+                    useBuf = frame + pendOff;
+                    fl = pendLen;
+                    pendLen = 0;
+                } else {
+                    fl = EsAdtsFrame(&es, frame, PB_FRAME_CAP);
+                    if (fl <= 0) break;
+                    useBuf = frame;
+                    fromEs = 1;
+                }
+                if (fromEs) {           /* 录制/手机中继拿 ADTS 裸帧，与电台裸流一致 */
+                    if (p->rawSink)  p->rawSink(p->rawUser, useBuf, fl);
+                    if (p->rawRelay) p->rawRelay(p->rawUser2, useBuf, fl);
+                }
+                if (!inited) {
+                    unsigned long sr = 0;
+                    unsigned char chs = 0;
+                    long consumed = NeAACDecInit(aac, useBuf, (unsigned long)fl, &sr, &chs);
+                    if (consumed < 0) {
+                        if (++errs > 200) {
+                            if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                            sess = SESS_FATAL;
+                            goto done;
+                        }
+                        continue;
+                    }
+                    inited = 1;
+                    if ((int)consumed < fl) {
+                        pendOff = (int)consumed;
+                        pendLen = fl - (int)consumed;
+                    }
+                    continue;
+                }
+                memset(&fi, 0, sizeof(fi));
+                outp = NeAACDecDecode(aac, &fi, useBuf, (unsigned long)fl);
+                if (fi.error || !outp || !fi.samples || !fi.channels) {
+                    if (++errs > 200) {
+                        if (!p->stop) PbEmit(p, PB_EV_ERROR, PB_ERR_DECODE, 0);
+                        sess = SESS_FATAL;
+                        goto done;
+                    }
+                    continue;
+                }
+                errs = 0;
+                fr = (int)(fi.samples / fi.channels);
+                ch = (int)fi.channels;
+                rate = fi.samplerate ? (int)fi.samplerate : rateNow;
+                if (rate <= 0) rate = 44100;
+                if (!opened || rate != rateNow) {
+                    if (!DeviceEnsure(p, rate)) {
+                        PbEmit(p, PB_EV_ERROR, PB_ERR_DEVICE, 0);
+                        sess = SESS_FATAL;
+                        goto done;
+                    }
+                    rateNow = rate;
+                    SetFormatInfo(p, rate, ch, 0, fi.sbr ? L"HE-AAC" : L"AAC");
+                }
+                ToStereo((const short*)outp, fr, ch, stereo);
+                if (!WsolaPush(p, ws, stereo, fr)) { sess = SESS_FATAL; goto done; }
+                UpdateBuffer(p);
+                if (!opened) {
+                    opened = 1;
+                    p->curRate = InterlockedCompareExchange(&p->rate, 0, 0);
+                    InterlockedExchange(&p->durMs, 0);
+                    PbEmit(p, PB_EV_OPENED, 0, 0);
+                }
+            }
+        }
+
+        if (!lst->live) { sess = SESS_END; goto done; }  /* 点播型 HLS：播完结束 */
+        if (!played && !SleepAbort(p, 800)) { sess = SESS_FATAL; goto done; }
+    }
+
+done:
+    NeAACDecClose(aac);
+    free(es.buf);
+    free(lst);
+    return sess;
+}
+
 static int PumpSession(PbPlayer *p)
 {
     PbSrc s;
@@ -25378,7 +25901,7 @@ static int PumpSession(PbPlayer *p)
     }
     SrcMarkContentStart(&s);
     InterlockedExchange(&p->canSeek,
-        (!p->isRadio && codec != PB_CODEC_AAC) ? 1 : 0);
+        (!p->isRadio && codec != PB_CODEC_AAC && codec != PB_CODEC_HLS) ? 1 : 0);
 
     pcmIn = (short*)malloc(4096 * 8 * sizeof(short));
     stereo = (short*)malloc(4096 * 2 * sizeof(short));
@@ -25400,6 +25923,8 @@ static int PumpSession(PbPlayer *p)
         } else if (!p->stop) {
             PbEmit(p, PB_EV_ERROR, PB_ERR_OPEN, 0);
         }
+    } else if (codec == PB_CODEC_HLS) {
+        sess = PumpHls(p, &s, &ws, stereo, frame);
     } else if (codec == PB_CODEC_AAC) {
         NeAACDecConfigurationPtr cfg;
         unsigned long sr = 0;

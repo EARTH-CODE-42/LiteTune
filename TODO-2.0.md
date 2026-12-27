@@ -4,14 +4,16 @@
 > 编译见 README，零警告才交付冒烟。源码主文件 `main.c`，按函数名 grep。
 > 1.9 已发布；历史发布说明以 GitHub Releases 为准，本文件只保留当前开发状态。
 
-## 当前状态（2026-12-26，2.0.1 发版准备）
+## 当前状态（2026-12-27，2.0.1 发版准备）
 
-- `main.c` 单文件，`-Wall -Wextra` 零警告；2.0.1 最终 exe 为 1,004,544 字节，
-  SHA256：`0FB617754A797EAA484C8B28ECB381C8B5D3CD3978587645FD15FB78FF3A46C0`。
+- `main.c` 单文件，`-Wall -Wextra` 零警告；2.0.1 最终 exe 为 1,009,152 字节，
+  SHA256：`076B06A3198FFE6C449029F0E86E7A1976DD60843E70F74A1D6909AE02A65449`。
 - 版本号、中英 README、`release-notes-2.0.1.md` 已同步；`winget/2.0.1.0/`
-  三份清单已准备，`winget validate --manifest winget/2.0.1.0` 通过。
-- 已确认修复：喜马拉雅 M4A、手机网页自动拉流但不自动播放、tooltip 与字幕同步等；
-  跨机导入丢分类/字幕为用户复测后确认的误报。
+  三份清单已准备（InstallerSha256 已更新），`winget validate --manifest winget/2.0.1.0` 通过。
+- 已确认修复：喜马拉雅 M4A、HLS（m3u8）电台、手机网页自动拉流但不自动播放、
+  tooltip 与字幕同步等；跨机导入丢分类/字幕为用户复测后确认的误报。
+- HLS 实测：`https://ngcdn002.cnr.cn/live/gsgljtgb/index.m3u8` 连续解码 60 秒不断音
+  （10 秒分片、48 kHz 立体声 AAC、TS 内 ADTS）；AES-128 与 fMP4 分片仍不支持。
 - **代码完成不等于验证完成**：下列 2.0 / 2.1 改动已写代码并通过编译，但真实网络与实机冒烟尚未闭环。
 - MFPlay 已退出播放路径，仅 `ProbeAudio` 仍用 MF 探测元数据；当前没有“MFPlay 兼容模式”开关。
 
@@ -19,9 +21,9 @@
 
 1.9 已有功能见 README，不在此重复。2.0 起新增或替换：
 
-- **播放引擎**：miniaudio / dr_mp3 + FAAD2 + stb_vorbis；MP3、AAC / HE-AAC、OGG Vorbis，
-  自建 HTTP 拉流、ICY 元数据、环形缓冲、断线重连、播放时钟和 underrun 处理；
-  WASAPI 主输出，DirectSound / WinMM 兜底；播客与电台共用 WSOLA 倍速。
+- **播放引擎**：miniaudio / dr_mp3 + FAAD2 + stb_vorbis；MP3、AAC / HE-AAC、OGG Vorbis、
+  HLS（m3u8 → MPEG-TS → ADTS AAC），自建 HTTP 拉流、ICY 元数据、环形缓冲、断线重连、
+  播放时钟和 underrun 处理；WASAPI 主输出，DirectSound / WinMM 兜底；播客与电台共用 WSOLA 倍速。
 - **播放设置**：缓冲容量、预缓冲比例、重连延迟与次数可配置；旧 `prebuf` 按规则折算。
 - **电台**：Radio-Browser 搜索、曲目过滤与 7 天历史、ListenBrainz 白名单上传、
   原始流录制与录音列表、手机选台及直播中继；录制与手机中继可同时工作。

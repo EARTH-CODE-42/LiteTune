@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Minimalist, portable RSS podcast & internet radio player** — pure C + native Win32 API, a single 32-bit executable (~1 MB), works on Windows 7–11 (32/64-bit). Plays podcasts (including M4A) and Icecast / Shoutcast streams (MP3, AAC, HE-AAC, OGG Vorbis). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
+**Minimalist, portable RSS podcast & internet radio player** — pure C + native Win32 API, a single 32-bit executable (~1 MB), works on Windows 7–11 (32/64-bit). Plays podcasts (including M4A) and internet radio (Icecast / Shoutcast streams and HLS playlists: MP3, AAC, HE-AAC, OGG Vorbis, MPEG-TS). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
 
 ![version](https://img.shields.io/badge/Version-2.0.1-blue)
 ![size](https://img.shields.io/badge/Size-~1%20MB-brightgreen)
@@ -87,7 +87,7 @@ winget install --id Lincos.LiteTune -e
 - Import / export: export the subscription list as OPML (interoperates with other podcast apps); import / export the full config (.ini) for backup and migration
 - **Radio playlists (m3u)**: export the radio list as a standard `.m3u` playlist that opens in VLC / foobar2000, or import one through the Import menu (radio names come from `#EXTINF`, duplicates are skipped)
 - **Podcast search**: type a keyword (plain text, no `://`) in the "Add Subscription" box and press Enter or hit OK — results from iTunes appear below. A single click fills the RSS URL back into the edit box (press Enter again to add); a double-click adds it immediately
-- **Internet radio**: add any Icecast / Shoutcast / HTTP stream URL, play it alongside your podcast library; MP3, AAC, HE-AAC and OGG Vorbis auto-detected
+- **Internet radio**: add any Icecast / Shoutcast / HTTP stream URL or an HLS playlist (`.m3u8`), play it alongside your podcast library; MP3, AAC, HE-AAC, OGG Vorbis and HLS (MPEG-TS + AAC) auto-detected
 - **ICY metadata**: reads `icy-name`, `icy-description`, `icy-genre`, `icy-br` (bitrate), `icy-sr` (sample rate) and `icy-url` (station homepage); station name is auto-fetched from the stream when not known
 - **Now-playing history**: each radio keeps a rolling list of past tracks (title, timestamp), sortable by time or name; click a track to see its full `YYYY-MM-DD HH:MM` time in the description pane; duplicate consecutive tracks are filtered out
 - **Auto-expiring history**: radio track history older than 7 days is pruned on startup, both in memory and on disk — the `radio_hist.txt` file is rewritten in place so stale entries never accumulate

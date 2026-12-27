@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-**极简、绿色便携的 RSS 播客 + 网络电台播放器** —— 纯 C 语言 + 原生 Win32 API，单个 32 位可执行文件（约 1 MB），Win7–Win11 32/64 位通用。支持播客（含 M4A）与 Icecast / Shoutcast 流播放（MP3、AAC、HE-AAC、OGG Vorbis）。无需安装、不依赖任何第三方 DLL，不写注册表，删除 exe 即完全卸载。
+**极简、绿色便携的 RSS 播客 + 网络电台播放器** —— 纯 C 语言 + 原生 Win32 API，单个 32 位可执行文件（约 1 MB），Win7–Win11 32/64 位通用。支持播客（含 M4A）与网络电台（Icecast / Shoutcast 流、HLS 播放列表：MP3、AAC、HE-AAC、OGG Vorbis、MPEG-TS）。无需安装、不依赖任何第三方 DLL，不写注册表，删除 exe 即完全卸载。
 
 ![version](https://img.shields.io/badge/Version-2.0.1-blue)
 ![size](https://img.shields.io/badge/Size-~1%20MB-brightgreen)
@@ -88,7 +88,7 @@ winget install --id Lincos.LiteTune -e
 - 订阅导入 / 导出：导出 OPML 订阅列表（与其它播客应用互通）；导入 / 导出完整配置（.ini），备份、换机一键恢复
 - **电台播放列表（m3u）**：把电台列表导出为标准 `.m3u` 播放列表（VLC / foobar2000 可直接打开），也可用「导入…」批量导入电台（台名取自 `#EXTINF`，重复台自动跳过）
 - **播客搜索**：在「添加订阅」框里输入关键词（不带 `://` 的普通文字），回车或点「确定」按钮即从 iTunes 查找，结果列表里单击即把 RSS 地址填回输入框（再按一次回车直接添加），双击也可一键添加
-- **网络电台**：添加任意 Icecast / Shoutcast / HTTP 流地址，与播客库并存；MP3、AAC、HE-AAC、OGG Vorbis 自动识别
+- **网络电台**：添加任意 Icecast / Shoutcast / HTTP 流地址或 HLS 播放列表（`.m3u8`），与播客库并存；MP3、AAC、HE-AAC、OGG Vorbis 与 HLS（MPEG-TS + AAC）自动识别
 - **ICY 元数据**：读取 `icy-name`、`icy-description`、`icy-genre`、`icy-br`（码率）、`icy-sr`（采样率）、`icy-url`（电台主页）；台名未知时自动从流里获取
 - **电台播放历史**：每个电台维护一份滚动曲目历史（曲目名 + 时间戳），可按时间或曲目名排序；点击任一条即在右侧简介显示完整 `YYYY-MM-DD HH:MM` 时间；连续重复曲目自动去重
 - **历史自动过期**：电台曲目历史超过 7 天的条目启动时自动淘汰，`radio_hist.txt` 原地重写，旧数据不会无限累积

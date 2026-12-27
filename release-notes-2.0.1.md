@@ -1,6 +1,6 @@
 # LiteTune 2.0.1
 
-> 2.0 的修复版本：补充 M4A 播客支持，修正边下边播字幕同步、手机网页播放与多处界面问题。
+> 2.0 的修复版本：补充 M4A 播客与 HLS 电台支持，修正边下边播字幕同步、手机网页播放与多处界面问题。
 
 ## 下载
 
@@ -10,6 +10,7 @@
 ## 修复与改进
 
 - **M4A 播客**：支持常见 MP4/M4A 容器中的 AAC / HE-AAC，包含边下边播、定位与本地缓存播放；HTTP 301/302/307 重定向可正常跟随。已用喜马拉雅 `https://www.ximalaya.com/album/128487033.xml` 实测。
+- **HLS 电台**：支持 `.m3u8` 播放列表（MPEG-TS 封装的 AAC / HE-AAC），直播列表播完自动重拉、从上次的分片接着放，不再“放不了”。已用 `https://ngcdn002.cnr.cn/live/gsgljtgb/index.m3u8` 实测；AES-128 加密与 fMP4 分片暂不支持（会明确提示格式不支持）。
 - **边下边播字幕同步**：定位时不再把片头 ID3v2（常含封面）计入音频字节映射，修复字幕比声音提前数秒的问题。
 - **手机 Phone speaker**：打开网页会自动拉流并预缓冲，但只有用户点击播放按钮才出声；桌面换集后会重连新音频流。
 - **手机网页**：修复剧集列表偶尔为空、Radio Stations 长列表不能滚动等问题。
@@ -27,7 +28,7 @@
 
 # LiteTune 2.0.1 (English)
 
-A maintenance release for 2.0, adding M4A podcast support and fixing streaming subtitle sync, phone playback and several UI issues.
+A maintenance release for 2.0, adding M4A podcasts and HLS radio, and fixing streaming subtitle sync, phone playback and several UI issues.
 
 ## Download
 
@@ -36,6 +37,7 @@ A maintenance release for 2.0, adding M4A podcast support and fixing streaming s
 ## Fixes and improvements
 
 - **M4A podcasts**: plays common MP4/M4A files containing AAC or HE-AAC, including streaming, seeking and cached playback; HTTP redirects are followed. Verified with `https://www.ximalaya.com/album/128487033.xml`.
+- **HLS radio**: plays `.m3u8` playlists (AAC / HE-AAC in MPEG-TS); the live playlist is reloaded and playback resumes after the last played segment. Verified with `https://ngcdn002.cnr.cn/live/gsgljtgb/index.m3u8`. AES-128 encrypted and fMP4 segments are not supported yet (reported as an unsupported format).
 - **Streaming subtitle sync**: leading ID3v2 data (often cover art) is no longer counted as audio when mapping a seek position to a byte offset, fixing subtitles running several seconds ahead.
 - **Phone speaker**: the web page connects and buffers automatically, but audio starts only after the user presses Play; switching episodes reconnects the stream.
 - **Phone web UI**: fixes an occasionally empty episode list and scrolling in long Radio Stations lists.
