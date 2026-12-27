@@ -4,12 +4,14 @@
 > 编译见 README，零警告才交付冒烟。源码主文件 `main.c`，按函数名 grep。
 > 1.9 已发布；历史发布说明以 GitHub Releases 为准，本文件只保留当前开发状态。
 
-## 当前状态（2026-12-18）
+## 当前状态（2026-12-26，2.0.1 发版准备）
 
-- `main.c` 单文件，`-Wall -Wextra` 零警告；本机构建为 1,004,544 字节（2026-12-26，
-  含 M4A 解复用、手机页自动拉流但不自动播放、tooltip 修正、边下边播定位落点修正）。
-- 版本号 10 处已同步 2.0.0（关于框中英 + 4 处 UA；`resource.rc` 数字 2 处 + 两语系字符串 4 处），
-  `resource32.o` 已重编；README 中英已改 2.0.0 徽章与“约 1 MB”口径。
+- `main.c` 单文件，`-Wall -Wextra` 零警告；2.0.1 最终 exe 为 1,004,544 字节，
+  SHA256：`0FB617754A797EAA484C8B28ECB381C8B5D3CD3978587645FD15FB78FF3A46C0`。
+- 版本号、中英 README、`release-notes-2.0.1.md` 已同步；`winget/2.0.1.0/`
+  三份清单已准备，`winget validate --manifest winget/2.0.1.0` 通过。
+- 已确认修复：喜马拉雅 M4A、手机网页自动拉流但不自动播放、tooltip 与字幕同步等；
+  跨机导入丢分类/字幕为用户复测后确认的误报。
 - **代码完成不等于验证完成**：下列 2.0 / 2.1 改动已写代码并通过编译，但真实网络与实机冒烟尚未闭环。
 - MFPlay 已退出播放路径，仅 `ProbeAudio` 仍用 MF 探测元数据；当前没有“MFPlay 兼容模式”开关。
 
@@ -440,7 +442,7 @@
       - [x] **用户已冒烟（2026-12-24）**：`https://www.ximalaya.com/album/128487033.xml`
             实测播放正常。
 
-- [ ] **边下边播时字幕与声音对不上（2026-12-18 用户报告，2026-12-26 补充实测特征）**
+- [x] **边下边播时字幕与声音对不上（2026-12-18 用户报告，2026-12-26 修复并由用户复测正常）**
       **用户实测（starTalk「搜索外星人」这集，2026-12-26）**：
       - 同一集**下载成缓存文件再播是准确的** → 字幕文件本身没问题；
       - 边下边播时字幕**整体偏快**：画面字幕已经到"You wonder, is there any other life out there"，
@@ -467,8 +469,8 @@
       修法：按音频字节映射 `byte = (bytes - id3) × ms / dur + id3`，
       实测 166s 精确落在 166.0s。顺带把"RSS 时长 vs 文件真实时长"也验了：
       抽查的单集两者一致（50:47 ≈ 3047s），所以之前那版 Xing 校正只是兜底，不是主因。
-      日志代码用完已删除，未留在发布版本里。
-      **若仍偏，下一步修法**：定位后不要直接 `seekBaseFrames = 目标 ms`，
+      日志代码用完已删除，未留在发布版本里。**2026-12-26 用户复测：已正常。**
+      若以后在 VBR 源上仍出现偏差，再评估下面的精确映射方案。
       改用**实际解码起点**换算时间——CBR 用 `(byte - 内容起点) × 8 / 码率`，
       VBR 优先用 Xing/Info 的 TOC；两者都拿不到时保留现有估算但把差值记进
       `seekBaseFrames`，让字幕与声音始终同源。
@@ -500,9 +502,9 @@
       选中/双击/右键/多选/拖放都要改走映射）、`FillRadioList`、`ShowRadioHistory` 相关。
 - [ ] **2.0 首发未完成的验证项**：P0 清单里没跑到的项（尤其 OGG 电台解码、m3u 往返、
       界面复查）遇到问题时按表复查；用户 2026-12-18 决定不逐条冒烟。
-- [ ] **winget 清单提交**（若 2.0 发布时未提交）：LicenseUrl 锁 `v2.0.0` tag、
+- [ ] **winget 清单提交（2.0.1）**：LicenseUrl 锁 `v2.0.1` tag，
       Description 写 60-second 关机 + 局域网监听 + 防火墙规则、PrivacyUrl 指 main、
-      InstallerSha256 按最终上传资产重算。
+      InstallerSha256 按最终上传资产重算；不再单独补交 2.0.0。
 
 ## P3：尚未实现的功能（其余项已并入 2.0.1 / 候选区）
 
@@ -574,25 +576,16 @@
 - 跳过片头片尾 / 按播客自动缓存 / 睡眠淡出：用户暂缓。
 - 播放队列 / 已听未读标记：维持既有播放模式和缓存状态方案，不另加一套状态。
 
-## 交接（2026-12-22，换对话前）
+## 交接（2026-12-26，2.0.1 发版准备）
 
 构建：`README.md` 顶部注释里的 gcc 命令（`./mingw32/bin/gcc.exe -Os -s ...`），
-当前零警告、996,352 字节；全工程只有 `main.c` 一个自有源文件，按函数名 grep 定位。
+全工程只有 `main.c` 一个自有源文件，按函数名 grep 定位。
 
-未完成，按优先级：
+当前发布状态：
 
-1. **喜马拉雅 M4A 播放**（2.0.1）：302 重定向 + 最小 MP4 demux + FAAD2 raw AAC 已完成
-   （`PB_CODEC_MP4` / `Mp4Parse` / `PumpMp4` / `SrcSeekAbs`），零警告编译通过；
-   2026-12-24 用户用 `https://www.ximalaya.com/album/128487033.xml` 冒烟通过。
-2. **边下边播字幕对不上**：等用户回答四问（固定偏移还是越播越偏、是否拖动之后才偏、
-   下载成缓存后是否同步、音频是 MP3 还是 AAC）。时钟在 `PbDataCb`：
-   `posMs = (seekBaseFrames + played*rate/100) / srcRate`。
-3. **导入 ini 跨机丢分类/字幕**：等用户在新机器执行
-   `findstr /n "tab= podtab= trans=" feeds.ini` 的结果。可能原因见该条目。
-4. **电台分类 chip**（2.0.1）：沿用 `PodTab` 模型，新增 `rtab=` / `radiotab=` / `lastrtab`，
-   主要改动面是 `g_radioView[]` 行号映射（参照 `PodIdxOfRow` / `RowOfPod` / `RefillPodsKeepSel`）。
-5. 候选区：反锯齿（F2）、首启弹窗整窗自绘（F3）。
-
-手机遥控相关入口：`HttpServeAudio`（本地文件 / 电台中继 / 未缓存播客 302）、
-`HttpServeAudioLive`、`HttpServeStatus`（`has` 字段）、页面 HTML+JS 在 `HttpServeHome`
-（`reloadAudio()`、`loadPods/loadEps`、`.spd` 九档倍速、`#el`/`#rl` 滚动区）。
+1. 2.0.1 版本号、README 中英徽章、`release-notes-2.0.1.md` 已准备；
+   发布后按惯例删除本地当次发布说明，历史以 GitHub Releases 为准。
+2. 发布准备已完成：`resource32.o` 与最终 exe 已重编、零警告，winget 清单已通过本地校验。
+   用户发布 v2.0.1 并上传当前 exe 后，再把清单复制到 winget-pkgs 对应目录提交 PR。
+3. 不阻塞 2.0.1 的后续项：电台分类 chip、P0 中用户决定不逐条执行的回归项、候选区功能。
+4. 默认由用户自己 commit / push / 发布；只有明确要求代发时才走发布流程。

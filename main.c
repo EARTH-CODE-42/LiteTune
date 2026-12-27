@@ -1570,7 +1570,7 @@ static const wchar_t *tr(int id)
         L"正在关机…（60 秒内可取消）",
         L"切换字号（当前：%s）", L"小", L"中", L"大",
         L"关于 LiteTune",
-        L"LiteTune  版本 2.0.0\r\n\r\n"
+        L"LiteTune  版本 2.0.1\r\n\r\n"
             L"轻量级播客播放器：订阅 RSS、自动缓存、离线收听。\r\n\r\n"
             L"纯 C + Win32 API 编写，单文件绿色便携，\r\n不依赖任何第三方 DLL。",
         L"夜间模式已开启", L"夜间模式已关闭", L"字号已切换",
@@ -1745,7 +1745,7 @@ static const wchar_t *tr(int id)
         L"Shutting down... (cancel within 60s)",
         L"Font Size (Current: %s)", L"Small", L"Medium", L"Large",
         L"About LiteTune",
-        L"LiteTune  version 2.0.0\r\n\r\n"
+        L"LiteTune  version 2.0.1\r\n\r\n"
             L"A lightweight podcast player: subscribe to RSS feeds,\r\n"
             L"auto-cache episodes and listen offline.\r\n\r\n"
             L"Written in pure C with Win32 API. One portable executable,\r\n"
@@ -3598,7 +3598,7 @@ static HINTERNET WinHttpOpenUser(void)
     ZeroMemory(&ie, sizeof(ie));
     if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
         if (ie.lpszProxy && ie.lpszProxy[0]) {
-            s = WinHttpOpen(L"LiteTune/2.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            s = WinHttpOpen(L"LiteTune/2.0.1", WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                 ie.lpszProxy, ie.lpszProxyBypass, 0);
         }
         if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
@@ -3606,7 +3606,7 @@ static HINTERNET WinHttpOpenUser(void)
         if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
     }
     if (s) return s;
-    return WinHttpOpen(L"LiteTune/2.0",
+    return WinHttpOpen(L"LiteTune/2.0.1",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 }
@@ -12268,7 +12268,7 @@ static DWORD WINAPI RadioNameThread(LPVOID param)
     wcsncpy(host, uc.lpszHostName, uc.dwHostNameLength); host[uc.dwHostNameLength] = 0;
     wcsncpy(path, uc.lpszUrlPath, uc.dwUrlPathLength);   path[uc.dwUrlPathLength] = 0;
 
-    hSes = WinHttpOpen(L"LiteTune/2.0 +Icy-MetaData",
+    hSes = WinHttpOpen(L"LiteTune/2.0.1 +Icy-MetaData",
                        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSes) goto done;
@@ -24402,7 +24402,7 @@ static int SrcOpenHttp(PbSrc *s, const wchar_t *url)
     path[plen + xlen] = 0;
     if (plen == 0) { path[0] = L'/'; path[1] = 0; }
 
-    s->hSes = WinHttpOpen(L"LiteTune/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    s->hSes = WinHttpOpen(L"LiteTune/2.0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s->hSes) goto fail;
     WinHttpSetTimeouts(s->hSes, 8000, 8000, 8000, 8000);

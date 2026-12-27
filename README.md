@@ -2,9 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Minimalist, portable RSS podcast & internet radio player** — pure C + native Win32 API, a single 32-bit executable (~1 MB), works on Windows 7–11 (32/64-bit). Plays podcasts and Icecast / Shoutcast streams (MP3, AAC, HE-AAC, OGG Vorbis). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
+**Minimalist, portable RSS podcast & internet radio player** — pure C + native Win32 API, a single 32-bit executable (~1 MB), works on Windows 7–11 (32/64-bit). Plays podcasts (including M4A) and Icecast / Shoutcast streams (MP3, AAC, HE-AAC, OGG Vorbis). No installation, no third-party DLLs, no registry writes — delete the exe and it's fully uninstalled.
 
-![version](https://img.shields.io/badge/Version-2.0.0-blue)
+![version](https://img.shields.io/badge/Version-2.0.1-blue)
 ![size](https://img.shields.io/badge/Size-~1%20MB-brightgreen)
 ![deps](https://img.shields.io/badge/Deps-none-success)
 ![registry](https://img.shields.io/badge/Registry-untouched-lightgrey)

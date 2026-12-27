@@ -2,9 +2,9 @@
 
 [English](README.md) | 简体中文
 
-**极简、绿色便携的 RSS 播客 + 网络电台播放器** —— 纯 C 语言 + 原生 Win32 API，单个 32 位可执行文件（约 1 MB），Win7–Win11 32/64 位通用。支持 Icecast / Shoutcast 流播放（MP3、AAC、HE-AAC、OGG Vorbis）。无需安装、不依赖任何第三方 DLL，不写注册表，删除 exe 即完全卸载。
+**极简、绿色便携的 RSS 播客 + 网络电台播放器** —— 纯 C 语言 + 原生 Win32 API，单个 32 位可执行文件（约 1 MB），Win7–Win11 32/64 位通用。支持播客（含 M4A）与 Icecast / Shoutcast 流播放（MP3、AAC、HE-AAC、OGG Vorbis）。无需安装、不依赖任何第三方 DLL，不写注册表，删除 exe 即完全卸载。
 
-![version](https://img.shields.io/badge/Version-2.0.0-blue)
+![version](https://img.shields.io/badge/Version-2.0.1-blue)
 ![size](https://img.shields.io/badge/Size-~1%20MB-brightgreen)
 ![deps](https://img.shields.io/badge/Deps-none-success)
 ![registry](https://img.shields.io/badge/Registry-untouched-lightgrey)

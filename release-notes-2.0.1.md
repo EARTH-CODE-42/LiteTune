@@ -1,0 +1,50 @@
+# LiteTune 2.0.1
+
+> 2.0 的修复版本：补充 M4A 播客支持，修正边下边播字幕同步、手机网页播放与多处界面问题。
+
+## 下载
+
+- [LiteTune.exe](https://github.com/EARTH-CODE-42/LiteTune/releases/download/v2.0.1/LiteTune.exe)（约 1 MB，绿色单文件，Win7–Win11 32/64 位通用）
+- 使用说明见 [README.md](https://github.com/EARTH-CODE-42/LiteTune/blob/main/README.md)（[中文](https://github.com/EARTH-CODE-42/LiteTune/blob/main/README.zh-CN.md)）
+
+## 修复与改进
+
+- **M4A 播客**：支持常见 MP4/M4A 容器中的 AAC / HE-AAC，包含边下边播、定位与本地缓存播放；HTTP 301/302/307 重定向可正常跟随。已用喜马拉雅 `https://www.ximalaya.com/album/128487033.xml` 实测。
+- **边下边播字幕同步**：定位时不再把片头 ID3v2（常含封面）计入音频字节映射，修复字幕比声音提前数秒的问题。
+- **手机 Phone speaker**：打开网页会自动拉流并预缓冲，但只有用户点击播放按钮才出声；桌面换集后会重连新音频流。
+- **手机网页**：修复剧集列表偶尔为空、Radio Stations 长列表不能滚动等问题。
+- **界面提示**：外挂字幕开关增加 tooltip；倍速 tooltip 显示当前倍率并随语言切换更新；修复 tooltip 中 `g/q/p/y` 下伸部被裁切。
+- **其他**：修复首次启动右侧提示偶发空白；默认预缓冲比例由 40% 调为 75%。
+
+## 兼容与升级
+
+- Windows 7 SP1 / 8 / 8.1 / 10 / 11，32 位与 64 位均可运行。
+- `feeds.ini` 继续向下兼容；单文件、零第三方 DLL。
+- 用 winget 升级时，若配置内嵌在 exe 尾部，便携 exe 会被整体替换并带走内嵌订阅；升级前请切到外挂 `feeds.ini` 模式或导出配置备份。
+- 许可：GPL-2.0-or-later。
+
+---
+
+# LiteTune 2.0.1 (English)
+
+A maintenance release for 2.0, adding M4A podcast support and fixing streaming subtitle sync, phone playback and several UI issues.
+
+## Download
+
+- [LiteTune.exe](https://github.com/EARTH-CODE-42/LiteTune/releases/download/v2.0.1/LiteTune.exe) — portable single file, about 1 MB, Windows 7–11 (32/64-bit)
+
+## Fixes and improvements
+
+- **M4A podcasts**: plays common MP4/M4A files containing AAC or HE-AAC, including streaming, seeking and cached playback; HTTP redirects are followed. Verified with `https://www.ximalaya.com/album/128487033.xml`.
+- **Streaming subtitle sync**: leading ID3v2 data (often cover art) is no longer counted as audio when mapping a seek position to a byte offset, fixing subtitles running several seconds ahead.
+- **Phone speaker**: the web page connects and buffers automatically, but audio starts only after the user presses Play; switching episodes reconnects the stream.
+- **Phone web UI**: fixes an occasionally empty episode list and scrolling in long Radio Stations lists.
+- **UI hints**: adds a tooltip for the subtitle-window toggle, shows the current rate in the speed tooltip, updates it after language changes, and prevents clipped descenders in tooltip text.
+- **Other**: fixes an occasionally blank first-run description pane and changes the default prebuffer level from 40% to 75%.
+
+## Compatibility and upgrading
+
+- Windows 7 SP1–11, 32-bit and 64-bit; one executable with no third-party DLLs.
+- Existing `feeds.ini` files remain supported.
+- Before a winget upgrade, switch embedded configuration to external `feeds.ini` mode or export a backup: upgrading replaces the portable exe together with any configuration embedded in it.
+- License: GPL-2.0-or-later.
