@@ -2,7 +2,7 @@
 <rect width="880" height="418" rx="14" fill="#0d1117"/>
 <rect x="0.5" y="0.5" width="879" height="417" rx="13.5" fill="none" stroke="#30363d"/>
 <text x="52" y="30" fill="#e6edf3" font-size="15" font-weight="600" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">LiteTune — downloads per version</text>
-<text x="52" y="48" fill="#6e7681" font-size="11.5" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">349 total across 13 releases · GitHub 218 (62.5%) · SourceForge 131 (37.5%) · 27 Dec 2026</text>
+<text x="52" y="48" fill="#6e7681" font-size="11.5" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">366 total across 14 releases · GitHub 231 (63.1%) · SourceForge 135 (36.9%) · 27 Dec 2026</text>
 <rect x="736" y="18" width="9" height="9" rx="2" fill="#58a6ff"/><text x="750" y="26" fill="#9198a1" font-size="11" font-family="ui-monospace,Consolas,monospace">GitHub</text>
 <rect x="800" y="18" width="9" height="9" rx="2" fill="#ff7a45"/><text x="814" y="26" fill="#9198a1" font-size="11" font-family="ui-monospace,Consolas,monospace">SF</text>
 <line x1="52" y1="338" x2="856" y2="338" stroke="#30363d"/>
@@ -16,95 +16,102 @@
 <line x1="52" y1="64" x2="856" y2="64" stroke="#30363d"/>
 <text x="42" y="68" fill="#6e7681" font-size="10.5" text-anchor="end" font-family="ui-monospace,Consolas,monospace">160</text>
 <g><title>1.0 — 9 total (2 GitHub, 7 SourceForge)</title>
-<rect x="65.9" y="326" width="34" height="12" fill="#ff7a45" rx="2"/>
-<rect x="65.9" y="322.6" width="34" height="3.4" fill="#58a6ff" rx="2"/>
-<text x="82.9" y="315.6" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">9</text>
-<text x="82.9" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.0</text>
-<text x="82.9" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">12 Oct</text>
+<rect x="64.6" y="326" width="32.2" height="12" fill="#ff7a45" rx="2"/>
+<rect x="64.6" y="322.6" width="32.2" height="3.4" fill="#58a6ff" rx="2"/>
+<text x="80.7" y="315.6" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">9</text>
+<text x="80.7" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.0</text>
+<text x="80.7" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">12 Oct</text>
 </g>
 <g><title>1.1 — 18 total (8 GitHub, 10 SourceForge)</title>
-<rect x="127.8" y="320.9" width="34" height="17.1" fill="#ff7a45" rx="2"/>
-<rect x="127.8" y="307.2" width="34" height="13.7" fill="#58a6ff" rx="2"/>
-<text x="144.8" y="300.2" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">18</text>
-<text x="144.8" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.1</text>
-<text x="144.8" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">16 Oct</text>
+<rect x="122.1" y="320.9" width="32.2" height="17.1" fill="#ff7a45" rx="2"/>
+<rect x="122.1" y="307.2" width="32.2" height="13.7" fill="#58a6ff" rx="2"/>
+<text x="138.1" y="300.2" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">18</text>
+<text x="138.1" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.1</text>
+<text x="138.1" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">16 Oct</text>
 </g>
 <g><title>1.2 — 8 total (2 GitHub, 6 SourceForge)</title>
-<rect x="189.6" y="327.7" width="34" height="10.3" fill="#ff7a45" rx="2"/>
-<rect x="189.6" y="324.3" width="34" height="3.4" fill="#58a6ff" rx="2"/>
-<text x="206.6" y="317.3" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">8</text>
-<text x="206.6" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.2</text>
-<text x="206.6" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">19 Oct</text>
+<rect x="179.5" y="327.7" width="32.2" height="10.3" fill="#ff7a45" rx="2"/>
+<rect x="179.5" y="324.3" width="32.2" height="3.4" fill="#58a6ff" rx="2"/>
+<text x="195.6" y="317.3" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">8</text>
+<text x="195.6" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.2</text>
+<text x="195.6" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">19 Oct</text>
 </g>
-<g><title>1.2.1 — 143 total (135 GitHub, 8 SourceForge)</title>
-<rect x="251.5" y="324.3" width="34" height="13.7" fill="#ff7a45" rx="2"/>
-<rect x="251.5" y="93.1" width="34" height="231.2" fill="#58a6ff" rx="2"/>
-<text x="268.5" y="86.1" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">143</text>
-<text x="268.5" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.2.1</text>
-<text x="268.5" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">20 Oct</text>
+<g><title>1.2.1 — 144 total (136 GitHub, 8 SourceForge)</title>
+<rect x="236.9" y="324.3" width="32.2" height="13.7" fill="#ff7a45" rx="2"/>
+<rect x="236.9" y="91.4" width="32.2" height="232.9" fill="#58a6ff" rx="2"/>
+<text x="253" y="84.4" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">144</text>
+<text x="253" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.2.1</text>
+<text x="253" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">20 Oct</text>
 </g>
 <g><title>1.3 — 11 total (3 GitHub, 8 SourceForge)</title>
-<rect x="313.3" y="324.3" width="34" height="13.7" fill="#ff7a45" rx="2"/>
-<rect x="313.3" y="319.2" width="34" height="5.1" fill="#58a6ff" rx="2"/>
-<text x="330.3" y="312.2" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">11</text>
-<text x="330.3" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.3</text>
-<text x="330.3" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">23 Oct</text>
+<rect x="294.3" y="324.3" width="32.2" height="13.7" fill="#ff7a45" rx="2"/>
+<rect x="294.3" y="319.2" width="32.2" height="5.1" fill="#58a6ff" rx="2"/>
+<text x="310.4" y="312.2" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">11</text>
+<text x="310.4" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.3</text>
+<text x="310.4" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">23 Oct</text>
 </g>
 <g><title>1.4 — 17 total (4 GitHub, 13 SourceForge)</title>
-<rect x="375.2" y="315.7" width="34" height="22.3" fill="#ff7a45" rx="2"/>
-<rect x="375.2" y="308.9" width="34" height="6.9" fill="#58a6ff" rx="2"/>
-<text x="392.2" y="301.9" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">17</text>
-<text x="392.2" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.4</text>
-<text x="392.2" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">25 Oct</text>
+<rect x="351.8" y="315.7" width="32.2" height="22.3" fill="#ff7a45" rx="2"/>
+<rect x="351.8" y="308.9" width="32.2" height="6.9" fill="#58a6ff" rx="2"/>
+<text x="367.9" y="301.9" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">17</text>
+<text x="367.9" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.4</text>
+<text x="367.9" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">25 Oct</text>
 </g>
 <g><title>1.4.1 — 10 total (3 GitHub, 7 SourceForge)</title>
-<rect x="437" y="326" width="34" height="12" fill="#ff7a45" rx="2"/>
-<rect x="437" y="320.9" width="34" height="5.1" fill="#58a6ff" rx="2"/>
-<text x="454" y="313.9" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">10</text>
-<text x="454" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.4.1</text>
-<text x="454" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">30 Oct</text>
+<rect x="409.2" y="326" width="32.2" height="12" fill="#ff7a45" rx="2"/>
+<rect x="409.2" y="320.9" width="32.2" height="5.1" fill="#58a6ff" rx="2"/>
+<text x="425.3" y="313.9" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">10</text>
+<text x="425.3" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.4.1</text>
+<text x="425.3" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">30 Oct</text>
 </g>
 <g><title>1.5 — 18 total (2 GitHub, 16 SourceForge)</title>
-<rect x="498.8" y="310.6" width="34" height="27.4" fill="#ff7a45" rx="2"/>
-<rect x="498.8" y="307.2" width="34" height="3.4" fill="#58a6ff" rx="2"/>
-<text x="515.8" y="300.2" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">18</text>
-<text x="515.8" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.5</text>
-<text x="515.8" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">3 Nov</text>
+<rect x="466.6" y="310.6" width="32.2" height="27.4" fill="#ff7a45" rx="2"/>
+<rect x="466.6" y="307.2" width="32.2" height="3.4" fill="#58a6ff" rx="2"/>
+<text x="482.7" y="300.2" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">18</text>
+<text x="482.7" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.5</text>
+<text x="482.7" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">3 Nov</text>
 </g>
 <g><title>1.6.0 — 24 total (4 GitHub, 20 SourceForge)</title>
-<rect x="560.7" y="303.8" width="34" height="34.2" fill="#ff7a45" rx="2"/>
-<rect x="560.7" y="296.9" width="34" height="6.9" fill="#58a6ff" rx="2"/>
-<text x="577.7" y="289.9" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">24</text>
-<text x="577.7" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.6.0</text>
-<text x="577.7" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">7 Nov</text>
+<rect x="524.1" y="303.8" width="32.2" height="34.2" fill="#ff7a45" rx="2"/>
+<rect x="524.1" y="296.9" width="32.2" height="6.9" fill="#58a6ff" rx="2"/>
+<text x="540.1" y="289.9" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">24</text>
+<text x="540.1" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.6.0</text>
+<text x="540.1" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">7 Nov</text>
 </g>
 <g><title>1.7.0 — 23 total (10 GitHub, 13 SourceForge)</title>
-<rect x="622.5" y="315.7" width="34" height="22.3" fill="#ff7a45" rx="2"/>
-<rect x="622.5" y="298.6" width="34" height="17.1" fill="#58a6ff" rx="2"/>
-<text x="639.5" y="291.6" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">23</text>
-<text x="639.5" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.7.0</text>
-<text x="639.5" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">12 Nov</text>
+<rect x="581.5" y="315.7" width="32.2" height="22.3" fill="#ff7a45" rx="2"/>
+<rect x="581.5" y="298.6" width="32.2" height="17.1" fill="#58a6ff" rx="2"/>
+<text x="597.6" y="291.6" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">23</text>
+<text x="597.6" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.7.0</text>
+<text x="597.6" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">12 Nov</text>
 </g>
 <g><title>1.8.0 — 18 total (7 GitHub, 11 SourceForge)</title>
-<rect x="684.4" y="319.2" width="34" height="18.8" fill="#ff7a45" rx="2"/>
-<rect x="684.4" y="307.2" width="34" height="12" fill="#58a6ff" rx="2"/>
-<text x="701.4" y="300.2" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">18</text>
-<text x="701.4" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.8.0</text>
-<text x="701.4" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">24 Nov</text>
+<rect x="638.9" y="319.2" width="32.2" height="18.8" fill="#ff7a45" rx="2"/>
+<rect x="638.9" y="307.2" width="32.2" height="12" fill="#58a6ff" rx="2"/>
+<text x="655" y="300.2" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">18</text>
+<text x="655" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.8.0</text>
+<text x="655" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">24 Nov</text>
 </g>
 <g><title>1.9.0 — 19 total (13 GitHub, 6 SourceForge)</title>
-<rect x="746.2" y="327.7" width="34" height="10.3" fill="#ff7a45" rx="2"/>
-<rect x="746.2" y="305.5" width="34" height="22.3" fill="#58a6ff" rx="2"/>
-<text x="763.2" y="298.5" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">19</text>
-<text x="763.2" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.9.0</text>
-<text x="763.2" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">3 Dec</text>
+<rect x="696.3" y="327.7" width="32.2" height="10.3" fill="#ff7a45" rx="2"/>
+<rect x="696.3" y="305.5" width="32.2" height="22.3" fill="#58a6ff" rx="2"/>
+<text x="712.4" y="298.5" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">19</text>
+<text x="712.4" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">1.9.0</text>
+<text x="712.4" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">3 Dec</text>
 </g>
-<g><title>2.0.0 — 31 total (25 GitHub, 6 SourceForge)</title>
-<rect x="808.1" y="327.7" width="34" height="10.3" fill="#ff7a45" rx="2"/>
-<rect x="808.1" y="284.9" width="34" height="42.8" fill="#58a6ff" rx="2"/>
-<text x="825.1" y="277.9" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">31</text>
-<text x="825.1" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">2.0.0</text>
-<text x="825.1" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">18 Dec</text>
+<g><title>2.0.0 — 33 total (25 GitHub, 8 SourceForge)</title>
+<rect x="753.8" y="324.3" width="32.2" height="13.7" fill="#ff7a45" rx="2"/>
+<rect x="753.8" y="281.5" width="32.2" height="42.8" fill="#58a6ff" rx="2"/>
+<text x="769.9" y="274.5" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">33</text>
+<text x="769.9" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">2.0.0</text>
+<text x="769.9" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">18 Dec</text>
+</g>
+<g><title>2.0.1 — 14 total (12 GitHub, 2 SourceForge)</title>
+<rect x="811.2" y="334.6" width="32.2" height="3.4" fill="#ff7a45" rx="2"/>
+<rect x="811.2" y="314" width="32.2" height="20.6" fill="#58a6ff" rx="2"/>
+<text x="827.3" y="307" fill="#e6edf3" font-size="11.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">14</text>
+<text x="827.3" y="358" fill="#9198a1" font-size="11" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">2.0.1</text>
+<text x="827.3" y="373" fill="#6e7681" font-size="9.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace">27 Dec</text>
 </g>
 <line x1="52" y1="338" x2="856" y2="338" stroke="#30363d"/>
 <text x="52" y="400" fill="#6e7681" font-size="10" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">SourceForge stacked below GitHub · counts include mirror and winget traffic</text>

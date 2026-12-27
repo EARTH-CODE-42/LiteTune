@@ -4,18 +4,28 @@
 Rewrites the DATA block inside index.html and regenerates litetune-downloads.svg.
 Nothing else in the page is touched.
 
-    python "update_litetune(更新统计数据).py"            # GitHub live, SourceForge if reachable
-    python "update_litetune(更新统计数据).py" --offline  # skip SourceForge, reuse the cache
+    python "update_litetune(更新统计数据).py"              # GitHub live; SourceForge via a browser window
+    python "update_litetune(更新统计数据).py" --no-browser # SourceForge: use the cache, no window
+    python "update_litetune(更新统计数据).py" --offline    # network only for GitHub
 
-SourceForge sits behind Cloudflare and answers 403 to scripts, so in practice its
-numbers come from litetune-sf-cache.json. GitHub always updates (60 requests/hour
-per IP; set GITHUB_TOKEN to lift the limit).
+GitHub: open JSON API, no token needed (60 requests/hour per IP; set GITHUB_TOKEN
+to lift it). SourceForge: the stats endpoints sit behind Cloudflare and answer 403
+to scripts, so the script opens a browser window, waits while you tick the
+verification box, then reads the stats through that page and refreshes the cache.
 """
 
+import base64
 import json
 import os
 import re
+import shutil
+import socket
+import struct
+import subprocess
 import sys
+import tempfile
+import time
+import urllib.parse
 import urllib.request
 from datetime import date, datetime
 
@@ -27,7 +37,16 @@ CACHE = os.path.join(HERE, "litetune-sf-cache.json")
 REPO = "EARTH-CODE-42/LiteTune"
 SF = "litetune"
 SF_START = "2026-10-18"          # SourceForge only has data from project registration
+SF_PAGE = "https://sourceforge.net/projects/%s/files/stats/timeline" % SF
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+BROWSERS = [
+    r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+    r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+    r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+    r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+    r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+]
 
 
 def get(url, timeout=25):
@@ -56,37 +75,256 @@ def releases():
     return out
 
 
+def sf_url(version=""):
+    return ("https://sourceforge.net/projects/%s/files/%sstats/json"
+            "?start_date=%s&end_date=%s&period=daily"
+            % (SF, version + "/" if version else "", SF_START, date.today().isoformat()))
+
+
 def sourceforge(versions):
-    """Live SourceForge stats for the given versions, or None when blocked."""
-    today = date.today().isoformat()
-
-    def url(version):
-        return ("https://sourceforge.net/projects/%s/files/%sstats/json"
-                "?start_date=%s&end_date=%s&period=daily"
-                % (SF, version + "/" if version else "", SF_START, today))
-
+    """Plain HTTP attempt. Returns None when Cloudflare pushes back."""
     try:
-        agg = get(url(""))
+        agg = get(sf_url())
     except Exception as exc:                       # noqa: BLE001 - any failure means "blocked"
-        print("  SourceForge blocked (%s) - falling back to cache" % type(exc).__name__)
+        print("  SourceForge blocked (%s)" % type(exc).__name__)
         return None
-
     per = {}
     for v in versions:
         try:
-            per[v] = get(url(v)).get("total", 0)
-        except Exception:                          # new release may not exist there yet
-            print("  no per-version stats for %s" % v)
+            per[v] = get(sf_url(v)).get("total", 0)
+        except Exception:
+            per[v] = 0
+    return sf_snapshot(agg, per)
+
+
+def sf_snapshot(agg, per):
+    """Cache-shaped dict from one aggregate stats payload plus per-version totals."""
     return {
         "fetched": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "start_date": SF_START,
-        "end_date": today,
+        "end_date": date.today().isoformat(),
         "versions": per,
         "oses": dict((k, v) for k, v in agg.get("oses", [])),
         "countries": agg.get("countries", []),
         "daily": [[d, n] for d, n in agg.get("downloads", [])],
     }
 
+
+# ---------------------------------------------------------------- browser mode
+# Chrome DevTools Protocol over a bare WebSocket, so no extra packages are needed.
+
+def find_browser():
+    for pattern in BROWSERS:
+        path = os.path.expandvars(pattern)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _ws_open(ws_url, timeout=30):
+    u = urllib.parse.urlparse(ws_url)
+    sock = socket.create_connection((u.hostname, u.port), timeout=timeout)
+    key = base64.b64encode(os.urandom(16)).decode()
+    req = ("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n"
+           "Origin: http://%s:%d\r\n\r\n" % (u.path, u.hostname, u.port, key, u.hostname, u.port))
+    sock.sendall(req.encode())
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise RuntimeError("websocket handshake: connection closed")
+        head += chunk
+    status = head.split(b"\r\n", 1)[0]
+    if b" 101 " not in status:
+        raise RuntimeError("websocket handshake failed: %r" % status[:80])
+    return sock, head.split(b"\r\n\r\n", 1)[1]
+
+
+def _ws_frame(sock, opcode, payload):
+    mask = os.urandom(4)
+    n = len(payload)
+    head = bytearray([0x80 | opcode])
+    if n < 126:
+        head.append(0x80 | n)
+    elif n < 65536:
+        head.append(0x80 | 126)
+        head += struct.pack(">H", n)
+    else:
+        head.append(0x80 | 127)
+        head += struct.pack(">Q", n)
+    head += mask
+    sock.sendall(bytes(head) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+
+def _ws_read(sock, buf):
+    def take(n):
+        nonlocal buf
+        while len(buf) < n:
+            chunk = sock.recv(1 << 16)
+            if not chunk:
+                raise RuntimeError("websocket closed")
+            buf += chunk
+        out, buf = buf[:n], buf[n:]
+        return out
+
+    msg = b""
+    while True:
+        first, second = take(2)
+        fin, opcode, masked, length = first & 0x80, first & 0x0F, second & 0x80, second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", take(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", take(8))[0]
+        key = take(4) if masked else None
+        payload = take(length)
+        if key:
+            payload = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+        if opcode == 0x9:                                  # ping
+            _ws_frame(sock, 0xA, payload)
+            continue
+        if opcode == 0x8:                                  # close
+            raise RuntimeError("websocket closed by browser")
+        msg += payload
+        if fin:
+            return msg, buf
+
+
+def wait_page(port, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            targets = get("http://127.0.0.1:%d/json/list" % port, timeout=2)
+        except Exception:
+            time.sleep(0.4)
+            continue
+        for t in targets:
+            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                return t["webSocketDebuggerUrl"]
+        time.sleep(0.4)
+    raise RuntimeError("browser did not expose a debugger page")
+
+
+def cdp_call(sock, buf, method, params=None, timeout=60):
+    _ws_frame(sock, 0x1, json.dumps({"id": 1, "method": method, "params": params or {}}).encode())
+    sock.settimeout(timeout)
+    while True:
+        raw, buf = _ws_read(sock, buf)
+        reply = json.loads(raw)
+        if reply.get("id") != 1:
+            continue
+        if "error" in reply:
+            raise RuntimeError("%s: %s" % (method, json.dumps(reply["error"])[:200]))
+        return reply.get("result") or {}, buf
+
+
+def cdp_eval(sock, buf, expression, timeout=180):
+    result, buf = cdp_call(sock, buf, "Runtime.evaluate",
+                           {"expression": expression, "awaitPromise": True, "returnByValue": True},
+                           timeout=timeout)
+    if result.get("exceptionDetails"):
+        raise RuntimeError(json.dumps(result["exceptionDetails"])[:300])
+    return result["result"].get("value"), buf
+
+
+def cdp_goto(sock, buf, url, timeout=40):
+    """Navigate the tab we attached to, then wait until that document is ready."""
+    cdp_call(sock, buf, "Page.navigate", {"url": url})
+    host = urllib.parse.urlparse(url).hostname
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.5)
+        try:
+            href, buf = cdp_eval(sock, buf, "location.href", timeout=10)
+            state, buf = cdp_eval(sock, buf, "document.readyState", timeout=10)
+        except Exception:                      # context may be swapped mid-navigation
+            continue
+        if href and host in href and state == "complete":
+            return buf
+    return buf
+
+
+HARVEST_JS = """
+(async () => {
+  const start = %s, end = %s, vs = %s;
+  const base = 'https://sourceforge.net/projects/%s/files';
+  const q = '?start_date=' + start + '&end_date=' + end + '&period=daily';
+  const grab = async (u) => {
+    const r = await fetch(u, { credentials: 'include' });
+    const t = await r.text();
+    try { return JSON.parse(t); } catch (e) { throw new Error('not JSON (HTTP ' + r.status + ')'); }
+  };
+  try {
+    const agg = await grab(base + '/stats/json' + q);
+    const per = {}, bad = [];
+    for (const v of vs) {
+      try { per[v] = (await grab(base + '/' + v + '/stats/json' + q)).total || 0; }
+      catch (e) { per[v] = 0; bad.push(v); }
+    }
+    return JSON.stringify({ ok: true, agg: agg, per: per, bad: bad });
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e) });
+  }
+})()
+"""
+
+
+def sourceforge_via_browser(versions, selftest_url=None):
+    """Open a real browser, let the user clear the check, read the stats from the page."""
+    exe = find_browser()
+    if not exe:
+        print("  no Chrome/Edge found - cannot open a browser window")
+        return None
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    profile = tempfile.mkdtemp(prefix="litetune-cf-")
+    url = selftest_url or SF_PAGE
+    proc = subprocess.Popen([exe, "--user-data-dir=" + profile,
+                             "--remote-debugging-port=%d" % port,
+                             "--no-first-run", "--no-default-browser-check",
+                             "--new-window", url])
+    sock = buf = None
+    try:
+        ws_url = wait_page(port)
+        sock, buf = _ws_open(ws_url)
+        buf = cdp_goto(sock, buf, url)
+
+        if selftest_url:
+            title, buf = cdp_eval(sock, buf, "document.title")
+            print("  selftest title: %s" % title)
+            return {"selftest": True}
+
+        print("  已打开浏览器窗口。点一下「Verify you are human」，等下面的统计图/日期出来，")
+        print("  再回到这里按回车，脚本自己去读数据。")
+        input("  按回车继续… ")
+
+        raw, buf = cdp_eval(sock, buf, HARVEST_JS % (
+            json.dumps(SF_START), json.dumps(date.today().isoformat()),
+            json.dumps(list(versions)), SF))
+        payload = json.loads(raw)
+        if not payload.get("ok"):
+            print("  抓取失败：%s" % payload.get("error"))
+            return None
+        if payload.get("bad"):
+            print("  这些版本没有 SourceForge 数据：%s" % ", ".join(payload["bad"]))
+        print("  SourceForge 读取成功（%d 个版本）" % len(payload["per"]))
+        return sf_snapshot(payload["agg"], payload["per"])
+    finally:
+        try:
+            if sock:
+                sock.close()
+        except Exception:
+            pass
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------- build
 
 def fmt_day(iso):
     return datetime.strptime(iso[:10], "%Y-%m-%d").strftime("%d %b").lstrip("0")
@@ -209,13 +447,20 @@ def write_svg(data):
 
 
 def main():
+    if "--selftest" in sys.argv:
+        sourceforge_via_browser([], selftest_url="https://earth-code-42.github.io/LiteTune/")
+        return
+
     print("GitHub ...")
     rels = releases()
+    versions = [r["v"] for r in rels]
 
     sf = None
     if "--offline" not in sys.argv:
         print("SourceForge ...")
-        sf = sourceforge([r["v"] for r in rels])
+        sf = sourceforge(versions)
+        if sf is None and "--no-browser" not in sys.argv:
+            sf = sourceforge_via_browser(versions)
     if sf is None:
         sf = json.load(open(CACHE, encoding="utf-8"))
         print("  using cache from %s" % sf.get("fetched", "?"))
