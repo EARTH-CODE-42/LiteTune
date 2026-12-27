@@ -6,12 +6,13 @@
 
 ## 当前状态（2026-12-27，2.0.1 发版准备）
 
-- `main.c` 单文件，`-Wall -Wextra` 零警告；2.0.1 最终 exe 为 1,009,152 字节，
-  SHA256：`076B06A3198FFE6C449029F0E86E7A1976DD60843E70F74A1D6909AE02A65449`。
+- `main.c` 单文件，`-Wall -Wextra` 零警告；2.0.1 最终 exe 为 1,011,200 字节，
+  SHA256：`3D774D88F883F5E98FF1A583AAEC5A182660E513636AF9EC73807D90635F3B13`。
 - 版本号、中英 README、`release-notes-2.0.1.md` 已同步；`winget/2.0.1.0/`
   三份清单已准备（InstallerSha256 已更新），`winget validate --manifest winget/2.0.1.0` 通过。
 - 已确认修复：喜马拉雅 M4A、HLS（m3u8）电台、手机网页自动拉流但不自动播放、
-  tooltip 与字幕同步等；跨机导入丢分类/字幕为用户复测后确认的误报。
+  tooltip 与字幕同步、空列表文案统一、电台录音右键菜单与播客对齐等；
+  跨机导入丢分类/字幕为用户复测后确认的误报。
 - HLS 实测：`https://ngcdn002.cnr.cn/live/gsgljtgb/index.m3u8` 连续解码 60 秒不断音
   （10 秒分片、48 kHz 立体声 AAC、TS 内 ADTS）；AES-128 与 fMP4 分片仍不支持。
 - **代码完成不等于验证完成**：下列 2.0 / 2.1 改动已写代码并通过编译，但真实网络与实机冒烟尚未闭环。

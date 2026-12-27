@@ -7,6 +7,6 @@ Commands:
 Installers:
 - Architecture: x86
   InstallerUrl: https://github.com/EARTH-CODE-42/LiteTune/releases/download/v2.0.1/LiteTune.exe
-  InstallerSha256: 076B06A3198FFE6C449029F0E86E7A1976DD60843E70F74A1D6909AE02A65449
+  InstallerSha256: 3D774D88F883F5E98FF1A583AAEC5A182660E513636AF9EC73807D90635F3B13
 ManifestType: installer
 ManifestVersion: 1.12.0

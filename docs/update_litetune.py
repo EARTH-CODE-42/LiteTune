@@ -26,13 +26,12 @@ import urllib.request
 from datetime import date, datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HTML = os.path.join(HERE, "litetune.html")
+HTML = os.path.join(HERE, "index.html")
 SVG = os.path.join(HERE, "litetune-downloads.svg")
 CACHE = os.path.join(HERE, "litetune-sf-cache.json")
 
 REPO = "EARTH-CODE-42/LiteTune"
 # where the files land in the repo when you pass --publish
-PUBLISH = [(HTML, "docs/litetune.html"), (SVG, "docs/litetune-downloads.svg")]
 SF = "litetune"
 SF_START = "2026-10-18"          # SourceForge only has data from project registration
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

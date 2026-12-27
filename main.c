@@ -1530,6 +1530,8 @@ enum {
     TR_OPML_IMPORT_TAB_FMT, TR_OPML_EXPORT_GROUP, TR_OPML_UNGROUPED,
     TR_CTX_COPY_RADIO_URL,
     TR_NO_FEEDS_DESC,
+    TR_CTX_OPEN_CACHE_DIR, TR_CTX_CLEAN_REC, TR_REC_DEL_ASK_FMT,
+    TR_REC_CLEAN_ASK_FMT, TR_REC_DEL_DONE_FMT,
     TR_N
 };
 
@@ -1628,7 +1630,7 @@ static const wchar_t *tr(int id)
         L"配置已切换为内嵌", L"配置已切换为外挂 feeds.ini",
         L"切换配置存储方式失败（exe 被占用或只读？）",
         L"刷新播客", L"删除播客", L"删除缓存文件",
-        L"清空全部缓存", L"打开文件夹", L"下载", L"删除缓存",
+        L"清空全部缓存", L"打开缓存文件夹", L"下载", L"删除缓存",
         L"已加入刷新队列，稍后自动开始",
         L"复制剧集链接", L"复制 Feed URL",
         L"添加订阅...",
@@ -1671,7 +1673,7 @@ static const wchar_t *tr(int id)
         L"添加电台", L"修改台名",
         L"名称（留空自动取名）", L"流地址（http/https）", L"电台名称",
         L"流地址必须以 http:// 或 https:// 开头", L"该电台地址已存在",
-        L"电台数量已达上限", L"还没有电台，右键空白处添加",
+        L"电台数量已达上限", L"还没有电台，右键空白处添加电台",
         L"曲目", L"时间",
         L"正在播放", L"码率", L"格式", L"类型",
         L"采样率", L"声道", L"刷新 %d 个播客", L"删除 %d 个播客的缓存文件",
@@ -1705,6 +1707,11 @@ static const wchar_t *tr(int id)
         L"未分类",
         L"复制电台地址",
         L"还没有订阅，右键空白处添加播客",
+        L"打开缓存目录",
+        L"清理录制电台...",
+        L"删除这条录音？\r\n\r\n%s",
+        L"删除全部 %d 条录音？此操作不可恢复。",
+        L"已删除 %d 条录音",
     };
     static const wchar_t *const en[TR_N] = {
         L"Ready",
@@ -1817,7 +1824,7 @@ static const wchar_t *tr(int id)
         L"Configuration is now external (feeds.ini)",
         L"Failed to change config storage (exe in use or read-only?)",
         L"Refresh podcast", L"Delete podcast", L"Delete cached files",
-        L"Clear all cache", L"Open folder", L"Download", L"Delete cache",
+        L"Clear all cache", L"Open cache folder", L"Download", L"Delete cache",
         L"Added to refresh queue",
         L"Copy episode URL", L"Copy feed URL",
         L"Add subscription...",
@@ -1863,7 +1870,7 @@ static const wchar_t *tr(int id)
         L"Add Station", L"Rename Station",
         L"Name (blank = auto)", L"Stream URL (http/https)", L"Station name",
         L"URL must start with http:// or https://", L"This station URL already exists",
-        L"Too many stations", L"No stations yet. Right-click the empty area to add one",
+        L"Too many stations", L"No radio stations yet. Right-click the empty area to add a radio station",
         L"Track", L"Time",
         L"Now Playing", L"Bitrate", L"Format", L"Genre",
         L"Sample rate", L"Channels", L"Refresh %d podcasts",
@@ -1902,7 +1909,12 @@ static const wchar_t *tr(int id)
         L"Export grouped by category?",
         L"Uncategorized",
         L"Copy stream URL",
-        L"No subscriptions yet. Right-click the empty area to add a podcast"
+        L"No subscriptions yet. Right-click the empty area to add a podcast",
+        L"Open cache directory",
+        L"Clear recordings...",
+        L"Delete this recording?\r\n\r\n%s",
+        L"Delete all %d recordings? This cannot be undone.",
+        L"Deleted %d recording(s)"
     };
     return (g_lang ? en : zh)[id];
 }
@@ -13356,6 +13368,38 @@ static void OpenCacheFolder(void)
     ShellExecuteW(NULL, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
 }
 
+/* 打开缓存目录下的子目录（podcasts\ / radio_rec\），没有就先建 */
+static void OpenCacheSubFolder(const wchar_t *sub)
+{
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    EnsureCacheDir();
+    CacheDir(dir, MAX_PATH);
+    swprintf(path, MAX_PATH, L"%s%s", dir, sub);
+    CreateDirectoryW(path, NULL);
+    ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+}
+
+/* 删一条录音；正在放这条就先停。返回 1 成功 */
+static int DeleteRecordingFile(int i)
+{
+    if (i < 0 || i >= g_recCount) return 0;
+    if (g_playState != 0 && g_nowPath[0] && wcscmp(g_nowPath, g_recs[i].path) == 0)
+        PlayerStop();
+    return DeleteFileW(g_recs[i].path) ? 1 : 0;
+}
+
+/* 删掉全部录音，返回实际删除条数 */
+static int DeleteAllRecordings(void)
+{
+    int i, n = 0;
+    for (i = 0; i < g_recCount; i++) {
+        if (g_playState != 0 && g_nowPath[0] && wcscmp(g_nowPath, g_recs[i].path) == 0)
+            PlayerStop();
+        if (DeleteFileW(g_recs[i].path)) n++;
+    }
+    return n;
+}
+
 /* 清理后刷新缓存视图 */
 static void AfterCacheClean(void)
 {
@@ -21860,6 +21904,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 break;
             }
             item = (int)LOWORD(v);
+            if (item == g_radioCount && g_recCount > 0) {
+                /* “已录制的电台”虚拟行：菜单与播客“已缓存”行对齐 */
+                LbSelectOne(g_listPod, item);
+                g_radioSel = item;
+                FillRadioRecordings();
+                ShowRecSummary();
+                m = CreatePopupMenu();
+                MenuAdd(m, 0, 210, tr(TR_CTX_CLEAN_REC));
+                MenuAdd(m, 0, 211, tr(TR_CTX_OPEN_FOLDER));
+                MenuAdd(m, 0, 212, tr(TR_CTX_OPEN_CACHE_DIR));
+                cmd = PopupMenu(m, hwnd, pt);
+                DestroyMenu(m);
+                if (cmd == 210) {
+                    wchar_t t[160];
+                    swprintf(t, 160, tr(TR_REC_CLEAN_ASK_FMT), g_recCount);
+                    if (MessageBoxTh(hwnd, t, L"LiteTune", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                        int n = DeleteAllRecordings();
+                        g_recSel = -1;
+                        g_radioSel = (g_radioCount > 0) ? 0 : -1;
+                        FillRadioList();
+                        swprintf(t, 160, tr(TR_REC_DEL_DONE_FMT), n);
+                        SetStatusTemp(t);
+                    }
+                } else if (cmd == 211) OpenCacheSubFolder(L"radio_rec");
+                else if (cmd == 212) OpenCacheFolder();
+                break;
+            }
             if (item < 0 || item >= g_radioCount) break;
             isSel = (int)SendMessageW(g_listPod, LB_GETSEL, item, 0) > 0;
             if (!isSel) {
@@ -22069,6 +22140,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     int cacheN = g_cachePod.epCount;
                     MenuAdd(m, cacheN ? 0 : MF_GRAYED, 4, tr(TR_CTX_DEL_ALL_CACHE));
                     MenuAdd(m, 0, 5, tr(TR_CTX_OPEN_FOLDER));
+                    MenuAdd(m, 0, 11, tr(TR_CTX_OPEN_CACHE_DIR));
                 }
             }
             cmd = PopupMenu(m, hwnd, pt);
@@ -22156,10 +22228,66 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             } else {
                 if (cmd == 4) ShowCleanCacheDialog(2, CL_AUDIO | CL_SUB | CL_CHAP);
-                else if (cmd == 5) OpenCacheFolder();
+                else if (cmd == 5) OpenCacheSubFolder(L"podcasts");
+                else if (cmd == 11) OpenCacheFolder();
             }
             }
         } else if (src == g_listEp) {
+            if (g_activeTab == 1) {
+                /* 电台页的剧集区：录音列表给右键菜单（播放/删录音/定位），
+                 * 曲目历史没有文件操作，不给菜单 */
+                LVHITTESTINFO rh;
+                LVITEMW gi;
+                HMENU m;
+                int cmd, row, ri;
+                if (g_radioSel != g_radioCount || g_recCount <= 0) break;
+                ZeroMemory(&rh, sizeof(rh));
+                rh.pt = pt;
+                ScreenToClient(g_listEp, &rh.pt);
+                row = (int)SendMessageW(g_listEp, LVM_HITTEST, 0, (LPARAM)&rh);
+                if (row < 0) break;
+                ZeroMemory(&gi, sizeof(gi));
+                gi.mask = LVIF_PARAM;
+                gi.iItem = row;
+                if (!SendMessageW(g_listEp, LVM_GETITEMW, 0, (LPARAM)&gi)) break;
+                ri = (int)gi.lParam;
+                if (ri < 0 || ri >= g_recCount) break;
+                {
+                    int playing = g_playState != 0 && g_nowPath[0] &&
+                                  wcscmp(g_nowPath, g_recs[ri].path) == 0;
+                    m = CreatePopupMenu();
+                    MenuAdd(m, 0, 220,
+                            (playing && g_playState == 1) ? tr(TR_TB_PAUSE) : tr(TR_TB_PLAY));
+                    MenuAddSep(m);
+                    MenuAdd(m, 0, 221, tr(TR_CTX_DEL_EP_CACHE));
+                    MenuAdd(m, 0, 222, tr(TR_CTX_REVEAL));
+                    cmd = PopupMenu(m, hwnd, pt);
+                    DestroyMenu(m);
+                    if (cmd == 220) {
+                        if (playing && g_playState) PauseResume();
+                        else PlayRecording(ri);
+                    } else if (cmd == 221) {
+                        wchar_t t[600];
+                        swprintf(t, 600, tr(TR_REC_DEL_ASK_FMT), g_recs[ri].name);
+                        if (MessageBoxTh(hwnd, t, L"LiteTune",
+                                         MB_YESNO | MB_ICONWARNING) == IDYES) {
+                            int ok = DeleteRecordingFile(ri);
+                            g_recSel = -1;
+                            if (g_recCount <= 1)   /* 删掉最后一条：回到台列表 */
+                                g_radioSel = (g_radioCount > 0) ? 0 : -1;
+                            FillRadioList();
+                            if (ok) {
+                                wchar_t s2[96];
+                                swprintf(s2, 96, tr(TR_REC_DEL_DONE_FMT), 1);
+                                SetStatusTemp(s2);
+                            }
+                        }
+                    } else if (cmd == 222) {
+                        RevealInExplorer(g_recs[ri].path);
+                    }
+                }
+                break;
+            }
             /* 剧集列表右键：单选按行操作；多选提供批量收藏/取消收藏/批量下载/批量删缓存 */
             LVHITTESTINFO hti;
             HMENU m;
