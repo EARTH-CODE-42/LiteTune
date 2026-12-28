@@ -8,7 +8,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LiteTune — a podcast player in one ~1 MB file</title>
+<title>LiteTune — podcasts &amp; internet radio in one ~1 MB file</title>
 <meta name="description" content="Portable RSS podcast and internet radio player for Windows. Pure C + Win32, one ~1 MB exe, no installer, no DLLs, no registry writes.">
 <style>
   :root{
@@ -139,11 +139,12 @@
 
   <div class="hero">
     <p class="eyebrow">Windows 7 – 11 · one 32-bit exe · GPL-2.0</p>
-    <h1>A podcast player in one <em>~1 MB</em> file.</h1>
+    <h1>Podcasts and internet radio in one <em>~1 MB</em> file.</h1>
     <p class="lede">
       Pure C on the raw Win32 API. No installer, no DLLs, no registry writes — double-click, listen,
-      delete the file. It caches episodes for offline play, shows transcripts and chapters, and your
-      phone can drive it over the LAN.
+      delete the file. It plays podcasts (M4A included) and streams Icecast, Shoutcast and HLS radio,
+      caches episodes for offline play, shows transcripts and chapters, and your phone can drive it
+      over the LAN.
     </p>
     <div class="cta">
       <a class="btn primary" href="https://github.com/EARTH-CODE-42/LiteTune/releases/latest">Download LiteTune.exe</a>
@@ -154,6 +155,7 @@
     <div class="chips">
       <span class="chip">pure C</span>
       <span class="chip">zero dependencies</span>
+      <span class="chip">podcasts + radio</span>
       <span class="chip">offline cache</span>
       <span class="chip">phone remote</span>
     </div>
@@ -182,11 +184,11 @@
       <div class="card"><h3>Nothing to install</h3>
         <p>One exe, no runtime, no registry. Copy it to a USB stick and your subscriptions go with it.</p></div>
       <div class="card"><h3>Listen offline</h3>
-        <p>Audio is written to disk as it streams, broken downloads resume, feeds and artwork are cached for instant startup.</p></div>
+        <p>MP3, M4A/AAC, HE-AAC and OGG. Streamed episodes stay in RAM, so playback leaves no files behind — only what you download lands in <code>cache</code>, and it resumes where it stopped.</p></div>
       <div class="card"><h3>Transcripts &amp; chapters</h3>
         <p>VTT/SRT subtitles and Podcasting 2.0 chapters in the side pane — click a line or a chapter to jump.</p></div>
       <div class="card"><h3>Radio too</h3>
-        <p>Icecast and Shoutcast streams, MP3 / AAC / OGG, with ICY metadata and a rolling now-playing history.</p></div>
+        <p>Icecast, Shoutcast and HLS (m3u8) streams with ICY metadata, a 7-day now-playing history and one-click recording to disk.</p></div>
       <div class="card"><h3>Phone remote</h3>
         <p>Transport, seek, volume, speed and the sleep timer from any browser on your LAN. No app, no account.</p></div>
       <div class="card"><h3>Built for long sessions</h3>
@@ -259,12 +261,12 @@ winget install --id <span class="g">Lincos.LiteTune</span> -e
 <script>
 /* ==== DATA-START ==== (rewritten by update_litetune, everything else is untouched) */
 var DATA = {
-  "asOf": "27 Dec 2026",
+  "asOf": "28 Dec 2026",
   "versions": [
     {"v": "1.0", "d": "12 Oct", "gh": 2, "sf": 7},
     {"v": "1.1", "d": "16 Oct", "gh": 8, "sf": 10},
     {"v": "1.2", "d": "19 Oct", "gh": 2, "sf": 6},
-    {"v": "1.2.1", "d": "20 Oct", "gh": 136, "sf": 8},
+    {"v": "1.2.1", "d": "20 Oct", "gh": 139, "sf": 8},
     {"v": "1.3", "d": "23 Oct", "gh": 3, "sf": 8},
     {"v": "1.4", "d": "25 Oct", "gh": 4, "sf": 13},
     {"v": "1.4.1", "d": "30 Oct", "gh": 3, "sf": 7},
@@ -274,14 +276,14 @@ var DATA = {
     {"v": "1.8.0", "d": "24 Nov", "gh": 7, "sf": 11},
     {"v": "1.9.0", "d": "3 Dec", "gh": 13, "sf": 6},
     {"v": "2.0.0", "d": "18 Dec", "gh": 25, "sf": 8},
-    {"v": "2.0.1", "d": "27 Dec", "gh": 12, "sf": 2}
+    {"v": "2.0.1", "d": "27 Dec", "gh": 37, "sf": 4}
   ],
   "busiestDay": {"day": "21 Dec", "n": 17},
   "windowsShare": 73,
   "countries": [
     ["China", 39],
     ["United States", 25],
-    ["Germany", 15],
+    ["Germany", 16],
     ["Taiwan", 14],
     ["Singapore", 9],
     ["Italy", 8],
@@ -290,11 +292,11 @@ var DATA = {
     ["Brazil", 3],
     ["Hong Kong", 2],
     ["Netherlands", 2],
+    ["France", 2],
     ["Ukraine", 2],
     ["Korea", 1],
     ["Sweden", 1],
     ["Turkey", 1],
-    ["France", 1],
     ["United Kingdom", 1],
     ["Finland", 1],
     ["Greece", 1],

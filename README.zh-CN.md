@@ -29,6 +29,12 @@
 [![LiteTune on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-dark.svg)](https://alternativeto.net/software/litetune/about/?utm_source=badge&utm_medium=referral)
 [![winget](https://img.shields.io/winget/v/Lincos.LiteTune?label=winget&style=for-the-badge&color=0078D6)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/l/Lincos/LiteTune)
 [![Thaiware](https://img.shields.io/badge/Thaiware-listed-blue?style=for-the-badge)](https://www.thaiware.com/software/9748/)
+<a href="https://opendeer.net/en/repo/earth-code-42/litetune" target="_blank">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://opendeer.net/badge/earth-code-42/litetune.svg?theme=dark" />
+    <img alt="OpenDeer Achievement" src="https://opendeer.net/badge/earth-code-42/litetune.svg?theme=light" />
+  </picture>
+</a>
 
 [![SourceForge Downloads](https://img.shields.io/sourceforge/dt/litetune.svg?style=for-the-badge&label=SourceForge%20Downloads&color=FF6600)](https://sourceforge.net/projects/litetune/)
 [![GitHub Downloads](https://img.shields.io/github/downloads/EARTH-CODE-42/LiteTune/total.svg?style=for-the-badge&label=GitHub%20Downloads&color=181717)](https://github.com/EARTH-CODE-42/LiteTune/releases)
