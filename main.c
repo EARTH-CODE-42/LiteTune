@@ -2313,6 +2313,82 @@ static void MsgBoxFollowFont(HWND h)
     if (g_fontLevel > 0 && g_font) EnumChildWindows(h, MsgBoxFontEnum, 0);
 }
 
+/* 系统弹窗按自己的字体算好尺寸后，我们把字体换成程序字体（更大），
+ * 文字控件高度不变 → 长句被裁掉（用户反馈过“删除分类”提示显示不全）。
+ * 这里按控件实际字体重量一遍：高度不够就撑高文字控件、把下方按钮整体
+ * 下移、窗口同量长高（并上移半个增量保持视觉居中）。 */
+typedef struct { HWND hdlg; HWND text; RECT rc; int delta; } MsgBoxReflowCtx;
+
+static BOOL CALLBACK MsgBoxFindTextEnum(HWND c, LPARAM lp)
+{
+    MsgBoxReflowCtx *f = (MsgBoxReflowCtx*)lp;
+    wchar_t cls[16], t[8];
+    LONG_PTR st;
+    if (!GetClassNameW(c, cls, 16) || _wcsicmp(cls, L"Static") != 0) return TRUE;
+    st = GetWindowLongPtrW(c, GWL_STYLE);
+    if ((st & SS_TYPEMASK) == SS_ICON) return TRUE;      /* 图标不算文字 */
+    if (GetWindowTextW(c, t, 8) <= 0) return TRUE;
+    f->text = c;
+    GetWindowRect(c, &f->rc);
+    MapWindowPoints(NULL, f->hdlg, (POINT*)&f->rc, 2);
+    return FALSE;                                        /* 找到就停 */
+}
+
+static BOOL CALLBACK MsgBoxShiftEnum(HWND c, LPARAM lp)
+{
+    MsgBoxReflowCtx *f = (MsgBoxReflowCtx*)lp;
+    RECT rc;
+    if (c == f->text) return TRUE;
+    GetWindowRect(c, &rc);
+    MapWindowPoints(NULL, f->hdlg, (POINT*)&rc, 2);
+    if (rc.top >= f->rc.bottom)                          /* 文字下方的按钮/附加控件 */
+        SetWindowPos(c, NULL, 0, f->delta, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    return TRUE;
+}
+
+static void MsgBoxReflow(HWND h)
+{
+    MsgBoxReflowCtx f;
+    wchar_t text[512];
+    RECT r, wrc, crc;
+    HDC dc;
+    HGDIOBJ of;
+    int need, cur, origW, w;
+    f.hdlg = h; f.text = NULL; f.delta = 0;
+    EnumChildWindows(h, MsgBoxFindTextEnum, (LPARAM)&f);
+    if (!f.text) return;
+    if (GetWindowTextW(f.text, text, 512) <= 0) return;
+    origW = w = f.rc.right - f.rc.left;
+    cur = f.rc.bottom - f.rc.top;
+    /* 文字控件可能比弹窗还宽（换字体前算的宽度）：先收回窗口内再排版 */
+    GetClientRect(h, &crc);
+    if (crc.right - 12 - f.rc.left < w) {
+        w = crc.right - 12 - f.rc.left;
+        if (w < 60) w = 60;
+    }
+    dc = GetDC(f.text);
+    if (!dc) return;
+    of = SelectObject(dc, (HGDIOBJ)SendMessageW(f.text, WM_GETFONT, 0, 0));
+    r.left = 0; r.top = 0; r.right = w; r.bottom = 0;
+    DrawTextW(dc, text, -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    need = r.bottom;
+    SelectObject(dc, of);
+    ReleaseDC(f.text, dc);
+    if (need <= cur && w == origW) return;               /* 装得下就不动 */
+    if (need < cur) need = cur;
+    f.delta = need - cur;
+    SetWindowPos(f.text, NULL, 0, 0, w, need,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    EnumChildWindows(h, MsgBoxShiftEnum, (LPARAM)&f);
+    if (f.delta > 0) {
+        GetWindowRect(h, &wrc);
+        SetWindowPos(h, NULL, wrc.left, wrc.top - f.delta / 2,
+                     wrc.right - wrc.left, wrc.bottom - wrc.top + f.delta,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 static LRESULT CALLBACK MsgBoxSubProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR ref)
 {
@@ -2351,6 +2427,7 @@ static LRESULT CALLBACK MsgBoxHookProc(int code, WPARAM wp, LPARAM lp)
         SetWindowSubclass(h, MsgBoxSubProc, 1, 0);   /* 同 id 重装即更新 */
         EnumChildWindows(h, MsgBoxBtnEnum, 0);
         MsgBoxFollowFont(h);   /* 「关于」等系统消息框也跟随字号级别 */
+        MsgBoxReflow(h);       /* 换字体后重排一次，避免长句被裁掉 */
         ApplyDarkTitlebar(h, g_darkMode);   /* 弹窗标题栏跟随暗色（Win10 1809+） */
         /* ApplyDarkMenus 已废弃：弹窗菜单很少，且有 ApplyMenuTheme 在 TrackPopupMenu 时处理 */
         /* 子类化前弹窗可能已按系统配色画过一遍（底部按钮区尤甚），
@@ -15691,54 +15768,89 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hwnd, POD_DRAG_TIMER);
             if (GetCapture() == hwnd) ReleaseCapture();
             SyncScrollBar(g_vsPod);
-            if (started && !g_podDragRadio) {
-                /* 一律用按下时抓到的播客快照：拖拽期间列表框会自己改选区，
+            if (started) {
+                int pg = g_podDragRadio ? 1 : 0;
+                int tabCnt = *TabCntPtr(pg);
+                int curTab = *TabCurPtr(pg);
+                /* 一律用按下时抓到的快照：拖拽期间列表框会自己改选区，
                  * 实时查询会把扫过的行也当成选中 */
-                int pods[MAX_PODCASTS], pn = 0, k;
+                int objs[MAX_PODCASTS], pn = 0, k;
                 if (g_podDragSelN > 1) {
-                    for (k = 0; k < g_podDragSelN; k++) pods[pn++] = g_podDragSelPods[k];
+                    for (k = 0; k < g_podDragSelN; k++) objs[pn++] = g_podDragSelPods[k];
                 } else if (g_podDragSelPods[0] >= 0) {
-                    pods[pn++] = g_podDragSelPods[0];
+                    objs[pn++] = g_podDragSelPods[0];
                 }
-                if (drop >= 1 && drop <= g_tabCount) {
-                    /* 落在分类 chip 上 = 把播客归入该分类（多选时批量） */
-                    unsigned int th = g_tabs[drop - 1].hash;
+                if (drop >= 1 && drop <= tabCnt) {
+                    /* 落在分类 chip 上 = 归入该分类（多选时批量） */
+                    unsigned int th = TabArr(pg)[drop - 1].hash;
                     int moved = 0;
-                    if (pn > 1) moved = TabAssignObjs(0, pods, pn, th);
-                    else if (pn == 1) { TabAssignOne(0, pods[0], th); moved = 1; }
+                    if (pn > 1) moved = TabAssignObjs(pg, objs, pn, th);
+                    else if (pn == 1) { TabAssignOne(pg, objs[0], th); moved = 1; }
                     if (moved > 0) {
                         wchar_t msg[128];
-                        RefillPodsKeepSel();
-                        LbSelectPods(hwnd, pods, pn);
-                        swprintf(msg, 128, tr(TR_TAB_MOVED_FMT), moved,
-                                 g_tabs[drop - 1].name);
+                        if (pg) {
+                            g_radioSel = objs[0];
+                            FillRadioList();
+                        } else {
+                            RefillPodsKeepSel();
+                            LbSelectPods(hwnd, objs, pn);
+                        }
+                        swprintf(msg, 128,
+                                 tr(pg ? TR_RTAB_MOVED_FMT : TR_TAB_MOVED_FMT),
+                                 moved, TabArr(pg)[drop - 1].name);
                         SetStatusTemp(msg);
                     }
                 } else if (slot >= 0) {
-                    /* 松手才调序：插入槽位 → 播客下标（移除后下标前移一位） */
-                    int from = pn == 1 ? pods[0] : PodIdxOfRow(dragIdx), to;
-                    if (from >= 0) {
-                        to = (slot >= curCnt)
-                             ? (curCnt > 0 ? PodIdxOfRow(curCnt - 1) + 1 : 0)
-                             : PodIdxOfRow(slot);
-                        if (to > from) to--;
-                        if (to < 0) to = 0;
-                        if (to >= g_podCount) to = g_podCount - 1;
-                        if (to != from) MovePodcastTo(from, to);
+                    /* 松手才调序：插入槽位 → 下标（移除后下标前移一位） */
+                    if (pg) {
+                        int from = (pn == 1) ? objs[0] : RadioIdxOfRow(dragIdx), to;
+                        if (from >= 0) {
+                            to = (slot >= curCnt)
+                                 ? (curCnt > 0 ? RadioIdxOfRow(curCnt - 1) + 1 : 0)
+                                 : RadioIdxOfRow(slot);
+                            if (to > from) to--;
+                            if (to < 0) to = 0;
+                            if (to >= g_radioCount) to = g_radioCount - 1;
+                            if (to != from) {
+                                MoveRadioTo(from, to);
+                                g_radioSel = to;
+                            }
+                        }
+                    } else {
+                        int from = pn == 1 ? objs[0] : PodIdxOfRow(dragIdx), to;
+                        if (from >= 0) {
+                            to = (slot >= curCnt)
+                                 ? (curCnt > 0 ? PodIdxOfRow(curCnt - 1) + 1 : 0)
+                                 : PodIdxOfRow(slot);
+                            if (to > from) to--;
+                            if (to < 0) to = 0;
+                            if (to >= g_podCount) to = g_podCount - 1;
+                            if (to != from) MovePodcastTo(from, to);
+                        }
                     }
-                } else if (outside && g_curTab > 0) {
-                    /* 拖出播客面板（分类视图里）= 从当前分类移除，多选批量 */
+                } else if (outside && curTab > 0) {
+                    /* 拖出面板（分类视图里）= 从当前分类移除，多选批量 */
                     int moved = 0;
-                    if (pn > 1) moved = TabAssignObjs(0, pods, pn, 0);
-                    else if (pn == 1) { TabAssignOne(0, pods[0], 0); moved = 1; }
+                    if (pn > 1) moved = TabAssignObjs(pg, objs, pn, 0);
+                    else if (pn == 1) { TabAssignOne(pg, objs[0], 0); moved = 1; }
                     if (moved > 0) {
-                        RefillPodsKeepSel();
-                        LbSelectPods(hwnd, pods, pn);
+                        if (pg) {
+                            g_radioSel = objs[0];
+                            FillRadioList();
+                        } else {
+                            RefillPodsKeepSel();
+                            LbSelectPods(hwnd, objs, pn);
+                        }
                         SetStatusTemp(tr(TR_TAB_UNMOVED));
                     }
                 }
                 /* 恢复按下时的选中态（单选=一行；多选=多行） */
-                if (pn > 0) LbSelectPods(hwnd, pods, pn);
+                if (pn > 0) {
+                    if (pg) {
+                        int r = RowOfRadio(g_radioSel);
+                        if (r >= 0) LbSelectOne(hwnd, r);
+                    } else LbSelectPods(hwnd, objs, pn);
+                }
             }
             InvalidateRect(g_hwnd, &g_rcChip, FALSE);
             InvalidateRect(hwnd, NULL, FALSE);
@@ -15769,42 +15881,8 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             cp = pt;
             ScreenToClient(g_hwnd, &cp);
             ScreenToClient(hwnd, &pt);
-            /* 电台没有分类语义：沿用原来的即时排序 */
-            if (g_podDragRadio) {
-                GetClientRect(hwnd, &rc);
-                if (!PtInRect(&rc, pt)) {
-                    int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
-                    if (pt.y < rc.top) {
-                        if (top > 0) {
-                            SendMessageW(hwnd, LB_SETTOPINDEX, top - 1, 0);
-                            SyncScrollBar(g_vsPod);
-                        }
-                    } else {
-                        SendMessageW(hwnd, LB_SETTOPINDEX, top + 1, 0);
-                        SyncScrollBar(g_vsPod);
-                    }
-                }
-                {
-                    DWORD v = (DWORD)SendMessageW(hwnd, LB_ITEMFROMPOINT, 0,
-                                                   MAKELPARAM(pt.x, pt.y));
-                    int tgt = (int)LOWORD(v);
-                    if (tgt < 0) tgt = 0;
-                    if (tgt > curCnt - 1) tgt = curCnt - 1;
-                    if (tgt != g_podDragIdx) {
-                        /* 行号 → 电台下标后再搬家（分类过滤下行号不再等于下标） */
-                        int from = RadioIdxOfRow(g_podDragIdx);
-                        int to = RadioIdxOfRow(tgt);
-                        if (from >= 0 && to >= 0) {
-                            MoveRadioTo(from, to);
-                            g_radioSel = to;
-                        }
-                        g_podDragIdx = tgt;
-                    }
-                }
-                return 0;
-            }
             /* 拖到 chip 条上：按鼠标横坐标滚动 chip，并高亮目标分类 */
-            if (g_activeTab == 0 && g_rcChip.bottom > g_rcChip.top &&
+            if (g_rcChip.bottom > g_rcChip.top &&
                 cp.y >= g_rcChip.top && cp.y < g_rcChip.bottom) {
                 int avail = g_rcChip.right - g_rcChip.left;
                 if (g_chipMaxScroll > 0 && avail > 0) {
@@ -15817,8 +15895,11 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         ChipBandUpdate();
                     }
                 }
-                chip = ChipHit(0, cp.x);
-                if (chip == 0 || chip == g_tabCount + 1) chip = -1;   /* “全部”/“+”不是落点 */
+                chip = ChipHit(g_activeTab, cp.x);
+                {   /* “全部”/“+”不是落点 */
+                    int tc = *TabCntPtr(g_activeTab);
+                    if (chip == 0 || chip == tc + 1) chip = -1;
+                }
             }
             if (chip != g_podTabDrop) {
                 g_podTabDrop = chip;
@@ -15832,7 +15913,7 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
             /* 悬在 chip 条空白处：既不归类也不排序，别画插入线 */
-            if (g_activeTab == 0 && g_rcChip.bottom > g_rcChip.top &&
+            if (g_rcChip.bottom > g_rcChip.top &&
                 cp.y >= g_rcChip.top && cp.y < g_rcChip.bottom) {
                 if (g_podDropSlot >= 0) {
                     g_podDropSlot = -1;
