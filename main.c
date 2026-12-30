@@ -2299,96 +2299,6 @@ static BOOL CALLBACK MsgBoxBtnEnum(HWND btn, LPARAM lp)
     return TRUE;
 }
 
-/* 字号级别大于默认时，系统消息框（「关于 LiteTune」等）也换成本程序的字体：
- * 只改字号，不动窗口尺寸（放大窗口会把弹窗撑得过大） */
-static BOOL CALLBACK MsgBoxFontEnum(HWND c, LPARAM lp)
-{
-    (void)lp;
-    if (g_font) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
-    return TRUE;
-}
-
-static void MsgBoxFollowFont(HWND h)
-{
-    if (g_fontLevel > 0 && g_font) EnumChildWindows(h, MsgBoxFontEnum, 0);
-}
-
-/* 系统弹窗按自己的字体算好尺寸后，我们把字体换成程序字体（更大），
- * 文字控件高度不变 → 长句被裁掉（用户反馈过“删除分类”提示显示不全）。
- * 这里按控件实际字体重量一遍：高度不够就撑高文字控件、把下方按钮整体
- * 下移、窗口同量长高（并上移半个增量保持视觉居中）。 */
-typedef struct { HWND hdlg; HWND text; RECT rc; int delta; } MsgBoxReflowCtx;
-
-static BOOL CALLBACK MsgBoxFindTextEnum(HWND c, LPARAM lp)
-{
-    MsgBoxReflowCtx *f = (MsgBoxReflowCtx*)lp;
-    wchar_t cls[16], t[8];
-    LONG_PTR st;
-    if (!GetClassNameW(c, cls, 16) || _wcsicmp(cls, L"Static") != 0) return TRUE;
-    st = GetWindowLongPtrW(c, GWL_STYLE);
-    if ((st & SS_TYPEMASK) == SS_ICON) return TRUE;      /* 图标不算文字 */
-    if (GetWindowTextW(c, t, 8) <= 0) return TRUE;
-    f->text = c;
-    GetWindowRect(c, &f->rc);
-    MapWindowPoints(NULL, f->hdlg, (POINT*)&f->rc, 2);
-    return FALSE;                                        /* 找到就停 */
-}
-
-static BOOL CALLBACK MsgBoxShiftEnum(HWND c, LPARAM lp)
-{
-    MsgBoxReflowCtx *f = (MsgBoxReflowCtx*)lp;
-    RECT rc;
-    if (c == f->text) return TRUE;
-    GetWindowRect(c, &rc);
-    MapWindowPoints(NULL, f->hdlg, (POINT*)&rc, 2);
-    if (rc.top >= f->rc.bottom)                          /* 文字下方的按钮/附加控件 */
-        SetWindowPos(c, NULL, 0, f->delta, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    return TRUE;
-}
-
-static void MsgBoxReflow(HWND h)
-{
-    MsgBoxReflowCtx f;
-    wchar_t text[512];
-    RECT r, wrc, crc;
-    HDC dc;
-    HGDIOBJ of;
-    int need, cur, origW, w;
-    f.hdlg = h; f.text = NULL; f.delta = 0;
-    EnumChildWindows(h, MsgBoxFindTextEnum, (LPARAM)&f);
-    if (!f.text) return;
-    if (GetWindowTextW(f.text, text, 512) <= 0) return;
-    origW = w = f.rc.right - f.rc.left;
-    cur = f.rc.bottom - f.rc.top;
-    /* 文字控件可能比弹窗还宽（换字体前算的宽度）：先收回窗口内再排版 */
-    GetClientRect(h, &crc);
-    if (crc.right - 12 - f.rc.left < w) {
-        w = crc.right - 12 - f.rc.left;
-        if (w < 60) w = 60;
-    }
-    dc = GetDC(f.text);
-    if (!dc) return;
-    of = SelectObject(dc, (HGDIOBJ)SendMessageW(f.text, WM_GETFONT, 0, 0));
-    r.left = 0; r.top = 0; r.right = w; r.bottom = 0;
-    DrawTextW(dc, text, -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    need = r.bottom;
-    SelectObject(dc, of);
-    ReleaseDC(f.text, dc);
-    if (need <= cur && w == origW) return;               /* 装得下就不动 */
-    if (need < cur) need = cur;
-    f.delta = need - cur;
-    SetWindowPos(f.text, NULL, 0, 0, w, need,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    EnumChildWindows(h, MsgBoxShiftEnum, (LPARAM)&f);
-    if (f.delta > 0) {
-        GetWindowRect(h, &wrc);
-        SetWindowPos(h, NULL, wrc.left, wrc.top - f.delta / 2,
-                     wrc.right - wrc.left, wrc.bottom - wrc.top + f.delta,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-}
-
 static LRESULT CALLBACK MsgBoxSubProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR ref)
 {
@@ -2426,8 +2336,8 @@ static LRESULT CALLBACK MsgBoxHookProc(int code, WPARAM wp, LPARAM lp)
             return CallNextHookEx(NULL, code, wp, lp);
         SetWindowSubclass(h, MsgBoxSubProc, 1, 0);   /* 同 id 重装即更新 */
         EnumChildWindows(h, MsgBoxBtnEnum, 0);
-        MsgBoxFollowFont(h);   /* 「关于」等系统消息框也跟随字号级别 */
-        MsgBoxReflow(h);       /* 换字体后重排一次，避免长句被裁掉 */
+        /* 按钮文案与自绘；字体保持系统默认——换字体会让系统算好的
+         * 弹窗尺寸失配（文字被裁、按钮跑出窗口） */
         ApplyDarkTitlebar(h, g_darkMode);   /* 弹窗标题栏跟随暗色（Win10 1809+） */
         /* ApplyDarkMenus 已废弃：弹窗菜单很少，且有 ApplyMenuTheme 在 TrackPopupMenu 时处理 */
         /* 子类化前弹窗可能已按系统配色画过一遍（底部按钮区尤甚），
@@ -6504,6 +6414,21 @@ static void LbSelectPods(HWND lb, const int *pods, int n)
     SendMessageW(lb, LB_SETSEL, FALSE, (LPARAM)-1);
     for (i = 0; i < n; i++) {
         int r = RowOfPod(pods[i]);
+        if (r < 0) continue;
+        SendMessageW(lb, LB_SETSEL, TRUE, (LPARAM)r);
+        SendMessageW(lb, LB_SETCARETINDEX, (WPARAM)r, MAKELPARAM(TRUE, 0));
+    }
+    g_lbQuiet--;
+}
+
+/* 同上，但按电台下标恢复（多选拖动期间保持高亮） */
+static void LbSelectRadios(HWND lb, const int *idxs, int n)
+{
+    int i;
+    g_lbQuiet++;
+    SendMessageW(lb, LB_SETSEL, FALSE, (LPARAM)-1);
+    for (i = 0; i < n; i++) {
+        int r = RowOfRadio(idxs[i]);
         if (r < 0) continue;
         SendMessageW(lb, LB_SETSEL, TRUE, (LPARAM)r);
         SendMessageW(lb, LB_SETCARETINDEX, (WPARAM)r, MAKELPARAM(TRUE, 0));
@@ -15861,7 +15786,10 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
          * 恢复（否则普通单击也会被“救回来”，导致永远取消不掉多选） */
         if (g_podSelFix && g_podDragStarted) {
             g_podSelFix = 0;
-            if (g_podDragSelN > 1) LbSelectPods(hwnd, g_podDragSelPods, g_podDragSelN);
+            if (g_podDragSelN > 1) {
+                if (g_podDragRadio) LbSelectRadios(hwnd, g_podDragSelPods, g_podDragSelN);
+                else LbSelectPods(hwnd, g_podDragSelPods, g_podDragSelN);
+            }
         }
         if (!g_podDragStarted) {
             POINT pt;
