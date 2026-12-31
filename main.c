@@ -4260,25 +4260,36 @@ static const char* JsonSkipValue(const char *p)
     return p;
 }
 
-/* 在 [begin,end) 找 "key": 并返回值起始；未找到返回 NULL。
- * 前一个字符不能是标识符字符，防 "subtitle" 误命中 "title" */
+/* 只在当前 JSON 对象的成员中查找 key；跳过完整的嵌套值，
+ * 避免扩展字段、attachments 或单集的同名成员覆盖当前对象的字段。 */
 static const char* JsonFindKey(const char *begin, const char *end, const char *key)
 {
-    char pat[64];
     const char *p = begin;
     size_t klen = strlen(key);
-    if (klen + 3 > sizeof(pat)) return NULL;
-    pat[0] = '"'; memcpy(pat + 1, key, klen); pat[klen + 1] = '"'; pat[klen + 2] = 0;
-    while ((p = strstr(p, pat)) != NULL) {
-        const char *v;
+    /* 网络字幕/章节文件可能带 UTF-8 BOM。 */
+    if (end - p >= 3 && (unsigned char)p[0] == 0xEF &&
+        (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+    while (p < end && isspace((unsigned char)*p)) p++;
+    if (p >= end || *p++ != '{') return NULL;
+    while (p < end) {
+        const char *name, *after, *v;
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p >= end || *p != '"') return NULL;
+        name = p + 1;
+        after = JsonSkipString(p);
+        if (after > end || after <= name || after[-1] != '"') return NULL;
+        p = after;
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p >= end || *p++ != ':') return NULL;
+        while (p < end && isspace((unsigned char)*p)) p++;
         if (p >= end) return NULL;
-        if (p > begin && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) { p++; continue; }
-        v = p + klen + 2;
-        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
-        if (*v != ':') { p++; continue; }
-        v++;
-        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
-        return v;
+        v = p;
+        p = JsonSkipValue(v);
+        if (p <= v || p > end) return NULL;
+        if ((size_t)(after - name - 1) == klen && memcmp(name, key, klen) == 0)
+            return v;
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p >= end || *p++ != ',') return NULL;
     }
     return NULL;
 }
@@ -4406,20 +4417,39 @@ static double JsonGetNumberDouble(const char *begin, const char *end,
     const char *v = JsonFindKey(begin, end, key);
     if (!v) { if (found) *found = 0; return 0.0; }
     /* 跳过负号 */
+    const char *num = v;
     if (*v == '-') v++;
     if (!isdigit((unsigned char)*v) && *v != '.') {
         if (found) *found = 0;
         return 0.0;
     }
     if (found) *found = 1;
-    return atof(JsonFindKey(begin, end, key));
+    return atof(num);
 }
 static wchar_t* JsonAuthorName(const char *begin, const char *end)
 {
     const char *v = JsonFindKey(begin, end, "authors");
     if (!v) v = JsonFindKey(begin, end, "author");
-    if (!v || (*v != '[' && *v != '{')) return NULL;
-    return JsonGetTextW(v, JsonSkipValue(v), "name", 0);
+    if (!v) return NULL;
+    if (*v == '{') return JsonGetTextW(v, JsonSkipValue(v), "name", 0);
+    if (*v == '[') {
+        const char *aEnd = JsonSkipValue(v);
+        const char *p = v + 1;
+        while (p < aEnd) {
+            const char *next;
+            wchar_t *name;
+            while (p < aEnd && isspace((unsigned char)*p)) p++;
+            if (p >= aEnd || *p == ']') break;
+            next = JsonSkipValue(p);
+            if (next <= p || next > aEnd) break;
+            name = JsonGetTextW(p, next, "name", 0);
+            if (name) return name;
+            p = next;
+            while (p < aEnd && isspace((unsigned char)*p)) p++;
+            if (p >= aEnd || *p++ != ',') break;
+        }
+    }
+    return NULL;
 }
 
 /* JSON Feed 解析（pod 已由 ParseFeed 清零）。结构同 RSS 路径：
@@ -4429,17 +4459,16 @@ static int ParseJsonFeed(const char *json, Podcast *pod)
     const char *jend = json + strlen(json);
     const char *itemsV, *itemsEnd, *p;
 
-    /* 频道信息：只取 items 数组之前的部分，避免拿到单集字段 */
+    /* 对象成员的顺序不固定：在整份根对象中查找频道信息。 */
     itemsV = JsonFindKey(json, jend, "items");
     {
-        const char *cend = (itemsV && *itemsV == '[') ? itemsV : jend;
-        pod->title = JsonGetTextW(json, cend, "title", 0);
-        pod->desc  = JsonGetTextW(json, cend, "description", 1);
-        pod->author = JsonAuthorName(json, cend);
-        pod->lang  = JsonGetTextW(json, cend, "language", 0);
-        pod->link  = JsonGetTextW(json, cend, "home_page_url", 0);
-        pod->imageUrl = JsonGetStrDup(json, cend, "icon");
-        if (!pod->imageUrl) pod->imageUrl = JsonGetStrDup(json, cend, "favicon");
+        pod->title = JsonGetTextW(json, jend, "title", 0);
+        pod->desc  = JsonGetTextW(json, jend, "description", 1);
+        pod->author = JsonAuthorName(json, jend);
+        pod->lang  = JsonGetTextW(json, jend, "language", 0);
+        pod->link  = JsonGetTextW(json, jend, "home_page_url", 0);
+        pod->imageUrl = JsonGetStrDup(json, jend, "icon");
+        if (!pod->imageUrl) pod->imageUrl = JsonGetStrDup(json, jend, "favicon");
     }
     if (!pod->title) pod->title = _wcsdup(tr(TR_UNTITLED));
     if (!pod->desc)  pod->desc  = _wcsdup(L"");
@@ -4452,6 +4481,7 @@ static int ParseJsonFeed(const char *json, Podcast *pod)
     while (p < itemsEnd) {
         const char *objEnd, *attV;
         char *encUrl = NULL;
+        const char *encObj = NULL, *encEnd = NULL;
         Episode *e;
 
         while (p < itemsEnd && *p != '{' && *p != ']') p++;
@@ -4464,6 +4494,7 @@ static int ParseJsonFeed(const char *json, Podcast *pod)
         if (attV && *attV == '[') {
             const char *ap = attV + 1, *attEnd = JsonSkipValue(attV);
             char *firstUrl = NULL;
+            const char *firstObj = NULL, *firstEnd = NULL;
             while (ap < attEnd) {
                 const char *aEnd;
                 while (ap < attEnd && *ap != '{' && *ap != ']') ap++;
@@ -4476,13 +4507,20 @@ static int ParseJsonFeed(const char *json, Podcast *pod)
                         char *mt = JsonGetStrDup(ap, aEnd, "mime_type");
                         int isAudio = (mt && strstr(mt, "audio")) ? 1 : 0;
                         free(mt);
-                        if (isAudio) { encUrl = u; break; }
-                        if (!firstUrl) firstUrl = u; else free(u);
+                        if (isAudio) {
+                            encUrl = u; encObj = ap; encEnd = aEnd; break;
+                        }
+                        if (!firstUrl) {
+                            firstUrl = u; firstObj = ap; firstEnd = aEnd;
+                        } else free(u);
                     }
                 }
                 ap = aEnd;
             }
-            if (!encUrl) { encUrl = firstUrl; firstUrl = NULL; }
+            if (!encUrl) {
+                encUrl = firstUrl; firstUrl = NULL;
+                encObj = firstObj; encEnd = firstEnd;
+            }
             free(firstUrl);
         }
 
@@ -4514,8 +4552,12 @@ static int ParseJsonFeed(const char *json, Podcast *pod)
                 continue;
             }
             {
-                int found;
-                long long dur = JsonGetNumber(p, objEnd, "duration_in_seconds", &found);
+                int found = 0;
+                /* JSON Feed 的时长属于选中的 attachment，而非其它附件。
+                 * 保留旧的单集级 duration_in_seconds 字段作为回退。 */
+                long long dur = encObj ? JsonGetNumber(encObj, encEnd, "duration_in_seconds", &found) : 0;
+                if (!found || dur <= 0 || dur >= 7 * 24 * 3600)
+                    dur = JsonGetNumber(p, objEnd, "duration_in_seconds", &found);
                 if (found && dur > 0 && dur < 7 * 24 * 3600)
                     e->durationSec = (int)dur;
             }
