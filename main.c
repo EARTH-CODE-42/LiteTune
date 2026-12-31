@@ -8649,12 +8649,21 @@ static void ParseTranscript(const char *data, int len)
      * p 不再前进 → 死循环（手动填真实字幕地址后界面卡死的原因） */
     while (p < eof) {
         char line[1024];
-        int llen = 0;
+        int llen;
+        const char *lineBeg = p, *lineEnd;
         const char *arrow;
-        while (p < eof && *p != '\n' && llen < (int)sizeof(line) - 1) line[llen++] = *p++;
+
+        /* 先扫到整条物理行的行尾（\r\n / \n / 单独的 \r）再处理：超出行首 1KB
+         * 的正文不会被当成新的一行（旧实现缓冲满后无条件 p++，会丢字符并把
+         * 半行切出来，中文还会被切成非法 UTF-8） */
+        while (p < eof && *p != '\n' && *p != '\r') p++;
+        lineEnd = p;
+        if (p < eof) { if (*p == '\r') p++; if (p < eof && *p == '\n') p++; }
+
+        llen = (int)(lineEnd - lineBeg);
+        if (llen > (int)sizeof(line) - 1) llen = (int)sizeof(line) - 1;
+        memcpy(line, lineBeg, llen);
         line[llen] = 0;
-        if (p < eof) p++;
-        while (llen > 0 && line[llen - 1] == '\r') line[--llen] = 0;
 
         arrow = strstr(line, "-->");
         if (arrow) {
@@ -8666,17 +8675,20 @@ static void ParseTranscript(const char *data, int len)
         } else if (llen == 0) {
             if (start >= 0) { AddSubCue(start, endT, textBuf); start = -1; }
         } else if (start >= 0) {
-            int room;
-            StripVttTags(line);
-            llen = (int)strlen(line);
-            room = (int)sizeof(textBuf) - textLen - 2;
-            if (room > 0) {
-                if (textLen > 0) textBuf[textLen++] = '\n';
-                if (llen > room) llen = room;
-                memcpy(textBuf + textLen, line, llen);
-                textLen += llen;
-                textBuf[textLen] = 0;
+            /* 正文整条物理行都进 textBuf（含超出 line 缓冲的部分）；
+             * 放不下时截断，但回退到 UTF-8 字符边界，不切半个汉字 */
+            int base = textLen, n, avail;
+            if (textLen > 0 && textLen < (int)sizeof(textBuf) - 1) textBuf[textLen++] = '\n';
+            n = (int)(lineEnd - lineBeg);
+            avail = (int)sizeof(textBuf) - textLen - 1;
+            if (n > avail) {
+                n = avail;
+                while (n > 0 && ((unsigned char)lineBeg[n] & 0xC0) == 0x80) n--;
             }
+            if (n > 0) memcpy(textBuf + textLen, lineBeg, n);
+            textLen += n;
+            textBuf[textLen] = 0;
+            StripVttTags(textBuf + base);   /* 只洗本条新追加的片段 */
         }
         /* start<0 时的非时间码行（SRT 序号、VTT NOTE/STYLE）直接忽略 */
     }
